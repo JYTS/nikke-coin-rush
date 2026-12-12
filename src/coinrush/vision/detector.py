@@ -1,0 +1,581 @@
+"""Stateless pure-OpenCV perception pipeline for 1280x720 MADE IN RUSH frames."""
+
+from __future__ import annotations
+
+import time
+
+import cv2
+import numpy as np
+
+from coinrush.vision.config import VisionConfig
+from coinrush.vision.types import (
+    BBox,
+    Chandelier,
+    CliffSegment,
+    Collectible,
+    FramePerception,
+    GameState,
+    Obstacle,
+    PlayerState,
+)
+
+_KERNEL_5X5 = np.ones((5, 5), np.uint8)
+_KERNEL_7X7 = np.ones((7, 7), np.uint8)
+_KERNEL_9X9 = np.ones((9, 9), np.uint8)
+_KERNEL_LASER = np.ones((3, 15), np.uint8)
+_KERNEL_CHANDELIER = np.ones((15, 25), np.uint8)
+
+
+def _overlaps(a: BBox, b: BBox) -> bool:
+    return not (a.x2 <= b.x1 or b.x2 <= a.x1 or a.y2 <= b.y1 or b.y2 <= a.y1)
+
+
+def _border_dark_frac(v_plane: np.ndarray, x: int, y: int, w: int, h: int, pad: int = 3) -> float:
+    """Return fraction of dark outline pixels (V <= 35) in the outer ring around (x, y, w, h)."""
+    ph, pw = v_plane.shape
+    ox1 = max(0, x - pad)
+    oy1 = max(0, y - pad)
+    ox2 = min(pw, x + w + pad)
+    oy2 = min(ph, y + h + pad)
+    patch = v_plane[oy1:oy2, ox1:ox2]
+    if patch.size == 0:
+        return 0.0
+    mask = np.ones(patch.shape, dtype=bool)
+    ix1, iy1 = x - ox1, y - oy1
+    ix2, iy2 = ix1 + w, iy1 + h
+    if ix2 > ix1 and iy2 > iy1:
+        mask[iy1:iy2, ix1:ix2] = False
+    ring = patch[mask]
+    if ring.size == 0:
+        return 0.0
+    return float((ring <= 35).mean())
+
+
+class VisionDetector:
+    """Stateless rule-based detector operating on normalized 1280x720 uint8 BGR frames."""
+
+    def __init__(self, cfg: VisionConfig | None = None) -> None:
+        self._cfg = cfg if cfg is not None else VisionConfig()
+        self._floor_close_kernel = np.ones((1, self._cfg.floor_close_width), np.uint8)
+
+    @property
+    def config(self) -> VisionConfig:
+        return self._cfg
+
+    def analyze(self, frame_bgr: np.ndarray) -> FramePerception:
+        """Analyze a single ``(720, 1280, 3)`` uint8 BGR frame without cross-frame state."""
+        if (
+            not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.ndim != 3
+            or frame_bgr.shape != (720, 1280, 3)
+            or frame_bgr.dtype != np.uint8
+        ):
+            raise ValueError(
+                f"Expected (720, 1280, 3) uint8 BGR frame, got shape={getattr(frame_bgr, 'shape', None)} dtype={getattr(frame_bgr, 'dtype', None)}"
+            )
+
+        t0 = time.perf_counter()
+        cfg = self._cfg
+        ox = cfg.playfield_x1
+        pf_bgr = frame_bgr[:, ox : cfg.playfield_x2]
+        pf_w = pf_bgr.shape[1]
+
+        # 1. Fast LOADING check on subsampled playfield
+        mean_bgr, std_bgr = cv2.meanStdDev(pf_bgr[::4, ::4])
+        if float(std_bgr.max()) < cfg.loading_std_threshold and float(mean_bgr.mean()) < 25.0:
+            return self._short_circuit(GameState.LOADING, None, t0)
+
+        # 2. SETTLEMENT check (white/yellow comic panel in center)
+        settle_roi = pf_bgr[150:620, max(0, 480 - ox) : min(pf_w, 800 - ox)]
+        if settle_roi.size > 0:
+            gray_s = cv2.cvtColor(settle_roi, cv2.COLOR_BGR2GRAY)
+            if float((gray_s > 210).mean()) > cfg.settlement_white_frac:
+                return self._short_circuit(GameState.SETTLEMENT, None, t0)
+
+        # 3. Single HSV conversion of the 544x720 playfield
+        pf_hsv = cv2.cvtColor(pf_bgr, cv2.COLOR_BGR2HSV)
+
+        # 4. Top HUD presence check (yellow distance banner OR orange pause button)
+        if not self._has_top_hud(pf_hsv, ox):
+            return self._short_circuit(GameState.UNKNOWN, None, t0)
+
+        # 5. HP ratio
+        hp_ratio = self._read_hp_ratio(pf_hsv, ox)
+
+        # 6. COUNTDOWN check (3-2-1-GO! film-reel box)
+        if self._is_countdown(pf_hsv, ox):
+            return self._short_circuit(GameState.COUNTDOWN, hp_ratio, t0)
+
+        state = GameState.GAME_OVER_PENDING if hp_ratio <= 0.01 else GameState.PLAYING
+
+        # 7. Ground & cliffs (red carpet band ONLY)
+        has_ground_under_player, cliffs, next_cliff_dist_px = self._detect_ground_and_cliffs(
+            pf_bgr, ox
+        )
+
+        # 8. Obstacles (lasers & red tables)
+        obstacles, laser_bboxes = self._detect_obstacles(pf_hsv, ox)
+
+        # 9. Chandeliers
+        chandeliers = self._detect_chandeliers(pf_hsv, ox)
+
+        # 10. Collectibles (coins & pickups)
+        collectibles = self._detect_collectibles(pf_hsv, ox, chandeliers)
+
+        # 11. Player (Ade) + shield bubble
+        player = self._detect_player(
+            pf_hsv,
+            ox,
+            has_ground_under_player=has_ground_under_player,
+            laser_bboxes=laser_bboxes,
+            collectibles=collectibles,
+        )
+
+        infer_ms = (time.perf_counter() - t0) * 1000.0
+        return FramePerception(
+            state=state,
+            hp_ratio=hp_ratio,
+            player=player,
+            has_ground_under_player=has_ground_under_player,
+            cliffs=cliffs,
+            next_cliff_dist_px=next_cliff_dist_px,
+            obstacles=obstacles,
+            chandeliers=chandeliers,
+            collectibles=collectibles,
+            infer_ms=infer_ms,
+        )
+
+    @staticmethod
+    def _short_circuit(state: GameState, hp_ratio: float | None, t0: float) -> FramePerception:
+        return FramePerception(
+            state=state,
+            hp_ratio=hp_ratio,
+            player=PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False),
+            has_ground_under_player=False,
+            cliffs=(),
+            next_cliff_dist_px=None,
+            obstacles=(),
+            chandeliers=(),
+            collectibles=(),
+            infer_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    @staticmethod
+    def _has_top_hud(pf_hsv: np.ndarray, ox: int) -> bool:
+        pw = pf_hsv.shape[1]
+        y1, y2 = 15, 75
+        lx1, lx2 = max(0, 420 - ox), min(pw, 560 - ox)
+        rx1, rx2 = max(0, 780 - ox), min(pw, 835 - ox)
+        yellow = cv2.inRange(pf_hsv[y1:y2, lx1:lx2], (18, 160, 160), (34, 255, 255))
+        if int(cv2.countNonZero(yellow)) >= 80:
+            return True
+        orange = cv2.inRange(pf_hsv[y1:y2, rx1:rx2], (8, 160, 160), (22, 255, 255))
+        return int(cv2.countNonZero(orange)) >= 80
+
+    def _read_hp_ratio(self, pf_hsv: np.ndarray, ox: int) -> float:
+        cfg = self._cfg
+        roi = pf_hsv[cfg.hp_y1 : cfg.hp_y2, cfg.hp_x1 - ox : cfg.hp_x2 - ox]
+        if roi.size == 0:
+            return 0.0
+        blue = cv2.inRange(roi, (95, 140, 140), (125, 255, 255))
+        col_fill = (blue > 0).mean(axis=0) > 0.35
+        return float(col_fill.mean())
+
+    def _is_countdown(self, pf_hsv: np.ndarray, ox: int) -> bool:
+        pw = pf_hsv.shape[1]
+        x1, x2 = max(0, 490 - ox), min(pw, 790 - ox)
+        roi = pf_hsv[220:440, x1:x2]
+        if roi.size == 0:
+            return False
+        blue = cv2.inRange(roi, (95, 110, 80), (122, 255, 255))
+        yellow = cv2.inRange(roi, (18, 170, 160), (34, 255, 255))
+        b_cnt = int(cv2.countNonZero(blue))
+        y_cnt = int(cv2.countNonZero(yellow))
+        if b_cnt < 500 or y_cnt < 500:
+            return False
+        return (b_cnt + y_cnt) / float(roi.shape[0] * roi.shape[1]) >= self._cfg.countdown_box_frac
+
+    def _detect_ground_and_cliffs(
+        self,
+        pf_bgr: np.ndarray,
+        ox: int,
+    ) -> tuple[bool, tuple[CliffSegment, ...], float | None]:
+        cfg = self._cfg
+        pad = 4
+        x_start = ox + pad
+        band = pf_bgr[cfg.floor_y1 : cfg.floor_y2, pad : pf_bgr.shape[1] - pad]
+        w = band.shape[1]
+        if w <= 0:
+            return False, (), None
+
+        b = band[:, :, 0].astype(np.int16)
+        g = band[:, :, 1].astype(np.int16)
+        r = band[:, :, 2].astype(np.int16)
+        carpet = (r > 110) & ((r - b) > 55) & ((r - g) > 55)
+        col_has_floor = (carpet.mean(axis=0) >= 0.25).astype(np.uint8).reshape(1, w)
+        closed = cv2.morphologyEx(col_has_floor, cv2.MORPH_CLOSE, self._floor_close_kernel).ravel()
+
+        # Check ground under player
+        rel_ref = cfg.ref_player_x - x_start
+        p1 = max(0, rel_ref - 18)
+        p2 = min(w, rel_ref + 19)
+        has_ground_under_player = bool(p2 > p1 and closed[p1:p2].mean() >= 0.5)
+
+        # Find contiguous False spans >= min_cliff_width
+        cliffs: list[CliffSegment] = []
+        in_gap = False
+        gap_start = 0
+        for i, val in enumerate(closed):
+            if val == 0 and not in_gap:
+                in_gap = True
+                gap_start = i
+            elif val != 0 and in_gap:
+                if i - gap_start >= cfg.min_cliff_width:
+                    cliffs.append(CliffSegment(x1=x_start + gap_start, x2=x_start + i))
+                in_gap = False
+        if in_gap and w - gap_start >= cfg.min_cliff_width:
+            cliffs.append(CliffSegment(x1=x_start + gap_start, x2=x_start + w))
+
+        next_dist: float | None = None
+        for c in cliffs:
+            if c.x2 > cfg.ref_player_x:
+                next_dist = 0.0 if c.x1 <= cfg.ref_player_x else float(c.x1 - cfg.ref_player_x)
+                break
+
+        return has_ground_under_player, tuple(cliffs), next_dist
+
+    def _detect_obstacles(
+        self,
+        pf_hsv: np.ndarray,
+        ox: int,
+    ) -> tuple[tuple[Obstacle, ...], list[BBox]]:
+        cfg = self._cfg
+        pad = 4
+        x_start = ox + pad
+        pw = pf_hsv.shape[1] - 2 * pad
+        if pw <= 0:
+            return (), []
+
+        obstacles: list[Obstacle] = []
+        laser_bboxes: list[BBox] = []
+
+        # Green horizontal lasers
+        ly1 = 525
+        laser_roi = pf_hsv[ly1:568, pad : pad + pw]
+        green = cv2.inRange(laser_roi, (48, 160, 150), (80, 255, 255))
+        green_closed = cv2.morphologyEx(green, cv2.MORPH_CLOSE, _KERNEL_LASER)
+        contours, _ = cv2.findContours(green_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w >= 25 and h >= 5:
+                bbox = BBox(x_start + x, ly1 + y, x_start + x + w, ly1 + y + h)
+                laser_bboxes.append(bbox)
+                obstacles.append(
+                    Obstacle(kind="laser", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
+                )
+
+        # Red table obstacles (exclude laser stanchion red caps and red carpet at y>=565)
+        ty1 = 515
+        table_roi = pf_hsv[ty1 : min(563, cfg.floor_y1), pad : pad + pw]
+        red1 = cv2.inRange(table_roi, (0, 145, 100), (10, 255, 255))
+        red2 = cv2.inRange(table_roi, (170, 145, 100), (180, 255, 255))
+        red = cv2.bitwise_or(red1, red2)
+        for lb in laser_bboxes:
+            lx1 = max(0, lb.x1 - 14 - x_start)
+            lx2 = min(pw, lb.x2 + 14 - x_start)
+            red[:, lx1:lx2] = 0
+        red_closed = cv2.morphologyEx(red, cv2.MORPH_CLOSE, _KERNEL_5X5)
+        t_contours, _ = cv2.findContours(red_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in t_contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            area = cv2.contourArea(cnt)
+            if 28 <= w <= 95 and 18 <= h <= 65 and area >= 150:
+                bbox = BBox(x_start + x, ty1 + y, x_start + x + w, ty1 + y + h)
+                obstacles.append(
+                    Obstacle(kind="table", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
+                )
+
+        obstacles.sort(key=lambda o: o.bbox.x1)
+        return tuple(obstacles), laser_bboxes
+
+    def _detect_chandeliers(self, pf_hsv: np.ndarray, ox: int) -> tuple[Chandelier, ...]:
+        cfg = self._cfg
+        pad = 4
+        x_start = ox + pad
+        pw = pf_hsv.shape[1] - 2 * pad
+        if pw <= 0:
+            return ()
+
+        y1, y2 = cfg.chandelier_y1, cfg.chandelier_y2
+        roi = pf_hsv[y1:y2, pad : pad + pw]
+        lamps = cv2.inRange(roi, (15, 15, 205), (42, 155, 255))
+        outline = (roi[:, :, 2] <= 28).astype(np.uint8) * 255
+        outline_dil = cv2.dilate(outline, _KERNEL_5X5)
+        lamp_near_outline = cv2.bitwise_and(lamps, outline_dil)
+        grouped = cv2.morphologyEx(lamp_near_outline, cv2.MORPH_CLOSE, _KERNEL_CHANDELIER)
+        contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        chandeliers: list[Chandelier] = []
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (55 <= w <= 165 and 45 <= h <= 160):
+                continue
+            lamp_px = int(cv2.countNonZero(lamps[y : y + h, x : x + w]))
+            if lamp_px < 120:
+                continue
+            bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+            chandeliers.append(
+                Chandelier(
+                    bbox=bbox,
+                    anchor_x=bbox.cx,
+                    anchor_y=float(bbox.y2),
+                    dist_px=bbox.cx - cfg.ref_player_x,
+                )
+            )
+        chandeliers.sort(key=lambda c: c.bbox.x1)
+        return tuple(chandeliers)
+
+    def _detect_collectibles(
+        self,
+        pf_hsv: np.ndarray,
+        ox: int,
+        chandeliers: tuple[Chandelier, ...],
+    ) -> tuple[Collectible, ...]:
+        cfg = self._cfg
+        pad = 4
+        x_start = ox + pad
+        pw = pf_hsv.shape[1] - 2 * pad
+        if pw <= 0:
+            return ()
+
+        y1, y2 = 185, 565
+        roi = pf_hsv[y1:y2, pad : pad + pw]
+        v_plane = roi[:, :, 2]
+        chand_boxes = [c.bbox for c in chandeliers]
+        items: list[Collectible] = []
+
+        # Gold coins (no morphological closing before contours)
+        gold = cv2.inRange(roi, (16, 140, 130), (30, 255, 255))
+        g_cnts, _ = cv2.findContours(gold, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in g_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (22 <= w <= 48 and 22 <= h <= 48):
+                continue
+            ratio = w / float(h)
+            if not (0.7 <= ratio <= 1.4):
+                continue
+            if cv2.contourArea(cnt) < 220:
+                continue
+            bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+            if any(_overlaps(bbox, cb) for cb in chand_boxes):
+                continue
+            if _border_dark_frac(v_plane, x, y, w, h) < 0.12:
+                continue
+            items.append(Collectible(kind="gold_coin", bbox=bbox))
+
+        # Silver coins (no morphological closing before contours)
+        silver = cv2.inRange(roi, (0, 0, 120), (180, 55, 235))
+        s_cnts, _ = cv2.findContours(silver, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in s_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (22 <= w <= 48 and 22 <= h <= 48):
+                continue
+            ratio = w / float(h)
+            if not (0.7 <= ratio <= 1.4):
+                continue
+            if cv2.contourArea(cnt) < 220:
+                continue
+            if _border_dark_frac(v_plane, x, y, w, h) < 0.15:
+                continue
+            bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+            items.append(Collectible(kind="silver_coin", bbox=bbox))
+
+        # Shield pickup (purple glow)
+        purple = cv2.inRange(roi, (130, 130, 130), (165, 255, 255))
+        purple_closed = cv2.morphologyEx(purple, cv2.MORPH_CLOSE, _KERNEL_5X5)
+        p_cnts, _ = cv2.findContours(purple_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in p_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if 18 <= w <= 65 and 18 <= h <= 65 and cv2.contourArea(cnt) >= 180:
+                items.append(
+                    Collectible(kind="shield", bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h))
+                )
+
+        # Magnet pickup (co-located red + blue within one compact bbox)
+        red1 = cv2.inRange(roi, (0, 160, 140), (10, 255, 255))
+        red2 = cv2.inRange(roi, (170, 160, 140), (180, 255, 255))
+        mag_red = cv2.bitwise_or(red1, red2)
+        mag_blue = cv2.inRange(roi, (100, 160, 150), (125, 255, 255))
+        mag_union = cv2.morphologyEx(cv2.bitwise_or(mag_red, mag_blue), cv2.MORPH_CLOSE, _KERNEL_7X7)
+        m_cnts, _ = cv2.findContours(mag_union, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in m_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if 20 <= w <= 65 and 20 <= h <= 65 and cv2.contourArea(cnt) >= 160:
+                if (
+                    int(cv2.countNonZero(mag_red[y : y + h, x : x + w])) >= 40
+                    and int(cv2.countNonZero(mag_blue[y : y + h, x : x + w])) >= 40
+                ):
+                    items.append(
+                        Collectible(
+                            kind="magnet",
+                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
+                        )
+                    )
+
+        if cfg.enable_provisional_pickups:
+            # Chocolate (provisional compact green glow)
+            choc = cv2.inRange(roi, (50, 160, 150), (78, 255, 255))
+            c_cnts, _ = cv2.findContours(choc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in c_cnts:
+                x, y, w, h = cv2.boundingRect(cnt)
+                if 20 <= w <= 55 and 20 <= h <= 55 and _border_dark_frac(v_plane, x, y, w, h) >= 0.12:
+                    items.append(
+                        Collectible(
+                            kind="chocolate",
+                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
+                        )
+                    )
+            # Blueprint (provisional compact cyan)
+            bp = cv2.inRange(roi, (84, 160, 150), (104, 255, 255))
+            b_cnts, _ = cv2.findContours(bp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in b_cnts:
+                x, y, w, h = cv2.boundingRect(cnt)
+                if 20 <= w <= 55 and 20 <= h <= 55 and _border_dark_frac(v_plane, x, y, w, h) >= 0.12:
+                    items.append(
+                        Collectible(
+                            kind="blueprint",
+                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
+                        )
+                    )
+
+        items.sort(key=lambda c: c.bbox.x1)
+        return tuple(items)
+
+    def _detect_player(
+        self,
+        pf_hsv: np.ndarray,
+        ox: int,
+        has_ground_under_player: bool,
+        laser_bboxes: list[BBox],
+        collectibles: tuple[Collectible, ...],
+    ) -> PlayerState:
+        cfg = self._cfg
+        px1 = cfg.player_x1 - ox
+        px2 = cfg.player_x2 - ox
+        py1 = cfg.player_y1
+        py2 = cfg.player_y2
+        roi = pf_hsv[py1:py2, px1:px2]
+        if roi.size == 0:
+            return PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False)
+
+        # Orientation-invariant hair/skin + thick black cartoon outline
+        hair = cv2.inRange(roi, (18, 55, 150), (36, 165, 255))
+        skin = cv2.inRange(roi, (0, 0, 195), (180, 55, 255))
+        body_colors = cv2.bitwise_or(hair, skin)
+        outline = (roi[:, :, 2] <= 28).astype(np.uint8) * 255
+        outline_dil = cv2.dilate(outline, _KERNEL_5X5)
+        player_mask = cv2.bitwise_and(body_colors, outline_dil)
+
+        # Subtract lasers & coins overlapping player band
+        for lb in laser_bboxes:
+            lx1 = max(0, lb.x1 - cfg.player_x1)
+            lx2 = min(roi.shape[1], lb.x2 - cfg.player_x1)
+            ly1 = max(0, lb.y1 - py1)
+            ly2 = min(roi.shape[0], lb.y2 - py1)
+            if lx2 > lx1 and ly2 > ly1:
+                player_mask[ly1:ly2, lx1:lx2] = 0
+        for item in collectibles:
+            cb = item.bbox
+            cx1 = max(0, cb.x1 - cfg.player_x1)
+            cx2 = min(roi.shape[1], cb.x2 - cfg.player_x1)
+            cy1 = max(0, cb.y1 - py1)
+            cy2 = min(roi.shape[0], cb.y2 - py1)
+            if cx2 > cx1 and cy2 > cy1:
+                player_mask[cy1:cy2, cx1:cx2] = 0
+
+        # Suppress tutorial TAP/HOLD white-red / white-cyan popups
+        pure_white = cv2.inRange(roi, (0, 0, 238), (180, 30, 255))
+        tut_red1 = cv2.inRange(roi, (0, 170, 170), (10, 255, 255))
+        tut_red2 = cv2.inRange(roi, (170, 170, 170), (180, 255, 255))
+        tut_cyan = cv2.inRange(roi, (84, 150, 170), (104, 255, 255))
+        tut_accent = cv2.dilate(
+            cv2.bitwise_or(cv2.bitwise_or(tut_red1, tut_red2), tut_cyan),
+            _KERNEL_9X9,
+        )
+        tut_mask = cv2.bitwise_and(pure_white, tut_accent)
+        player_mask[tut_mask > 0] = 0
+
+        # Green eyes bonus (excluding lasers)
+        eyes = cv2.inRange(roi, (52, 70, 80), (85, 255, 255))
+        for lb in laser_bboxes:
+            lx1 = max(0, lb.x1 - cfg.player_x1)
+            lx2 = min(roi.shape[1], lb.x2 - cfg.player_x1)
+            ly1 = max(0, lb.y1 - py1)
+            ly2 = min(roi.shape[0], lb.y2 - py1)
+            if lx2 > lx1 and ly2 > ly1:
+                eyes[ly1:ly2, lx1:lx2] = 0
+
+        clustered = cv2.morphologyEx(player_mask, cv2.MORPH_CLOSE, _KERNEL_9X9)
+        contours, _ = cv2.findContours(clustered, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        best_bbox: BBox | None = None
+        best_score = -1.0
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            area = cv2.contourArea(cnt)
+            if not (20 <= w <= 85 and 25 <= h <= 95 and area >= 220):
+                continue
+            eye_px = int(cv2.countNonZero(eyes[y : y + h, x : x + w]))
+            score = area + 6.0 * eye_px
+            if score > best_score:
+                best_score = score
+                best_bbox = BBox(
+                    cfg.player_x1 + x,
+                    py1 + y,
+                    cfg.player_x1 + x + w,
+                    py1 + y + h,
+                )
+
+        if best_bbox is None:
+            return PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False)
+
+        feet_y = float(best_bbox.y2)
+        on_ground = has_ground_under_player and abs(feet_y - cfg.floor_surface_y) <= cfg.on_ground_tol_y
+        shielded = self._has_shield_ring(pf_hsv, ox, best_bbox)
+        return PlayerState(
+            detected=True,
+            bbox=best_bbox,
+            feet_y=feet_y,
+            on_ground=on_ground,
+            shielded=shielded,
+        )
+
+    @staticmethod
+    def _has_shield_ring(pf_hsv: np.ndarray, ox: int, bbox: BBox) -> bool:
+        """Require cyan ring pixels in all 4 quadrants around the player center."""
+        ph, pw = pf_hsv.shape[:2]
+        cx = int(round(bbox.cx)) - ox
+        cy = int(round(bbox.cy))
+        r_outer = 76
+        x1 = max(0, cx - r_outer)
+        y1 = max(0, cy - r_outer)
+        x2 = min(pw, cx + r_outer + 1)
+        y2 = min(ph, cy + r_outer + 1)
+        if x2 <= x1 or y2 <= y1:
+            return False
+
+        patch = pf_hsv[y1:y2, x1:x2]
+        cyan = cv2.inRange(patch, (82, 130, 150), (106, 255, 255)) > 0
+        if int(cyan.sum()) < 80:
+            return False
+
+        yy, xx = np.ogrid[y1:y2, x1:x2]
+        dx = xx - cx
+        dy = yy - cy
+        r2 = dx * dx + dy * dy
+        annulus = cyan & (r2 >= 46 * 46) & (r2 <= r_outer * r_outer)
+        q_tl = int((annulus & (dx < 0) & (dy < 0)).sum())
+        q_tr = int((annulus & (dx >= 0) & (dy < 0)).sum())
+        q_bl = int((annulus & (dx < 0) & (dy >= 0)).sum())
+        q_br = int((annulus & (dx >= 0) & (dy >= 0)).sum())
+        return min(q_tl, q_tr, q_bl, q_br) >= 15

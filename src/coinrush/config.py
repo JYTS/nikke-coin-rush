@@ -7,6 +7,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from coinrush.vision.config import VisionConfig
+
 
 @dataclass
 class WindowConfig:
@@ -56,6 +58,7 @@ class AppConfig:
     hotkeys: HotkeysConfig = field(default_factory=HotkeysConfig)
     humanizer: HumanizerConfig = field(default_factory=HumanizerConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
 
 
 def _repo_root() -> Path:
@@ -133,6 +136,30 @@ def validate_config(cfg: AppConfig) -> None:
     if cfg.recording.queue_size <= 0:
         raise ValueError("recording.queue_size must be > 0")
 
+    v = cfg.vision
+    w_lim, h_lim = cfg.capture.out_w, cfg.capture.out_h
+    if not (0 <= v.playfield_x1 < v.playfield_x2 <= w_lim):
+        raise ValueError("vision playfield_x1/x2 out of bounds")
+    if not (0 <= v.hp_x1 < v.hp_x2 <= w_lim and 0 <= v.hp_y1 < v.hp_y2 <= h_lim):
+        raise ValueError("vision hp ROI out of bounds")
+    if not (0 <= v.floor_y1 < v.floor_y2 <= h_lim):
+        raise ValueError("vision floor_y1/y2 out of bounds")
+    if not (0 <= v.player_x1 < v.player_x2 <= w_lim and 0 <= v.player_y1 < v.player_y2 <= h_lim):
+        raise ValueError("vision player ROI out of bounds")
+    if not (v.player_x1 <= v.ref_player_x <= v.player_x2):
+        raise ValueError("vision.ref_player_x must lie within player_x1..player_x2")
+    if not (0 <= v.chandelier_y1 < v.chandelier_y2 <= h_lim):
+        raise ValueError("vision chandelier_y1/y2 out of bounds")
+    if v.min_cliff_width <= 0 or v.floor_close_width <= 0 or v.on_ground_tol_y < 0:
+        raise ValueError("vision widths/tolerances invalid")
+    for fname, fval in (
+        ("loading_std_threshold", v.loading_std_threshold),
+        ("settlement_white_frac", v.settlement_white_frac),
+        ("countdown_box_frac", v.countdown_box_frac),
+    ):
+        if not math.isfinite(fval) or fval <= 0:
+            raise ValueError(f"vision.{fname} must be finite and > 0")
+
 
 def load_config(path: str | Path | None = None) -> AppConfig:
     """Load configuration from TOML file (falling back to defaults) and validate."""
@@ -198,12 +225,43 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         queue_size=int(rec_raw.get("queue_size", 120)),
     )
 
+    vis_raw = _section("vision")
+    vis_defaults = VisionConfig()
+    vision_cfg = VisionConfig(
+        playfield_x1=int(vis_raw.get("playfield_x1", vis_defaults.playfield_x1)),
+        playfield_x2=int(vis_raw.get("playfield_x2", vis_defaults.playfield_x2)),
+        hp_x1=int(vis_raw.get("hp_x1", vis_defaults.hp_x1)),
+        hp_y1=int(vis_raw.get("hp_y1", vis_defaults.hp_y1)),
+        hp_x2=int(vis_raw.get("hp_x2", vis_defaults.hp_x2)),
+        hp_y2=int(vis_raw.get("hp_y2", vis_defaults.hp_y2)),
+        floor_y1=int(vis_raw.get("floor_y1", vis_defaults.floor_y1)),
+        floor_y2=int(vis_raw.get("floor_y2", vis_defaults.floor_y2)),
+        floor_surface_y=int(vis_raw.get("floor_surface_y", vis_defaults.floor_surface_y)),
+        min_cliff_width=int(vis_raw.get("min_cliff_width", vis_defaults.min_cliff_width)),
+        floor_close_width=int(vis_raw.get("floor_close_width", vis_defaults.floor_close_width)),
+        player_x1=int(vis_raw.get("player_x1", vis_defaults.player_x1)),
+        player_x2=int(vis_raw.get("player_x2", vis_defaults.player_x2)),
+        player_y1=int(vis_raw.get("player_y1", vis_defaults.player_y1)),
+        player_y2=int(vis_raw.get("player_y2", vis_defaults.player_y2)),
+        ref_player_x=int(vis_raw.get("ref_player_x", vis_defaults.ref_player_x)),
+        on_ground_tol_y=int(vis_raw.get("on_ground_tol_y", vis_defaults.on_ground_tol_y)),
+        chandelier_y1=int(vis_raw.get("chandelier_y1", vis_defaults.chandelier_y1)),
+        chandelier_y2=int(vis_raw.get("chandelier_y2", vis_defaults.chandelier_y2)),
+        loading_std_threshold=float(vis_raw.get("loading_std_threshold", vis_defaults.loading_std_threshold)),
+        settlement_white_frac=float(vis_raw.get("settlement_white_frac", vis_defaults.settlement_white_frac)),
+        countdown_box_frac=float(vis_raw.get("countdown_box_frac", vis_defaults.countdown_box_frac)),
+        enable_provisional_pickups=bool(
+            vis_raw.get("enable_provisional_pickups", vis_defaults.enable_provisional_pickups)
+        ),
+    )
+
     cfg = AppConfig(
         window=window_cfg,
         capture=capture_cfg,
         hotkeys=hotkeys_cfg,
         humanizer=humanizer_cfg,
         recording=recording_cfg,
+        vision=vision_cfg,
     )
     validate_config(cfg)
     return cfg

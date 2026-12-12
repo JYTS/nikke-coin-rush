@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from coinrush.config import AppConfig, load_config, validate_config
+from coinrush.vision import GameState, VisionConfig, VisionDetector
+
+
+def _blank_frame() -> np.ndarray:
+    return np.full((720, 1280, 3), 25, dtype=np.uint8)
+
+
+def _draw_hud(frame: np.ndarray, hp_frac: float = 0.8) -> None:
+    # Yellow distance banner on top-left of playfield (BGR)
+    cv2.rectangle(frame, (430, 20), (540, 60), (20, 210, 240), -1)
+    # Orange pause button on top-right
+    cv2.rectangle(frame, (785, 20), (825, 65), (20, 140, 245), -1)
+    # HP bar ROI: x=493..784, y=81..95 -> bright blue BGR (235, 130, 20)
+    fill_w = int(round((784 - 493) * hp_frac))
+    if fill_w > 0:
+        cv2.rectangle(frame, (493, 81), (493 + fill_w, 95), (235, 130, 20), -1)
+
+
+def _draw_floor(frame: np.ndarray, spans: list[tuple[int, int]]) -> None:
+    for x1, x2 in spans:
+        # Red carpet band y=565..576: BGR (30, 45, 155)
+        cv2.rectangle(frame, (x1, 565), (x2, 576), (30, 45, 155), -1)
+
+
+def _draw_player(frame: np.ndarray, cx: int, cy: int, with_eyes: bool = True, shield: bool = False) -> None:
+    # Thick black outline + blonde hair + pale face
+    cv2.rectangle(frame, (cx - 22, cy - 32), (cx + 22, cy + 32), (8, 8, 8), -1)
+    cv2.rectangle(frame, (cx - 17, cy - 26), (cx + 17, cy - 2), (105, 205, 225), -1)  # blonde hair
+    cv2.rectangle(frame, (cx - 14, cy - 2), (cx + 14, cy + 24), (210, 225, 240), -1)  # pale face/body
+    if with_eyes:
+        cv2.rectangle(frame, (cx - 9, cy + 2), (cx - 2, cy + 10), (70, 200, 60), -1)
+        cv2.rectangle(frame, (cx + 2, cy + 2), (cx + 9, cy + 10), (70, 200, 60), -1)
+    if shield:
+        cv2.circle(frame, (cx, cy), 58, (240, 220, 40), 4)
+
+
+def test_detector_rejects_invalid_shape_and_dtype() -> None:
+    det = VisionDetector()
+    with pytest.raises(ValueError):
+        det.analyze(np.zeros((480, 640, 3), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        det.analyze(np.zeros((720, 1280, 3), dtype=np.float32))
+
+
+def test_detector_loading_settlement_unknown_countdown_gameover() -> None:
+    det = VisionDetector()
+
+    # LOADING (near-black)
+    black = np.zeros((720, 1280, 3), dtype=np.uint8)
+    assert det.analyze(black).state == GameState.LOADING
+
+    # UNKNOWN (textured dark playfield, no HUD)
+    noise = np.full((720, 1280, 3), 45, dtype=np.uint8)
+    noise[::2, ::2] = 75
+    assert det.analyze(noise).state == GameState.UNKNOWN
+
+    # SETTLEMENT (bright white panel in center)
+    settle = _blank_frame()
+    cv2.rectangle(settle, (480, 150), (800, 620), (245, 245, 245), -1)
+    assert det.analyze(settle).state == GameState.SETTLEMENT
+
+    # COUNTDOWN (HUD + blue/yellow film-reel box in center)
+    cd = _blank_frame()
+    _draw_hud(cd, hp_frac=1.0)
+    cv2.rectangle(cd, (510, 240), (770, 420), (20, 200, 240), -1)
+    cv2.rectangle(cd, (535, 265), (745, 395), (170, 95, 20), -1)
+    res_cd = det.analyze(cd)
+    assert res_cd.state == GameState.COUNTDOWN
+    assert res_cd.hp_ratio == pytest.approx(1.0, abs=0.02)
+
+    # GAME_OVER_PENDING (HUD + hp=0)
+    gop = _blank_frame()
+    _draw_hud(gop, hp_frac=0.0)
+    assert det.analyze(gop).state == GameState.GAME_OVER_PENDING
+
+
+def test_ground_cliffs_immune_to_gold_dome_and_detects_obstacles_chandeliers_coins() -> None:
+    det = VisionDetector()
+    frame = _blank_frame()
+    _draw_hud(frame, hp_frac=0.75)
+    # Solid ground x=372..640, then open cliff x=640..908
+    _draw_floor(frame, [(372, 640)])
+    # Bright gold dome inside the cliff (must NOT split cliff!)
+    cv2.circle(frame, (780, 580), 90, (40, 190, 230), -1)
+
+    # Player standing on ground (feet_y ~ 562)
+    _draw_player(frame, cx=445, cy=528, with_eyes=True, shield=False)
+
+    # Red table obstacle at x=530..575
+    cv2.rectangle(frame, (530, 530), (575, 560), (25, 30, 210), -1)
+    # Green laser at x=600..720 with red stanchion caps at ends
+    cv2.rectangle(frame, (600, 540), (720, 550), (60, 235, 60), -1)
+    cv2.rectangle(frame, (595, 535), (605, 560), (20, 20, 220), -1)
+    cv2.rectangle(frame, (715, 535), (725, 560), (20, 20, 220), -1)
+
+    # Chandelier in y=200..290, x=680..790: dark outline + bright cream lamps
+    cv2.rectangle(frame, (680, 200), (790, 290), (10, 10, 10), -1)
+    cv2.rectangle(frame, (692, 220), (778, 265), (170, 235, 250), -1)
+
+    # Two adjacent gold coins (separated by 4px black border) -> must stay 2 separate coins!
+    for cx in (510, 548):
+        cv2.circle(frame, (cx, 440), 17, (10, 10, 10), -1)
+        cv2.circle(frame, (cx, 440), 14, (30, 205, 240), -1)
+
+    # Silver coin
+    cv2.circle(frame, (590, 440), 17, (10, 10, 10), -1)
+    cv2.circle(frame, (590, 440), 14, (195, 190, 185), -1)
+
+    # Shield & magnet pickups
+    cv2.rectangle(frame, (640, 420), (675, 455), (220, 40, 180), -1)
+    cv2.rectangle(frame, (710, 420), (728, 452), (20, 20, 230), -1)
+    cv2.rectangle(frame, (728, 420), (746, 452), (235, 110, 20), -1)
+
+    p = det.analyze(frame)
+    assert p.state == GameState.PLAYING
+    assert p.hp_ratio == pytest.approx(0.75, abs=0.02)
+    assert p.has_ground_under_player is True
+    assert len(p.cliffs) == 1
+    assert p.cliffs[0].x1 == pytest.approx(641, abs=3)
+    assert p.next_cliff_dist_px == pytest.approx(641 - 445, abs=3)
+
+    assert p.player.detected is True
+    assert p.player.on_ground is True
+    assert p.player.shielded is False
+
+    kinds = [o.kind for o in p.obstacles]
+    assert kinds == ["table", "laser"]
+    assert p.obstacles[0].dist_px < p.obstacles[1].dist_px
+
+    assert len(p.chandeliers) == 1
+    assert 680 <= p.chandeliers[0].anchor_x <= 790
+
+    c_kinds = [c.kind for c in p.collectibles]
+    assert c_kinds.count("gold_coin") == 2
+    assert c_kinds.count("silver_coin") == 1
+    assert "shield" in c_kinds
+    assert "magnet" in c_kinds
+
+
+def test_player_somersault_without_eyes_and_shield_ring_vs_partial_cyan() -> None:
+    det = VisionDetector()
+
+    # Somersaulting player (no green eyes) + single-side cyan popup (NOT shield!)
+    f1 = _blank_frame()
+    _draw_hud(f1, hp_frac=0.9)
+    _draw_floor(f1, [(372, 908)])
+    _draw_player(f1, cx=445, cy=320, with_eyes=False, shield=False)
+    # Cyan blob only on right side (simulating HOLD popup)
+    cv2.circle(f1, (505, 320), 22, (240, 220, 40), 4)
+    p1 = det.analyze(f1)
+    assert p1.player.detected is True
+    assert p1.player.on_ground is False
+    assert p1.player.shielded is False
+
+    # Full 4-quadrant shield ring around player
+    f2 = _blank_frame()
+    _draw_hud(f2, hp_frac=0.9)
+    _draw_floor(f2, [(372, 908)])
+    _draw_player(f2, cx=445, cy=320, with_eyes=False, shield=True)
+    p2 = det.analyze(f2)
+    assert p2.player.detected is True
+    assert p2.player.shielded is True
+
+
+def test_vision_config_toml_load_and_validation(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "vis.toml"
+    cfg_path.write_text("[vision]\nref_player_x = 450\nenable_provisional_pickups = true\n", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    assert cfg.vision.ref_player_x == 450
+    assert cfg.vision.enable_provisional_pickups is True
+
+    bad = AppConfig()
+    bad.vision.playfield_x1 = 920
+    with pytest.raises(ValueError, match="playfield"):
+        validate_config(bad)

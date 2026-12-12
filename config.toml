@@ -32,3 +32,28 @@ hold_jitter_max = 0.10
 [recording]
 dir = "recordings"
 queue_size = 120
+
+[vision]
+playfield_x1 = 368
+playfield_x2 = 912
+hp_x1 = 493
+hp_y1 = 81
+hp_x2 = 784
+hp_y2 = 95
+floor_y1 = 565
+floor_y2 = 576
+floor_surface_y = 562
+min_cliff_width = 24
+floor_close_width = 11
+player_x1 = 400
+player_x2 = 490
+player_y1 = 190
+player_y2 = 600
+ref_player_x = 445
+on_ground_tol_y = 14
+chandelier_y1 = 185
+chandelier_y2 = 365
+loading_std_threshold = 4.0
+settlement_white_frac = 0.35
+countdown_box_frac = 0.22
+enable_provisional_pickups = false
