@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,11 +101,27 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("hotkeys.toggle and hotkeys.stop must be different")
 
     h = cfg.humanizer
-    if h.reaction_min_ms < 0 or h.reaction_sd_ms < 0:
+    float_fields = (
+        ("reaction_mean_ms", h.reaction_mean_ms),
+        ("reaction_sd_ms", h.reaction_sd_ms),
+        ("reaction_min_ms", h.reaction_min_ms),
+        ("reaction_max_ms", h.reaction_max_ms),
+        ("tap_mean_ms", h.tap_mean_ms),
+        ("tap_sd_ms", h.tap_sd_ms),
+        ("tap_min_ms", h.tap_min_ms),
+        ("tap_max_ms", h.tap_max_ms),
+        ("hold_jitter_sd", h.hold_jitter_sd),
+        ("hold_jitter_max", h.hold_jitter_max),
+    )
+    for fname, fval in float_fields:
+        if not math.isfinite(fval):
+            raise ValueError(f"humanizer.{fname} must be finite")
+
+    if h.reaction_mean_ms < 0 or h.reaction_min_ms < 0 or h.reaction_sd_ms < 0:
         raise ValueError("humanizer reaction timing must be >= 0")
     if h.reaction_min_ms > h.reaction_max_ms:
         raise ValueError("humanizer reaction_min_ms must be <= reaction_max_ms")
-    if h.tap_min_ms < 0 or h.tap_sd_ms < 0:
+    if h.tap_mean_ms < 0 or h.tap_min_ms < 0 or h.tap_sd_ms < 0:
         raise ValueError("humanizer tap timing must be >= 0")
     if h.tap_min_ms > h.tap_max_ms:
         raise ValueError("humanizer tap_min_ms must be <= tap_max_ms")
@@ -128,8 +145,16 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     with resolved.open("rb") as f:
         raw = tomllib.load(f)
 
-    win_raw = raw.get("window", {})
+    def _section(name: str) -> dict:
+        sec = raw.get(name, {})
+        if not isinstance(sec, dict):
+            raise ValueError(f"Config section [{name}] must be a table")
+        return sec
+
+    win_raw = _section("window")
     title_exact = win_raw.get("title_exact")
+    if title_exact is not None and not isinstance(title_exact, str):
+        raise ValueError("window.title_exact must be a string")
     if isinstance(title_exact, str) and not title_exact.strip():
         title_exact = None
 
@@ -138,7 +163,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         title_exact=title_exact,
     )
 
-    cap_raw = raw.get("capture", {})
+    cap_raw = _section("capture")
     capture_cfg = CaptureConfig(
         fps=int(cap_raw.get("fps", 30)),
         jpeg_quality=int(cap_raw.get("jpeg_quality", 90)),
@@ -146,13 +171,13 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         out_h=int(cap_raw.get("out_h", 720)),
     )
 
-    hk_raw = raw.get("hotkeys", {})
+    hk_raw = _section("hotkeys")
     hotkeys_cfg = HotkeysConfig(
         toggle=str(hk_raw.get("toggle", "f8")).strip().lower(),
         stop=str(hk_raw.get("stop", "f9")).strip().lower(),
     )
 
-    hum_raw = raw.get("humanizer", {})
+    hum_raw = _section("humanizer")
     humanizer_cfg = HumanizerConfig(
         enabled=bool(hum_raw.get("enabled", True)),
         reaction_mean_ms=float(hum_raw.get("reaction_mean_ms", 60.0)),
@@ -167,7 +192,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         hold_jitter_max=float(hum_raw.get("hold_jitter_max", 0.10)),
     )
 
-    rec_raw = raw.get("recording", {})
+    rec_raw = _section("recording")
     recording_cfg = RecordingConfig(
         dir=str(rec_raw.get("dir", "recordings")),
         queue_size=int(rec_raw.get("queue_size", 120)),

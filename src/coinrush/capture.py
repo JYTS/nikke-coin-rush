@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import cv2
 import mss
 import numpy as np
+from mss.exception import ScreenShotError
 
 from coinrush.window import Rect
 
@@ -95,8 +96,8 @@ def client_to_norm(
     out_h: int = 720,
 ) -> tuple[float, float]:
     """Convert client pixel coordinates to normalized ``out_w x out_h`` coordinates."""
-    if client_w <= 0 or client_h <= 0:
-        raise ValueError("client_w and client_h must be > 0")
+    if client_w <= 0 or client_h <= 0 or out_w <= 0 or out_h <= 0:
+        raise ValueError("client_w, client_h, out_w, and out_h must be > 0")
     return (x * out_w / client_w, y * out_h / client_h)
 
 
@@ -109,8 +110,8 @@ def norm_to_client(
     out_h: int = 720,
 ) -> tuple[float, float]:
     """Convert normalized ``out_w x out_h`` coordinates back to client pixel coordinates."""
-    if out_w <= 0 or out_h <= 0:
-        raise ValueError("out_w and out_h must be > 0")
+    if client_w <= 0 or client_h <= 0 or out_w <= 0 or out_h <= 0:
+        raise ValueError("client_w, client_h, out_w, and out_h must be > 0")
     return (nx * client_w / out_w, ny * client_h / out_h)
 
 
@@ -119,6 +120,7 @@ class Capture:
 
     def __init__(self) -> None:
         self._local = threading.local()
+        self._warn_lock = threading.Lock()
         self._warned_clip = False
         self._warned_aspect = False
 
@@ -144,13 +146,17 @@ class Capture:
 
         vs = get_virtual_screen()
         clipped, was_clipped = clip_rect_to_virtual_screen(rect, vs)
-        if was_clipped and not self._warned_clip:
-            logger.warning(
-                "游戏窗口客户区超出虚拟桌面边界，已裁剪：%s -> %s",
-                rect,
-                clipped,
-            )
-            self._warned_clip = True
+        if was_clipped:
+            with self._warn_lock:
+                should_warn = not self._warned_clip
+                if should_warn:
+                    self._warned_clip = True
+            if should_warn:
+                logger.warning(
+                    "游戏窗口客户区超出虚拟桌面边界，已裁剪：%s -> %s",
+                    rect,
+                    clipped,
+                )
         if clipped is None:
             return None
 
@@ -160,20 +166,28 @@ class Capture:
             "width": clipped.width,
             "height": clipped.height,
         }
-        raw = self._get_sct().grab(monitor)
+        try:
+            raw = self._get_sct().grab(monitor)
+        except ScreenShotError as exc:
+            logger.warning("截图失败（可能处于锁屏/UAC/桌面切换状态）: %s", exc)
+            return None
         bgra = np.asarray(raw)
         return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
     def normalize(self, frame: np.ndarray, out_w: int = 1280, out_h: int = 720) -> np.ndarray:
         """Normalize frame to ``out_w x out_h``, warning once if aspect differs >2%."""
         h, w = frame.shape[:2]
-        if not self._warned_aspect and aspect_differs(w, h, out_w, out_h):
-            logger.warning(
-                "窗口纵横比 (%dx%d) 与目标 (%dx%d) 偏差超过 2%%，画面将直接拉伸缩放。",
-                w,
-                h,
-                out_w,
-                out_h,
-            )
-            self._warned_aspect = True
+        if aspect_differs(w, h, out_w, out_h):
+            with self._warn_lock:
+                should_warn = not self._warned_aspect
+                if should_warn:
+                    self._warned_aspect = True
+            if should_warn:
+                logger.warning(
+                    "窗口纵横比 (%dx%d) 与目标 (%dx%d) 偏差超过 2%%，画面将直接拉伸缩放。",
+                    w,
+                    h,
+                    out_w,
+                    out_h,
+                )
         return normalize_frame(frame, out_w, out_h)

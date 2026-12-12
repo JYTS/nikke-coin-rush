@@ -14,6 +14,7 @@ _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _TOKEN_QUERY = 0x0008
 _TOKEN_ELEVATION = 20
 _ERROR_ACCESS_DENIED = 5
+_ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 class _TOKEN_ELEVATION_STRUCT(ctypes.Structure):
@@ -68,6 +69,9 @@ class Win32WindowBackend:
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
+        self._user32.EnumWindows.argtypes = [_ENUM_WINDOWS_PROC, wintypes.LPARAM]
+        self._user32.EnumWindows.restype = wintypes.BOOL
+        self._user32.GetForegroundWindow.argtypes = []
         self._user32.GetForegroundWindow.restype = wintypes.HWND
         self._user32.IsWindowVisible.argtypes = [wintypes.HWND]
         self._user32.IsWindowVisible.restype = wintypes.BOOL
@@ -145,47 +149,49 @@ class Win32WindowBackend:
 
     def enum_windows(self) -> list[WindowInfo]:
         results: list[WindowInfo] = []
-        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _callback(hwnd: int, _lparam: int) -> bool:
-            visible = bool(self._user32.IsWindowVisible(hwnd))
-            minimized = bool(self._user32.IsIconic(hwnd))
-            pid_dw = wintypes.DWORD(0)
-            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
-            pid = int(pid_dw.value)
+            try:
+                visible = bool(self._user32.IsWindowVisible(hwnd))
+                minimized = bool(self._user32.IsIconic(hwnd))
+                pid_dw = wintypes.DWORD(0)
+                self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_dw))
+                pid = int(pid_dw.value)
 
-            title_len = self._user32.GetWindowTextLengthW(hwnd)
-            title = ""
-            if title_len > 0:
-                tbuf = ctypes.create_unicode_buffer(title_len + 1)
-                self._user32.GetWindowTextW(hwnd, tbuf, title_len + 1)
-                title = tbuf.value
+                title_len = self._user32.GetWindowTextLengthW(hwnd)
+                title = ""
+                if title_len > 0:
+                    tbuf = ctypes.create_unicode_buffer(title_len + 1)
+                    self._user32.GetWindowTextW(hwnd, tbuf, title_len + 1)
+                    title = tbuf.value
 
-            cbuf = ctypes.create_unicode_buffer(256)
-            self._user32.GetClassNameW(hwnd, cbuf, 256)
-            cls = cbuf.value
+                cbuf = ctypes.create_unicode_buffer(256)
+                self._user32.GetClassNameW(hwnd, cbuf, 256)
+                cls = cbuf.value
 
-            exe = self._query_exe_basename(pid) if visible else ""
-            client_rect = (
-                self._get_client_rect_screen(hwnd)
-                if (visible and not minimized)
-                else Rect(0, 0, 0, 0)
-            )
-            results.append(
-                WindowInfo(
-                    hwnd=int(hwnd),
-                    pid=pid,
-                    exe=exe,
-                    title=title,
-                    cls=cls,
-                    visible=visible,
-                    minimized=minimized,
-                    client_rect_screen=client_rect,
+                exe = self._query_exe_basename(pid) if visible else ""
+                client_rect = (
+                    self._get_client_rect_screen(hwnd)
+                    if (visible and not minimized)
+                    else Rect(0, 0, 0, 0)
                 )
-            )
+                results.append(
+                    WindowInfo(
+                        hwnd=int(hwnd),
+                        pid=pid,
+                        exe=exe,
+                        title=title,
+                        cls=cls,
+                        visible=visible,
+                        minimized=minimized,
+                        client_rect_screen=client_rect,
+                    )
+                )
+            except Exception:
+                return True
             return True
 
-        cb = enum_proc_type(_callback)
+        cb = _ENUM_WINDOWS_PROC(_callback)
         self._user32.EnumWindows(cb, 0)
         return results
 

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
 
-from coinrush.config import AppConfig, load_config, validate_config
+from coinrush.config import AppConfig, load_config, resolve_config_path, validate_config
 
 
 def test_default_config_is_valid() -> None:
@@ -64,6 +65,9 @@ def test_load_config_explicit_missing_raises(tmp_path: Path) -> None:
         lambda c: setattr(c.hotkeys, "stop", c.hotkeys.toggle),
         lambda c: setattr(c.humanizer, "reaction_min_ms", 200.0),
         lambda c: setattr(c.humanizer, "tap_min_ms", 200.0),
+        lambda c: setattr(c.humanizer, "reaction_mean_ms", -1.0),
+        lambda c: setattr(c.humanizer, "tap_mean_ms", -1.0),
+        lambda c: setattr(c.humanizer, "reaction_sd_ms", math.nan),
         lambda c: setattr(c.recording, "queue_size", 0),
     ],
 )
@@ -72,3 +76,33 @@ def test_validate_config_rejects_invalid(mutator) -> None:
     mutator(cfg)
     with pytest.raises(ValueError):
         validate_config(cfg)
+
+
+def test_load_config_rejects_non_string_title_exact_and_non_table_section(tmp_path: Path) -> None:
+    bad_title = tmp_path / "bad_title.toml"
+    bad_title.write_text("[window]\ntitle_exact = 123\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="title_exact"):
+        load_config(bad_title)
+
+    bad_section = tmp_path / "bad_sec.toml"
+    bad_section.write_text('window = "not-a-table"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="table"):
+        load_config(bad_section)
+
+
+def test_resolve_config_path_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    explicit = tmp_path / "explicit.toml"
+    explicit.write_text("[capture]\nfps = 45\n", encoding="utf-8")
+    assert resolve_config_path(explicit) == explicit
+
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    # Falls back to repo root config.toml when CWD lacks one
+    fallback = resolve_config_path(None)
+    assert fallback is not None and fallback.name == "config.toml"
+
+    # Prefers CWD/config.toml when present
+    local_cfg = cwd_dir / "config.toml"
+    local_cfg.write_text("[capture]\nfps = 20\n", encoding="utf-8")
+    assert resolve_config_path(None) == local_cfg

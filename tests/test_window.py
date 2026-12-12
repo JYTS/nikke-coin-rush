@@ -104,3 +104,9 @@ def test_check_elevation_warns_when_target_elevated_and_bot_not_admin() -> None:
     ok_admin, msg_admin = check_elevation(target, backend, current_is_admin=True)
     assert ok_admin is True
     assert msg_admin is None
+
+    backend_unknown = FakeWindowBackend([target], elevated_pids={4242: None})
+    assert check_elevation(target, backend_unknown, current_is_admin=False) == (True, None)
+
+    backend_normal = FakeWindowBackend([target], elevated_pids={4242: False})
+    assert check_elevation(target, backend_normal, current_is_admin=False) == (True, None)

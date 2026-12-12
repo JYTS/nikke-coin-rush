@@ -6,6 +6,7 @@ import argparse
 import logging
 import sys
 import time
+import tomllib
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -79,8 +80,14 @@ def cmd_probe(cfg: AppConfig) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         out_path = out_dir / f"probe-{ts}.png"
-        if not cv2.imwrite(str(out_path), norm):
-            print(f"[错误] 保存截图失败: {out_path}")
+        ok_enc, buf = cv2.imencode(".png", norm)
+        if not ok_enc:
+            print(f"[错误] 编码截图失败: {out_path}")
+            return 2
+        try:
+            out_path.write_bytes(buf.tobytes())
+        except OSError as exc:
+            print(f"[错误] 保存截图失败: {out_path} ({exc})")
             return 2
         print(f"已保存归一化截图 ({cfg.capture.out_w}x{cfg.capture.out_h}): {out_path}")
         if is_near_uniform(norm):
@@ -182,7 +189,11 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if dpi_status is not None:
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
 
-    cfg = load_config(args.config)
+    try:
+        cfg = load_config(args.config)
+    except (FileNotFoundError, tomllib.TOMLDecodeError, ValueError) as exc:
+        print(f"[错误] 配置文件加载或校验失败: {exc}", file=sys.stderr)
+        return 2
     if args.command == "probe":
         return cmd_probe(cfg)
     if args.command == "input-test":
