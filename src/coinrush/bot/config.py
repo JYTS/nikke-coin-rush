@@ -1,0 +1,45 @@
+"""Decision policy and perception tracker configuration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass
+class BotConfig:
+    target_fps: int = 45
+    default_vx_px_s: float = 560.0
+    min_vx_px_s: float = 420.0
+    max_vx_px_s: float = 820.0
+    vx_ema_alpha: float = 0.25
+    grounded_y_min: float = 495.0
+    obs_jump_ttc_s: float = 0.25
+    obs_jump_min_px: float = 105.0
+    obs_jump_max_px: float = 195.0
+    cliff_jump_ttc_s: float = 0.16
+    cliff_jump_min_px: float = 65.0
+    cliff_jump_max_px: float = 125.0
+    jump_cooldown_s: float = 0.22
+    grapple_after_jump_min_s: float = 0.055
+    grapple_release_cooldown_s: float = 0.15
+    grapple_approach_lead_s: float = 0.16
+    grapple_min_dist_px: float = 165.0
+    grapple_max_dist_px: float = 255.0
+    grapple_min_player_y: float = 310.0
+    grapple_max_player_y: float = 480.0
+    grapple_min_hold_s: float = 0.25
+    grapple_max_hold_s: float = 0.90
+    grapple_travel_px: float = 390.0
+    grapple_ceiling_y: float = 240.0
+    tap_mean_ms: float = 95.0
+    tap_sd_ms: float = 10.0
+    tap_min_ms: float = 70.0
+    tap_max_ms: float = 120.0
+    dist_jitter_px: float = 8.0
+    hold_jitter_s: float = 0.025
+    enable_human_jitter: bool = True
+    jump_for_pickups: bool = True
+    pickup_min_px: float = 65.0
+    pickup_max_px: float = 135.0
+    pickup_max_cy: float = 485.0
+    pickup_clear_ahead_px: float = 340.0

@@ -106,3 +106,25 @@ def test_resolve_config_path_precedence(tmp_path: Path, monkeypatch: pytest.Monk
     local_cfg = cwd_dir / "config.toml"
     local_cfg.write_text("[capture]\nfps = 20\n", encoding="utf-8")
     assert resolve_config_path(None) == local_cfg
+
+
+def test_bot_config_toml_load_and_validation(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "bot.toml"
+    cfg_path.write_text(
+        "[bot]\ntarget_fps = 50\ndefault_vx_px_s = 600.0\nenable_human_jitter = false\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.bot.target_fps == 50
+    assert cfg.bot.default_vx_px_s == 600.0
+    assert cfg.bot.enable_human_jitter is False
+
+    bad_vx = AppConfig()
+    bad_vx.bot.default_vx_px_s = 900.0
+    with pytest.raises(ValueError, match="vx"):
+        validate_config(bad_vx)
+
+    bad_alpha = AppConfig()
+    bad_alpha.bot.vx_ema_alpha = 0.0
+    with pytest.raises(ValueError, match="vx_ema_alpha"):
+        validate_config(bad_alpha)

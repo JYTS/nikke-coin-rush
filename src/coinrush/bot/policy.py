@@ -1,0 +1,228 @@
+"""Non-blocking rule-based decision state machine for MADE IN RUSH."""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+
+from coinrush.bot.config import BotConfig
+from coinrush.bot.tracker import TrackedState
+from coinrush.vision.types import FramePerception, GameState
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _overlaps_rel(x1: int, x2: int, ref_x: int, lo: float, hi: float) -> bool:
+    return x2 >= (ref_x + lo) and x1 <= (ref_x + hi)
+
+
+@dataclass(frozen=True)
+class ActionDecision:
+    desired_space_down: bool
+    state: str
+    reason: str
+
+
+class BotPolicy:
+    """Tick-driven state machine outputting desired SPACE state with latched jitter."""
+
+    def __init__(
+        self,
+        bot_cfg: BotConfig | None = None,
+        ref_player_x: int = 445,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._cfg = bot_cfg if bot_cfg is not None else BotConfig()
+        self._ref_x = int(ref_player_x)
+        self._rng = rng if rng is not None else random.Random()
+        self.reset()
+
+    def reset(self) -> None:
+        self._state = "IDLE"
+        self._last_jump_start_t = -math.inf
+        self._tap_release_t = -math.inf
+        self._jump_release_t = -math.inf
+        self._grapple_start_t = -math.inf
+        self._grapple_release_t = -math.inf
+        self._latched_hold_jitter_s = 0.0
+        self._latched_dist_jitter_px = self._sample_dist_jitter()
+
+    def _sample_dist_jitter(self) -> float:
+        if not self._cfg.enable_human_jitter or self._cfg.dist_jitter_px <= 0.0:
+            return 0.0
+        return self._rng.uniform(-self._cfg.dist_jitter_px, self._cfg.dist_jitter_px)
+
+    def _sample_tap_duration(self) -> float:
+        cfg = self._cfg
+        if not cfg.enable_human_jitter:
+            return cfg.tap_mean_ms / 1000.0
+        ms = self._rng.gauss(cfg.tap_mean_ms, cfg.tap_sd_ms)
+        return _clamp(ms, cfg.tap_min_ms, cfg.tap_max_ms) / 1000.0
+
+    def _sample_hold_jitter(self) -> float:
+        if not self._cfg.enable_human_jitter or self._cfg.hold_jitter_s <= 0.0:
+            return 0.0
+        return self._rng.uniform(-self._cfg.hold_jitter_s, self._cfg.hold_jitter_s)
+
+    def _has_laser_in(self, p: FramePerception, lo: float, hi: float) -> bool:
+        return any(
+            o.kind == "laser" and _overlaps_rel(o.bbox.x1, o.bbox.x2, self._ref_x, lo, hi)
+            for o in p.obstacles
+        )
+
+    def _has_obstacle_in(self, p: FramePerception, lo: float, hi: float) -> bool:
+        return any(
+            _overlaps_rel(o.bbox.x1, o.bbox.x2, self._ref_x, lo, hi)
+            for o in p.obstacles
+        )
+
+    def _has_cliff_in(self, p: FramePerception, lo: float, hi: float) -> bool:
+        return any(
+            _overlaps_rel(c.x1, c.x2, self._ref_x, lo, hi)
+            for c in p.cliffs
+        )
+
+    def _safe_below(self, p: FramePerception) -> bool:
+        return (
+            p.has_ground_under_player
+            and not self._has_laser_in(p, -40.0, 90.0)
+            and not self._has_cliff_in(p, -40.0, 90.0)
+        )
+
+    def step(self, ts: TrackedState) -> ActionDecision:
+        cfg = self._cfg
+        p = ts.perception
+
+        if p.state != GameState.PLAYING:
+            self.reset()
+            return ActionDecision(False, "IDLE", "not_playing")
+
+        # 1. Active jump tap hold
+        if self._state == "JUMP_TAP":
+            if ts.t < self._tap_release_t:
+                return ActionDecision(True, "JUMP_TAP", "tap_hold")
+            self._state = "AIRBORNE"
+            self._jump_release_t = ts.t
+            self._latched_dist_jitter_px = self._sample_dist_jitter()
+            return ActionDecision(False, "AIRBORNE", "tap_release")
+
+        # 2. Active chandelier grapple hold
+        if self._state == "GRAPPLING":
+            hold_elapsed = ts.t - self._grapple_start_t
+            target_hold_s = _clamp(
+                cfg.grapple_travel_px / ts.vx_px_s + self._latched_hold_jitter_s,
+                cfg.grapple_min_hold_s,
+                cfg.grapple_max_hold_s,
+            )
+            safe_below = self._safe_below(p)
+            hit_max = hold_elapsed >= cfg.grapple_max_hold_s
+            hit_uncond_cap = hold_elapsed >= (target_hold_s + 0.15)
+            hit_target_safe = hold_elapsed >= target_hold_s and safe_below
+            hit_ceiling_safe = (
+                hold_elapsed >= cfg.grapple_min_hold_s
+                and ts.eff_feet_y is not None
+                and ts.eff_feet_y < cfg.grapple_ceiling_y
+                and safe_below
+            )
+            if hit_max or hit_uncond_cap or hit_target_safe or hit_ceiling_safe:
+                self._state = "AIRBORNE"
+                self._grapple_release_t = ts.t
+                self._latched_dist_jitter_px = self._sample_dist_jitter()
+                return ActionDecision(False, "AIRBORNE", "grapple_release")
+            return ActionDecision(True, "GRAPPLING", "grapple_hold")
+
+        # 3. Landed transition
+        if (
+            self._state == "AIRBORNE"
+            and ts.grounded
+            and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
+        ):
+            self._state = "IDLE"
+
+        dj = self._latched_dist_jitter_px
+
+        # 4. Airborne grapple check
+        if (
+            (self._state == "AIRBORNE" or not ts.grounded)
+            and (ts.t - self._jump_release_t) >= cfg.grapple_after_jump_min_s
+            and (ts.t - self._grapple_release_t) >= cfg.grapple_release_cooldown_s
+        ):
+            height_ok = ts.eff_feet_y is None or (
+                cfg.grapple_min_player_y <= ts.eff_feet_y <= cfg.grapple_max_player_y
+            )
+            if height_ok:
+                lo_ch = cfg.grapple_min_dist_px + dj
+                hi_ch = cfg.grapple_max_dist_px + dj
+                has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
+                if has_target_ch:
+                    worth = (
+                        self._has_laser_in(p, -50.0, 280.0)
+                        or self._has_cliff_in(p, -50.0, 280.0)
+                        or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
+                    )
+                    if worth:
+                        self._state = "GRAPPLING"
+                        self._grapple_start_t = ts.t
+                        self._latched_hold_jitter_s = self._sample_hold_jitter()
+                        return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+
+        # 5. Ground / edge jump check
+        if (
+            (self._state == "IDLE" or ts.grounded)
+            and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
+        ):
+            obs_trigger = _clamp(
+                ts.vx_px_s * cfg.obs_jump_ttc_s,
+                cfg.obs_jump_min_px,
+                cfg.obs_jump_max_px,
+            ) + dj
+            cliff_trigger = _clamp(
+                ts.vx_px_s * cfg.cliff_jump_ttc_s,
+                cfg.cliff_jump_min_px,
+                cfg.cliff_jump_max_px,
+            ) + dj
+            ch_lead = ts.vx_px_s * cfg.grapple_approach_lead_s
+
+            reason: str | None = None
+            if self._has_obstacle_in(p, -10.0, obs_trigger):
+                reason = "jump_obstacle"
+            elif p.next_cliff_dist_px is not None and 0.0 <= p.next_cliff_dist_px <= cliff_trigger:
+                reason = "jump_cliff"
+            elif not p.has_ground_under_player and ts.eff_feet_y is not None and ts.eff_feet_y >= 485.0:
+                reason = "jump_edge"
+            elif (
+                any(
+                    (cfg.grapple_min_dist_px + ch_lead + dj)
+                    <= ch.dist_px
+                    <= (cfg.grapple_max_dist_px + ch_lead + dj)
+                    for ch in ts.valid_chandeliers
+                )
+                and (self._has_laser_in(p, 0.0, 380.0) or self._has_cliff_in(p, 0.0, 380.0))
+                and not self._has_obstacle_in(p, -10.0, 60.0)
+            ):
+                reason = "jump_for_chandelier"
+            elif cfg.jump_for_pickups:
+                has_safe_pickup = any(
+                    c.kind in ("shield", "magnet", "chocolate")
+                    and c.bbox.cy < cfg.pickup_max_cy
+                    and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= cfg.pickup_max_px
+                    for c in p.collectibles
+                )
+                if (
+                    has_safe_pickup
+                    and not self._has_obstacle_in(p, 0.0, cfg.pickup_clear_ahead_px)
+                    and not self._has_cliff_in(p, 0.0, cfg.pickup_clear_ahead_px)
+                ):
+                    reason = "jump_pickup"
+
+            if reason is not None:
+                tap_dur = self._sample_tap_duration()
+                self._state = "JUMP_TAP"
+                self._last_jump_start_t = ts.t
+                self._tap_release_t = ts.t + tap_dur
+                return ActionDecision(True, "JUMP_TAP", reason)
+
+        return ActionDecision(False, self._state, "hold_none")

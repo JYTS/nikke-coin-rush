@@ -16,6 +16,7 @@ out_h = 720
 toggle = "f8"
 stop = "f9"
 
+# 仅用于 input-test 阻塞式测试；局内自动跑图 (run / bot-eval) 请看下方的 [bot]
 [humanizer]
 enabled = true
 reaction_mean_ms = 60.0
@@ -57,3 +58,42 @@ loading_std_threshold = 4.0
 settlement_white_frac = 0.35
 countdown_box_frac = 0.22
 enable_provisional_pickups = false
+
+# 局内非阻塞自动决策状态机参数 (run / bot-eval)
+[bot]
+target_fps = 45
+default_vx_px_s = 560.0
+min_vx_px_s = 420.0
+max_vx_px_s = 820.0
+vx_ema_alpha = 0.25
+grounded_y_min = 495.0
+obs_jump_ttc_s = 0.25
+obs_jump_min_px = 105.0
+obs_jump_max_px = 195.0
+cliff_jump_ttc_s = 0.16
+cliff_jump_min_px = 65.0
+cliff_jump_max_px = 125.0
+jump_cooldown_s = 0.22
+grapple_after_jump_min_s = 0.055
+grapple_release_cooldown_s = 0.15
+grapple_approach_lead_s = 0.16
+grapple_min_dist_px = 165.0
+grapple_max_dist_px = 255.0
+grapple_min_player_y = 310.0
+grapple_max_player_y = 480.0
+grapple_min_hold_s = 0.25
+grapple_max_hold_s = 0.90
+grapple_travel_px = 390.0
+grapple_ceiling_y = 240.0
+tap_mean_ms = 95.0
+tap_sd_ms = 10.0
+tap_min_ms = 70.0
+tap_max_ms = 120.0
+dist_jitter_px = 8.0
+hold_jitter_s = 0.025
+enable_human_jitter = true
+jump_for_pickups = true
+pickup_min_px = 65.0
+pickup_max_px = 135.0
+pickup_max_cy = 485.0
+pickup_clear_ahead_px = 340.0

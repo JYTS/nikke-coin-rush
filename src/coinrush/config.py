@@ -7,6 +7,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from coinrush.bot.config import BotConfig
 from coinrush.vision.config import VisionConfig
 
 
@@ -59,6 +60,7 @@ class AppConfig:
     humanizer: HumanizerConfig = field(default_factory=HumanizerConfig)
     recording: RecordingConfig = field(default_factory=RecordingConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    bot: BotConfig = field(default_factory=BotConfig)
 
 
 def _repo_root() -> Path:
@@ -164,6 +166,68 @@ def validate_config(cfg: AppConfig) -> None:
         if not math.isfinite(fval) or not (0.0 < fval <= 1.0):
             raise ValueError(f"vision.{fname} must be in (0, 1]")
 
+    b = cfg.bot
+    bot_floats = (
+        ("default_vx_px_s", b.default_vx_px_s),
+        ("min_vx_px_s", b.min_vx_px_s),
+        ("max_vx_px_s", b.max_vx_px_s),
+        ("vx_ema_alpha", b.vx_ema_alpha),
+        ("grounded_y_min", b.grounded_y_min),
+        ("obs_jump_ttc_s", b.obs_jump_ttc_s),
+        ("obs_jump_min_px", b.obs_jump_min_px),
+        ("obs_jump_max_px", b.obs_jump_max_px),
+        ("cliff_jump_ttc_s", b.cliff_jump_ttc_s),
+        ("cliff_jump_min_px", b.cliff_jump_min_px),
+        ("cliff_jump_max_px", b.cliff_jump_max_px),
+        ("jump_cooldown_s", b.jump_cooldown_s),
+        ("grapple_after_jump_min_s", b.grapple_after_jump_min_s),
+        ("grapple_release_cooldown_s", b.grapple_release_cooldown_s),
+        ("grapple_approach_lead_s", b.grapple_approach_lead_s),
+        ("grapple_min_dist_px", b.grapple_min_dist_px),
+        ("grapple_max_dist_px", b.grapple_max_dist_px),
+        ("grapple_min_player_y", b.grapple_min_player_y),
+        ("grapple_max_player_y", b.grapple_max_player_y),
+        ("grapple_min_hold_s", b.grapple_min_hold_s),
+        ("grapple_max_hold_s", b.grapple_max_hold_s),
+        ("grapple_travel_px", b.grapple_travel_px),
+        ("grapple_ceiling_y", b.grapple_ceiling_y),
+        ("tap_mean_ms", b.tap_mean_ms),
+        ("tap_sd_ms", b.tap_sd_ms),
+        ("tap_min_ms", b.tap_min_ms),
+        ("tap_max_ms", b.tap_max_ms),
+        ("dist_jitter_px", b.dist_jitter_px),
+        ("hold_jitter_s", b.hold_jitter_s),
+        ("pickup_min_px", b.pickup_min_px),
+        ("pickup_max_px", b.pickup_max_px),
+        ("pickup_max_cy", b.pickup_max_cy),
+        ("pickup_clear_ahead_px", b.pickup_clear_ahead_px),
+    )
+    for fname, fval in bot_floats:
+        if not math.isfinite(fval):
+            raise ValueError(f"bot.{fname} must be finite")
+    if b.target_fps <= 0:
+        raise ValueError("bot.target_fps must be > 0")
+    if not (0.0 < b.vx_ema_alpha <= 1.0):
+        raise ValueError("bot.vx_ema_alpha must be in (0, 1]")
+    if not (0.0 < b.min_vx_px_s <= b.default_vx_px_s <= b.max_vx_px_s):
+        raise ValueError("bot vx bounds must satisfy 0 < min <= default <= max")
+    if not (0.0 <= b.grounded_y_min <= h_lim):
+        raise ValueError("bot.grounded_y_min out of bounds")
+    if b.obs_jump_ttc_s <= 0 or b.cliff_jump_ttc_s <= 0 or b.grapple_travel_px <= 0:
+        raise ValueError("bot ttc and grapple_travel_px must be > 0")
+    if b.obs_jump_min_px > b.obs_jump_max_px or b.cliff_jump_min_px > b.cliff_jump_max_px:
+        raise ValueError("bot jump px min must be <= max")
+    if b.grapple_min_dist_px > b.grapple_max_dist_px or b.grapple_min_player_y > b.grapple_max_player_y:
+        raise ValueError("bot grapple bounds min must be <= max")
+    if not (0.0 <= b.grapple_min_hold_s <= b.grapple_max_hold_s):
+        raise ValueError("bot grapple hold bounds invalid")
+    if not (0.0 <= b.tap_min_ms <= b.tap_mean_ms <= b.tap_max_ms) or b.tap_sd_ms < 0:
+        raise ValueError("bot tap timing bounds invalid")
+    if b.dist_jitter_px < 0 or b.hold_jitter_s < 0:
+        raise ValueError("bot jitter values must be >= 0")
+    if b.pickup_min_px > b.pickup_max_px or b.pickup_clear_ahead_px < 0:
+        raise ValueError("bot pickup bounds invalid")
+
 
 def load_config(path: str | Path | None = None) -> AppConfig:
     """Load configuration from TOML file (falling back to defaults) and validate."""
@@ -259,6 +323,47 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         ),
     )
 
+    bot_raw = _section("bot")
+    bd = BotConfig()
+    bot_cfg = BotConfig(
+        target_fps=int(bot_raw.get("target_fps", bd.target_fps)),
+        default_vx_px_s=float(bot_raw.get("default_vx_px_s", bd.default_vx_px_s)),
+        min_vx_px_s=float(bot_raw.get("min_vx_px_s", bd.min_vx_px_s)),
+        max_vx_px_s=float(bot_raw.get("max_vx_px_s", bd.max_vx_px_s)),
+        vx_ema_alpha=float(bot_raw.get("vx_ema_alpha", bd.vx_ema_alpha)),
+        grounded_y_min=float(bot_raw.get("grounded_y_min", bd.grounded_y_min)),
+        obs_jump_ttc_s=float(bot_raw.get("obs_jump_ttc_s", bd.obs_jump_ttc_s)),
+        obs_jump_min_px=float(bot_raw.get("obs_jump_min_px", bd.obs_jump_min_px)),
+        obs_jump_max_px=float(bot_raw.get("obs_jump_max_px", bd.obs_jump_max_px)),
+        cliff_jump_ttc_s=float(bot_raw.get("cliff_jump_ttc_s", bd.cliff_jump_ttc_s)),
+        cliff_jump_min_px=float(bot_raw.get("cliff_jump_min_px", bd.cliff_jump_min_px)),
+        cliff_jump_max_px=float(bot_raw.get("cliff_jump_max_px", bd.cliff_jump_max_px)),
+        jump_cooldown_s=float(bot_raw.get("jump_cooldown_s", bd.jump_cooldown_s)),
+        grapple_after_jump_min_s=float(bot_raw.get("grapple_after_jump_min_s", bd.grapple_after_jump_min_s)),
+        grapple_release_cooldown_s=float(bot_raw.get("grapple_release_cooldown_s", bd.grapple_release_cooldown_s)),
+        grapple_approach_lead_s=float(bot_raw.get("grapple_approach_lead_s", bd.grapple_approach_lead_s)),
+        grapple_min_dist_px=float(bot_raw.get("grapple_min_dist_px", bd.grapple_min_dist_px)),
+        grapple_max_dist_px=float(bot_raw.get("grapple_max_dist_px", bd.grapple_max_dist_px)),
+        grapple_min_player_y=float(bot_raw.get("grapple_min_player_y", bd.grapple_min_player_y)),
+        grapple_max_player_y=float(bot_raw.get("grapple_max_player_y", bd.grapple_max_player_y)),
+        grapple_min_hold_s=float(bot_raw.get("grapple_min_hold_s", bd.grapple_min_hold_s)),
+        grapple_max_hold_s=float(bot_raw.get("grapple_max_hold_s", bd.grapple_max_hold_s)),
+        grapple_travel_px=float(bot_raw.get("grapple_travel_px", bd.grapple_travel_px)),
+        grapple_ceiling_y=float(bot_raw.get("grapple_ceiling_y", bd.grapple_ceiling_y)),
+        tap_mean_ms=float(bot_raw.get("tap_mean_ms", bd.tap_mean_ms)),
+        tap_sd_ms=float(bot_raw.get("tap_sd_ms", bd.tap_sd_ms)),
+        tap_min_ms=float(bot_raw.get("tap_min_ms", bd.tap_min_ms)),
+        tap_max_ms=float(bot_raw.get("tap_max_ms", bd.tap_max_ms)),
+        dist_jitter_px=float(bot_raw.get("dist_jitter_px", bd.dist_jitter_px)),
+        hold_jitter_s=float(bot_raw.get("hold_jitter_s", bd.hold_jitter_s)),
+        enable_human_jitter=bool(bot_raw.get("enable_human_jitter", bd.enable_human_jitter)),
+        jump_for_pickups=bool(bot_raw.get("jump_for_pickups", bd.jump_for_pickups)),
+        pickup_min_px=float(bot_raw.get("pickup_min_px", bd.pickup_min_px)),
+        pickup_max_px=float(bot_raw.get("pickup_max_px", bd.pickup_max_px)),
+        pickup_max_cy=float(bot_raw.get("pickup_max_cy", bd.pickup_max_cy)),
+        pickup_clear_ahead_px=float(bot_raw.get("pickup_clear_ahead_px", bd.pickup_clear_ahead_px)),
+    )
+
     cfg = AppConfig(
         window=window_cfg,
         capture=capture_cfg,
@@ -266,6 +371,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         humanizer=humanizer_cfg,
         recording=recording_cfg,
         vision=vision_cfg,
+        bot=bot_cfg,
     )
     validate_config(cfg)
     return cfg

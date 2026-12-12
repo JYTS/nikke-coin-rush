@@ -7,12 +7,14 @@ import logging
 import sys
 import time
 import tomllib
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
 import cv2
 
+from coinrush.bot.eval import evaluate_bot_session
 from coinrush.capture import Capture, is_near_uniform
 from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
@@ -296,6 +298,39 @@ def cmd_vision_eval(
     return 0
 
 
+def cmd_bot_eval(
+    cfg: AppConfig,
+    session_dirs: Sequence[str],
+    seed: int,
+    no_jitter: bool,
+) -> int:
+    """Evaluate BotPolicy + PerceptionTracker offline over recorded sessions."""
+    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    for raw_dir in session_dirs:
+        try:
+            rep = evaluate_bot_session(Path(raw_dir), bot_cfg, cfg.vision, seed=seed)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[错误] 影子评估失败 ({raw_dir}): {exc}", file=sys.stderr)
+            return 1
+
+        vx_e = f"{rep.vx_early:.0f}" if rep.vx_early is not None else "-"
+        vx_m = f"{rep.vx_mid:.0f}" if rep.vx_mid is not None else "-"
+        vx_l = f"{rep.vx_late:.0f}" if rep.vx_late is not None else "-"
+        print(f"=== {rep.session_name} ===")
+        print(
+            f"  PLAYING 前台帧: {rep.playing_fg_frames} | 估算速度 vx (早/中/晚): {vx_e} / {vx_m} / {vx_l} px/s"
+        )
+        print(
+            f"  机器人动作: 跳跃={rep.bot_jumps} 钩爪={rep.bot_grapples} "
+            f"(人工前台按压={rep.human_playing_presses}) | 非 PLAYING 误触={rep.spurious_non_playing_presses}"
+        )
+        print(
+            f"  危险覆盖率: {rep.hazards_covered}/{rep.hazards_total} ({rep.hazard_coverage * 100:.1f}%) | "
+            f"触发原因={rep.reason_counts}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -326,6 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("session_dirs", nargs="+", help="一个或多个录制会话目录")
     eval_p.add_argument("--dump-dir", type=str, default=None, help="可选：导出带识别框的抽样 PNG 目录")
     eval_p.add_argument("--sample-every", type=int, default=40, help="抽样导出间隔帧数（默认 40）")
+
+    beval_p = sub.add_parser("bot-eval", help="离线影子评估决策状态机与速度估算")
+    beval_p.add_argument("session_dirs", nargs="+", help="一个或多个录制会话目录")
+    beval_p.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")
+    beval_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
     return parser
 
 
@@ -354,6 +394,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_replay(cfg, args.session_dir, args.speed, args.vision)
     if args.command == "vision-eval":
         return cmd_vision_eval(cfg, args.session_dirs, args.dump_dir, args.sample_every)
+    if args.command == "bot-eval":
+        return cmd_bot_eval(cfg, args.session_dirs, args.seed, args.no_jitter)
 
     parser.print_help(sys.stderr)
     return 2
