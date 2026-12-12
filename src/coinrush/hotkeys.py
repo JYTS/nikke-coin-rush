@@ -1,0 +1,128 @@
+"""Global hotkey listener ignoring injected keys and auto-repeat."""
+
+from __future__ import annotations
+
+import threading
+from typing import Callable
+
+from pynput import keyboard
+
+
+def parse_hotkey(name: str) -> keyboard.Key | keyboard.KeyCode:
+    """Convert a hotkey name such as 'f8' or 'space' into a pynput key object."""
+    norm = name.strip().lower()
+    if not norm:
+        raise ValueError("Hotkey name must not be empty")
+    if hasattr(keyboard.Key, norm):
+        return getattr(keyboard.Key, norm)
+    if len(norm) == 1:
+        return keyboard.KeyCode.from_char(norm)
+    raise ValueError(f"Unsupported hotkey name: {name!r}")
+
+
+def _keys_equal(a: keyboard.Key | keyboard.KeyCode | None, b: keyboard.Key | keyboard.KeyCode) -> bool:
+    if a is None:
+        return False
+    if a == b:
+        return True
+    if isinstance(a, keyboard.KeyCode) and isinstance(b, keyboard.KeyCode):
+        if a.char and b.char:
+            return a.char.lower() == b.char.lower()
+    return False
+
+
+class HotkeyListener:
+    """Non-blocking global hotkey listener with toggle/stop events."""
+
+    def __init__(
+        self,
+        toggle_key: str = "f8",
+        stop_key: str = "f9",
+        on_toggle: Callable[[bool], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
+    ) -> None:
+        self._toggle_key = parse_hotkey(toggle_key)
+        self._stop_key = parse_hotkey(stop_key)
+        self._on_toggle_cb = on_toggle
+        self._on_stop_cb = on_stop
+
+        self._lock = threading.Lock()
+        self._active = False
+        self._toggle_held = False
+        self._stop_held = False
+
+        self.toggle_event = threading.Event()
+        self.stop_event = threading.Event()
+        self._listener: keyboard.Listener | None = None
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def handle_key_event(
+        self,
+        key: keyboard.Key | keyboard.KeyCode | None,
+        pressed: bool,
+        injected: bool,
+    ) -> None:
+        """Process a key event (exposed for deterministic unit testing)."""
+        if injected or key is None:
+            return
+
+        if _keys_equal(key, self._toggle_key):
+            if pressed:
+                with self._lock:
+                    if self._toggle_held:
+                        return
+                    self._toggle_held = True
+                    self._active = not self._active
+                    active_now = self._active
+                self.toggle_event.set()
+                if self._on_toggle_cb is not None:
+                    self._on_toggle_cb(active_now)
+            else:
+                with self._lock:
+                    self._toggle_held = False
+            return
+
+        if _keys_equal(key, self._stop_key):
+            if pressed:
+                with self._lock:
+                    if self._stop_held:
+                        return
+                    self._stop_held = True
+                self.stop_event.set()
+                if self._on_stop_cb is not None:
+                    self._on_stop_cb()
+            else:
+                with self._lock:
+                    self._stop_held = False
+
+    def _on_press(self, key: keyboard.Key | keyboard.KeyCode | None, injected: bool = False) -> None:
+        self.handle_key_event(key, pressed=True, injected=injected)
+
+    def _on_release(self, key: keyboard.Key | keyboard.KeyCode | None, injected: bool = False) -> None:
+        self.handle_key_event(key, pressed=False, injected=injected)
+
+    def start(self) -> None:
+        if self._listener is not None:
+            return
+        self._listener = keyboard.Listener(
+            on_press=self._on_press,
+            on_release=self._on_release,
+        )
+        self._listener.start()
+
+    def stop(self) -> None:
+        if self._listener is not None:
+            self._listener.stop()
+            self._listener.join(timeout=2.0)
+            self._listener = None
+
+    def __enter__(self) -> HotkeyListener:
+        self.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.stop()

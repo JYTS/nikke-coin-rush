@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -14,6 +15,8 @@ import cv2
 from coinrush.capture import Capture, is_near_uniform
 from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
+from coinrush.humanizer import Humanizer
+from coinrush.input import KeyController, SendInputKeyBackend
 from coinrush.window import (
     Win32WindowBackend,
     check_elevation,
@@ -88,6 +91,65 @@ def cmd_probe(cfg: AppConfig) -> int:
     return 0
 
 
+def cmd_input_test(cfg: AppConfig) -> int:
+    """Verify simulated SPACE input against the foreground game window."""
+    backend = Win32WindowBackend()
+    target = find_game_window(cfg.window, backend)
+    if target is None:
+        print("[错误] 未找到游戏窗口，请先运行 `probe` 确认窗口与进程名。")
+        return 1
+
+    ok_elev, elev_msg = check_elevation(target, backend)
+    if not ok_elev and elev_msg:
+        print(f"[错误] {elev_msg}")
+        return 1
+
+    print(f"已匹配窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
+    print("请在 3 秒内点击/切换到 NIKKE 游戏窗口（小游戏画面）...")
+    for sec in (3, 2, 1):
+        print(f"  倒计时 {sec}...")
+        time.sleep(1.0)
+
+    if backend.foreground_hwnd() != target.hwnd:
+        print("[错误] 游戏窗口当前不在前台，已取消按键测试。")
+        return 1
+
+    humanizer = Humanizer(cfg.humanizer)
+    ctrl = KeyController(
+        backend=SendInputKeyBackend(),
+        is_foreground=lambda: backend.foreground_hwnd() == target.hwnd,
+        humanizer=humanizer,
+    )
+
+    try:
+        print("开始发送 5 次轻点 SPACE（间隔约 0.8s）...")
+        for i in range(1, 6):
+            if backend.foreground_hwnd() != target.hwnd:
+                print(f"[中断] 第 {i} 次前游戏窗口失去焦点，已停止并释放按键。")
+                ctrl.release_all()
+                return 1
+            actual = ctrl.tap("space")
+            if actual is None:
+                print(f"[失败] 第 {i} 次 tap 发送失败或窗口失焦。")
+                return 1
+            print(f"  Tap #{i}: 实际按住 {actual * 1000:.1f} ms")
+            time.sleep(0.8)
+
+        print("开始发送 1 次长按 SPACE（目标 0.50s）...")
+        actual_hold = ctrl.hold(0.50, key="space")
+        if actual_hold is None:
+            print("[失败] 长按发送失败或窗口失焦。")
+            return 1
+        print(f"  Hold: 实际按住 {actual_hold * 1000:.1f} ms")
+        print("按键测试完成！请确认游戏中角色是否正常起跳。")
+        return 0
+    except KeyboardInterrupt:
+        print("\n[中断] 收到 Ctrl+C，正在释放所有按键...")
+        return 130
+    finally:
+        ctrl.release_all()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -106,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("probe", help="检测 DPI、候选游戏窗口、权限并保存一张测试截图")
+    sub.add_parser("input-test", help="倒计时 3 秒后向游戏窗口发送测试用 SPACE 轻点与长按")
     return parser
 
 
@@ -122,6 +185,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     cfg = load_config(args.config)
     if args.command == "probe":
         return cmd_probe(cfg)
+    if args.command == "input-test":
+        return cmd_input_test(cfg)
 
     parser.print_help(sys.stderr)
     return 2

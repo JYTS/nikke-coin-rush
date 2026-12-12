@@ -1,0 +1,218 @@
+"""Win32 SendInput keyboard controller with foreground safety for key-down."""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import logging
+import threading
+import time
+import weakref
+from ctypes import wintypes
+from typing import Callable, Protocol
+
+from coinrush.humanizer import Humanizer
+
+logger = logging.getLogger(__name__)
+
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_SCANCODE = 0x0008
+
+SCANCODES: dict[str, int] = {
+    "space": 0x39,
+}
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("union", _INPUT_UNION),
+    ]
+
+
+class KeyBackend(Protocol):
+    def send(self, scancode: int, up: bool) -> bool: ...
+
+
+class SendInputKeyBackend:
+    """Real Win32 SendInput backend using hardware scancodes."""
+
+    def __init__(self) -> None:
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SendInput.argtypes = [
+            wintypes.UINT,
+            ctypes.POINTER(_INPUT),
+            ctypes.c_int,
+        ]
+        self._user32.SendInput.restype = wintypes.UINT
+
+    def send(self, scancode: int, up: bool) -> bool:
+        flags = _KEYEVENTF_SCANCODE | (_KEYEVENTF_KEYUP if up else 0)
+        inp = _INPUT(
+            type=_INPUT_KEYBOARD,
+            union=_INPUT_UNION(
+                ki=_KEYBDINPUT(
+                    wVk=0,
+                    wScan=scancode,
+                    dwFlags=flags,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        sent = int(self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+        if sent != 1:
+            err = ctypes.get_last_error()
+            logger.error(
+                "SendInput failed (scancode=0x%X, up=%s, sent=%d, winerr=%d)",
+                scancode,
+                up,
+                sent,
+                err,
+            )
+            return False
+        return True
+
+
+def _resolve_scancode(key: str) -> int:
+    code = SCANCODES.get(key.lower())
+    if code is None:
+        raise ValueError(f"Unsupported key name: {key!r}")
+    return code
+
+
+class KeyController:
+    """High-level key controller ensuring key-down requires focus while key-up never blocks."""
+
+    def __init__(
+        self,
+        backend: KeyBackend,
+        is_foreground: Callable[[], bool],
+        humanizer: Humanizer,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        register_atexit: bool = True,
+    ) -> None:
+        self._backend = backend
+        self._is_foreground = is_foreground
+        self._humanizer = humanizer
+        self._sleep = sleep_fn
+        self._lock = threading.Lock()
+        self._pressed: set[str] = set()
+        if register_atexit:
+            ref = weakref.ref(self)
+
+            def _cleanup() -> None:
+                ctrl = ref()
+                if ctrl is not None:
+                    ctrl.release_all()
+
+            atexit.register(_cleanup)
+
+    @property
+    def pressed_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._pressed)
+
+    def down(self, key: str = "space") -> bool:
+        """Press ``key`` only if the game window is currently foreground."""
+        sc = _resolve_scancode(key)
+        if not self._is_foreground():
+            logger.debug("Refusing key-down(%s): target window is not foreground", key)
+            return False
+        if self._backend.send(sc, up=False):
+            with self._lock:
+                self._pressed.add(key.lower())
+            return True
+        return False
+
+    def up(self, key: str = "space") -> bool:
+        """Release ``key`` unconditionally (never blocked by focus loss)."""
+        sc = _resolve_scancode(key)
+        ok = self._backend.send(sc, up=True)
+        with self._lock:
+            self._pressed.discard(key.lower())
+        return ok
+
+    def release_all(self) -> None:
+        """Release every currently tracked pressed key regardless of focus."""
+        with self._lock:
+            keys = list(self._pressed)
+        for key in keys:
+            sc = _resolve_scancode(key)
+            self._backend.send(sc, up=True)
+            with self._lock:
+                self._pressed.discard(key)
+
+    def tap(self, key: str = "space", use_reaction: bool = False) -> float | None:
+        """Perform a humanized tap. Returns actual hold duration (s) or None if blocked."""
+        if use_reaction:
+            delay = self._humanizer.reaction_delay()
+            if delay > 0.0:
+                self._sleep(delay)
+        hold_s = self._humanizer.tap_duration()
+        t0 = time.perf_counter()
+        if not self.down(key):
+            return None
+        try:
+            if hold_s > 0.0:
+                self._sleep(hold_s)
+        finally:
+            self.up(key)
+        return time.perf_counter() - t0
+
+    def hold(self, duration: float, key: str = "space", use_reaction: bool = False) -> float | None:
+        """Hold ``key`` for jittered ``duration`` seconds. Returns actual hold (s) or None."""
+        if use_reaction:
+            delay = self._humanizer.reaction_delay()
+            if delay > 0.0:
+                self._sleep(delay)
+        target_s = self._humanizer.jitter_hold(duration)
+        t0 = time.perf_counter()
+        if not self.down(key):
+            return None
+        try:
+            if target_s > 0.0:
+                self._sleep(target_s)
+        finally:
+            self.up(key)
+        return time.perf_counter() - t0
