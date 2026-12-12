@@ -235,3 +235,51 @@ def test_non_default_narrow_rois_do_not_crash_and_provisional_pickups() -> None:
     on_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=True)).analyze(f_pick).collectibles]
     assert "chocolate" in on_items
     assert "blueprint" in on_items
+
+
+def test_orange_red_low_hp_and_non_black_settlement_banner_rejection() -> None:
+    det = VisionDetector()
+
+    # Orange (~40%) and red (~20%) low-HP bars must be detected as PLAYING, NOT GAME_OVER_PENDING
+    for bgr_color, frac in [((10, 125, 245), 0.40), ((20, 20, 230), 0.20)]:
+        frame = _blank_frame()
+        _draw_hud(frame, hp_frac=0.0)
+        fill_w = int(round((784 - 493) * frac))
+        cv2.rectangle(frame, (493, 81), (493 + fill_w, 95), bgr_color, -1)
+        _draw_floor(frame, [(372, 908)])
+        res = det.analyze(frame)
+        assert res.state == GameState.PLAYING
+        assert res.hp_ratio == pytest.approx(frac, abs=0.02)
+
+    # White center panel WITHOUT black '训练结果' banner must NOT trigger SETTLEMENT
+    non_settle = _blank_frame()
+    cv2.rectangle(non_settle, (480, 150), (800, 620), (245, 245, 245), -1)
+    cv2.rectangle(non_settle, (545, 68), (735, 108), (200, 200, 200), -1)
+    assert det.analyze(non_settle).state != GameState.SETTLEMENT
+
+
+def test_rush_mode_and_golden_transition_flash() -> None:
+    det = VisionDetector()
+
+    # Golden RUSH speed-line flash: HUD + bright golden playfield -> PLAYING + is_transition=True, not SETTLEMENT
+    flash = _blank_frame()
+    _draw_hud(flash, hp_frac=0.7)
+    cv2.rectangle(flash, (480, 150), (800, 620), (30, 185, 250), -1)
+    res_flash = det.analyze(flash)
+    assert res_flash.state == GameState.PLAYING
+    assert res_flash.is_transition is True
+    assert res_flash.cliffs == ()
+    assert res_flash.obstacles == ()
+
+    # RUSH bonus stage: HUD + cyan blueprint icon + red neon floor reflection + timer bar=0 -> PLAYING + is_rush=True
+    rush = _blank_frame()
+    _draw_hud(rush, hp_frac=0.0)
+    cv2.rectangle(rush, (445, 62), (500, 118), (240, 200, 40), -1)  # cyan blueprint badge
+    cv2.rectangle(rush, (520, 535), (580, 560), (25, 30, 210), -1)  # pink/red floor reflection
+    res_rush = det.analyze(rush)
+    assert res_rush.state == GameState.PLAYING
+    assert res_rush.is_rush is True
+    assert res_rush.is_transition is False
+    assert res_rush.obstacles == ()
+    assert res_rush.cliffs == ()
+    assert res_rush.has_ground_under_player is True

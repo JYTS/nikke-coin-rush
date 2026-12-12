@@ -19,8 +19,14 @@ def test_is_settlement_ready_detects_orange_restart_button() -> None:
     frame = np.full((720, 1280, 3), 240, dtype=np.uint8)
     assert is_settlement_ready(frame) is False
 
-    # Draw orange button in x=640..790, y=600..670 (BGR ~ (20, 140, 245))
+    # Bright golden/orange speed-line flash across bottom WITHOUT dark '返回' button must return False
+    flash = np.full((720, 1280, 3), 30, dtype=np.uint8)
+    cv2.rectangle(flash, (368, 120), (912, 700), (30, 165, 250), -1)
+    assert is_settlement_ready(flash) is False
+
+    # Draw orange '重新开始' button AND dark '返回' button -> True
     cv2.rectangle(frame, (650, 610), (770, 655), (20, 140, 245), -1)
+    cv2.rectangle(frame, (510, 618), (625, 656), (50, 50, 50), -1)
     assert is_settlement_ready(frame) is True
 
 

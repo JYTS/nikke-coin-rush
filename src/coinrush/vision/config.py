@@ -27,6 +27,6 @@ class VisionConfig:
     chandelier_y1: int = 185
     chandelier_y2: int = 365
     loading_std_threshold: float = 4.0
-    settlement_white_frac: float = 0.35
+    settlement_white_frac: float = 0.26
     countdown_box_frac: float = 0.22
     enable_provisional_pickups: bool = False

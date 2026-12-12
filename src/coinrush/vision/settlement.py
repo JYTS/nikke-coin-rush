@@ -136,13 +136,17 @@ def is_settlement_ready(
     frame_bgr: np.ndarray,
     vision_cfg: VisionConfig | None = None,
 ) -> bool:
-    """Return True when the orange '重新开始' button is visible on the settlement panel."""
+    """Return True when both orange '重新开始' and dark '返回' buttons are visible."""
     _validate_frame(frame_bgr)
     _ = vision_cfg
     roi = frame_bgr[600:670, 640:790]
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     orange = cv2.inRange(hsv, (8, 160, 160), (24, 255, 255))
-    return int(cv2.countNonZero(orange)) >= 2000
+    if int(cv2.countNonZero(orange)) < 1800:
+        return False
+    ret_roi = frame_bgr[615:660, 505:630]
+    ret_dark = float((cv2.cvtColor(ret_roi, cv2.COLOR_BGR2GRAY) < 85).mean())
+    return ret_dark >= 0.45
 
 
 def _clean_white_on_black(roi_bgr: np.ndarray) -> np.ndarray:

@@ -94,16 +94,19 @@ class VisionDetector:
         if float(std_bgr.max()) < cfg.loading_std_threshold and float(mean_bgr.mean()) < 25.0:
             return self._short_circuit(GameState.LOADING, None, t0)
 
-        # 2. SETTLEMENT check (white/yellow comic panel in center)
-        sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
-        settle_roi = pf_bgr[150:620, sx1:sx2]
-        if settle_roi.size > 0:
-            gray_s = cv2.cvtColor(settle_roi, cv2.COLOR_BGR2GRAY)
-            if float((gray_s > 210).mean()) > cfg.settlement_white_frac:
-                return self._short_circuit(GameState.SETTLEMENT, None, t0)
-
-        # 3. Single HSV conversion of the 544x720 playfield
+        # 2. Single HSV conversion of the 544x720 playfield (reused for SETTLEMENT + PLAYING)
         pf_hsv = cv2.cvtColor(pf_bgr, cv2.COLOR_BGR2HSV)
+
+        # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner)
+        sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
+        settle_roi_hsv = pf_hsv[150:620, sx1:sx2]
+        bx1, bx2 = _clamp_span(545 - ox, 735 - ox, pf_w)
+        banner_bgr = pf_bgr[68:108, bx1:bx2]
+        if settle_roi_hsv.size > 0 and banner_bgr.size > 0:
+            white_frac = float(((settle_roi_hsv[:, :, 1] <= 40) & (settle_roi_hsv[:, :, 2] >= 215)).mean())
+            banner_dark = float((cv2.cvtColor(banner_bgr, cv2.COLOR_BGR2GRAY) < 40).mean())
+            if white_frac > cfg.settlement_white_frac and banner_dark >= 0.45:
+                return self._short_circuit(GameState.SETTLEMENT, None, t0)
 
         # 4. Top HUD presence check (yellow distance banner OR orange pause button)
         if not self._has_top_hud(pf_hsv, ox):
@@ -116,15 +119,36 @@ class VisionDetector:
         if self._is_countdown(pf_hsv, ox):
             return self._short_circuit(GameState.COUNTDOWN, hp_ratio, t0)
 
-        state = GameState.GAME_OVER_PENDING if hp_ratio <= 0.01 else GameState.PLAYING
+        # 7. RUSH bonus mode & golden speed-line transition flash checks
+        is_rush = self._is_rush_mode(pf_hsv, ox)
+        is_transition = self._is_transition_flash(pf_hsv, ox)
+        if is_transition:
+            return FramePerception(
+                state=GameState.PLAYING,
+                hp_ratio=hp_ratio,
+                player=PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False),
+                has_ground_under_player=True,
+                cliffs=(),
+                next_cliff_dist_px=None,
+                obstacles=(),
+                chandeliers=(),
+                collectibles=(),
+                infer_ms=(time.perf_counter() - t0) * 1000.0,
+                is_rush=is_rush,
+                is_transition=True,
+            )
 
-        # 7. Ground & cliffs (red carpet band ONLY)
-        has_ground_under_player, cliffs, next_cliff_dist_px = self._detect_ground_and_cliffs(
-            pf_bgr, ox
-        )
+        state = GameState.PLAYING if is_rush else (GameState.GAME_OVER_PENDING if hp_ratio <= 0.01 else GameState.PLAYING)
 
-        # 8. Obstacles (lasers & red tables)
-        obstacles, laser_bboxes = self._detect_obstacles(pf_hsv, ox)
+        # 8. Ground & cliffs + Obstacles (skipped in RUSH mode: continuous neon floor, no cliffs/obstacles)
+        if is_rush:
+            has_ground_under_player, cliffs, next_cliff_dist_px = True, (), None
+            obstacles, laser_bboxes = (), []
+        else:
+            has_ground_under_player, cliffs, next_cliff_dist_px = self._detect_ground_and_cliffs(
+                pf_bgr, ox
+            )
+            obstacles, laser_bboxes = self._detect_obstacles(pf_hsv, ox)
 
         # 9. Chandeliers
         chandeliers = self._detect_chandeliers(pf_hsv, ox)
@@ -153,6 +177,8 @@ class VisionDetector:
             chandeliers=chandeliers,
             collectibles=collectibles,
             infer_ms=infer_ms,
+            is_rush=is_rush,
+            is_transition=False,
         )
 
     @staticmethod
@@ -193,9 +219,32 @@ class VisionDetector:
         roi = pf_hsv[hy1:hy2, hx1:hx2]
         if roi.size == 0:
             return 0.0
-        blue = cv2.inRange(roi, (95, 140, 140), (125, 255, 255))
-        col_fill = (blue > 0).mean(axis=0) > 0.35
+        blue = cv2.inRange(roi, (95, 130, 140), (125, 255, 255))
+        org1 = cv2.inRange(roi, (0, 140, 140), (22, 255, 255))
+        org2 = cv2.inRange(roi, (168, 140, 140), (180, 255, 255))
+        filled = cv2.bitwise_or(blue, cv2.bitwise_or(org1, org2))
+        col_fill = (filled > 0).mean(axis=0) > 0.35
         return float(col_fill.mean())
+
+    @staticmethod
+    def _is_rush_mode(pf_hsv: np.ndarray, ox: int) -> bool:
+        """Detect the large cyan blueprint RUSH badge at top-left of playfield."""
+        rx1, rx2 = _clamp_span(440 - ox, 505 - ox, pf_hsv.shape[1])
+        roi = pf_hsv[58:122, rx1:rx2]
+        if roi.size == 0:
+            return False
+        cyan = cv2.inRange(roi, (85, 110, 140), (112, 255, 255))
+        return int(cv2.countNonZero(cyan)) >= 700
+
+    @staticmethod
+    def _is_transition_flash(pf_hsv: np.ndarray, ox: int) -> bool:
+        """Detect full-screen golden speed-line transition flash on RUSH entry/exit."""
+        tx1, tx2 = _clamp_span(480 - ox, 800 - ox, pf_hsv.shape[1])
+        roi = pf_hsv[150:620, tx1:tx2]
+        if roi.size == 0:
+            return False
+        gold = cv2.inRange(roi, (10, 80, 200), (38, 255, 255))
+        return float((gold > 0).mean()) >= 0.25
 
     def _is_countdown(self, pf_hsv: np.ndarray, ox: int) -> bool:
         pw = pf_hsv.shape[1]

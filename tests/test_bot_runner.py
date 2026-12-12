@@ -97,6 +97,7 @@ def _settle_frame() -> np.ndarray:
     f = _blank_frame()
     cv2.rectangle(f, (480, 150), (800, 620), (245, 245, 245), -1)
     cv2.rectangle(f, (650, 610), (770, 655), (20, 140, 245), -1)
+    cv2.rectangle(f, (510, 618), (625, 656), (50, 50, 50), -1)
     return f
 
 
@@ -491,3 +492,60 @@ def test_runner_pending_settlement_early_restart_and_no_save_runs(tmp_path: Path
     t2.join(timeout=2.0)
     assert ocr_calls_2 == 0
     assert not (tmp_path / "nosave" / "runs.csv").exists()
+
+
+def test_runner_transition_flash_does_not_split_run(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+
+    flash = _blank_frame()
+    _draw_hud(flash, hp_frac=0.7)
+    cv2.rectangle(flash, (480, 150), (800, 620), (30, 185, 250), -1)
+
+    settle = _settle_frame()
+    cv2.rectangle(settle, (510, 618), (625, 656), (50, 50, 50), -1)
+
+    ocr_calls = 0
+
+    class _CountingOcr3:
+        def recognize_png(self, _png: bytes) -> list[str]:
+            nonlocal ocr_calls
+            ocr_calls += 1
+            return ["DIST 800", "COIN 600", "SCORE 90000"]
+
+    from coinrush.vision.detector import VisionDetector
+
+    backend = FakeKeyBackend()
+    runner = BotRunner(
+        capture_source=FakeCapture([_jump_frame(), flash, _jump_frame(), settle]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=backend,
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=_CountingOcr3(),
+    )
+    t = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk.stop_event.set()), daemon=True)
+    t.start()
+    rc = runner.run()
+    t.join(timeout=2.0)
+
+    assert rc == 0
+    assert ocr_calls == 1
+    with (tmp_path / "runs.csv").open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert rows[0]["total_score"] == "90000"

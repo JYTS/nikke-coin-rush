@@ -185,6 +185,7 @@ def validate_config(cfg: AppConfig) -> None:
         ("grapple_approach_lead_s", b.grapple_approach_lead_s),
         ("grapple_min_dist_px", b.grapple_min_dist_px),
         ("grapple_max_dist_px", b.grapple_max_dist_px),
+        ("grapple_vx_lead_s", b.grapple_vx_lead_s),
         ("grapple_min_player_y", b.grapple_min_player_y),
         ("grapple_max_player_y", b.grapple_max_player_y),
         ("grapple_min_hold_s", b.grapple_min_hold_s),
@@ -221,6 +222,7 @@ def validate_config(cfg: AppConfig) -> None:
         or b.grapple_after_jump_min_s < 0
         or b.grapple_release_cooldown_s < 0
         or b.grapple_approach_lead_s < 0
+        or b.grapple_vx_lead_s < 0
     ):
         raise ValueError("bot cooldown and lead seconds must be >= 0")
     if b.obs_jump_min_px > b.obs_jump_max_px or b.cliff_jump_min_px > b.cliff_jump_max_px:
@@ -354,6 +356,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         grapple_approach_lead_s=float(bot_raw.get("grapple_approach_lead_s", bd.grapple_approach_lead_s)),
         grapple_min_dist_px=float(bot_raw.get("grapple_min_dist_px", bd.grapple_min_dist_px)),
         grapple_max_dist_px=float(bot_raw.get("grapple_max_dist_px", bd.grapple_max_dist_px)),
+        grapple_vx_lead_s=float(bot_raw.get("grapple_vx_lead_s", bd.grapple_vx_lead_s)),
         grapple_min_player_y=float(bot_raw.get("grapple_min_player_y", bd.grapple_min_player_y)),
         grapple_max_player_y=float(bot_raw.get("grapple_max_player_y", bd.grapple_max_player_y)),
         grapple_min_hold_s=float(bot_raw.get("grapple_min_hold_s", bd.grapple_min_hold_s)),

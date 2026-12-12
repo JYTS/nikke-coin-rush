@@ -121,9 +121,10 @@ def draw_perception_overlay(
     n_silv = sum(1 for c in perception.collectibles if c.kind == "silver_coin")
     n_items = len(perception.collectibles) - n_gold - n_silv
 
+    mode_tag = " [TRANS]" if perception.is_transition else (" [RUSH]" if perception.is_rush else "")
     lines = [
         f"VISION  infer={perception.infer_ms:.2f} ms",
-        f"State : {perception.state.value.upper()}",
+        f"State : {perception.state.value.upper()}{mode_tag}",
         f"HP    : {hp_str}",
         f"Player: {'OK' if pl.detected else 'MISS'}  y={fy_str}  gnd={int(pl.on_ground)}  shd={int(pl.shielded)}",
         f"Floor : under={int(perception.has_ground_under_player)}  cliffs={len(perception.cliffs)}  next={cliff_str}",

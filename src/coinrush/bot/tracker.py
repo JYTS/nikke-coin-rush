@@ -70,6 +70,18 @@ class PerceptionTracker:
                 valid_chandeliers=(),
             )
 
+        if perception.is_transition:
+            self.reset(reset_vx=False)
+            return TrackedState(
+                t=t,
+                perception=perception,
+                vx_px_s=self._vx,
+                eff_feet_y=None,
+                vy_px_s=0.0,
+                grounded=False,
+                valid_chandeliers=(),
+            )
+
         dt = (t - self._prev_t) if self._prev_t is not None else 0.0
 
         # 1. Estimate horizontal scroll speed vx via nearest-neighbor to motion-predicted x1

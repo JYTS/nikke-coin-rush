@@ -87,3 +87,5 @@ class FramePerception:
     chandeliers: tuple[Chandelier, ...]
     collectibles: tuple[Collectible, ...]
     infer_ms: float
+    is_rush: bool = False
+    is_transition: bool = False

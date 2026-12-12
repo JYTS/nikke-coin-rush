@@ -100,6 +100,15 @@ class BotPolicy:
             self.reset()
             return ActionDecision(False, "IDLE", "not_playing")
 
+        if p.is_transition:
+            self.reset()
+            return ActionDecision(False, "IDLE", "transition_wait")
+
+        eff_grapple_max = min(
+            max(cfg.grapple_max_dist_px, 345.0),
+            cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
+        )
+
         # 1. Active jump tap hold
         if self._state == "JUMP_TAP":
             if ts.t < self._tap_release_t:
@@ -127,7 +136,12 @@ class BotPolicy:
                 and ts.eff_feet_y < cfg.grapple_ceiling_y
                 and safe_below
             )
-            if hit_max or hit_uncond_cap or hit_target_safe or hit_ceiling_safe:
+            hit_chain_handoff = (
+                hold_elapsed >= target_hold_s
+                and any(ch.dist_px >= cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
+                and not any(0.0 <= ch.dist_px < cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
+            )
+            if hit_max or hit_uncond_cap or hit_target_safe or hit_ceiling_safe or hit_chain_handoff:
                 self._state = "AIRBORNE"
                 self._grapple_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
@@ -155,11 +169,12 @@ class BotPolicy:
             )
             if height_ok:
                 lo_ch = cfg.grapple_min_dist_px + dj
-                hi_ch = cfg.grapple_max_dist_px + dj
+                hi_ch = eff_grapple_max + dj
                 has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
                 if has_target_ch:
                     worth = (
-                        self._has_laser_in(p, -50.0, 280.0)
+                        p.is_rush
+                        or self._has_laser_in(p, -50.0, 280.0)
                         or self._has_cliff_in(p, -50.0, 280.0)
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
@@ -187,7 +202,22 @@ class BotPolicy:
             ch_lead = ts.vx_px_s * cfg.grapple_approach_lead_s
 
             reason: str | None = None
-            if self._has_obstacle_in(p, -10.0, obs_trigger):
+            if p.is_rush:
+                if any(
+                    (cfg.grapple_min_dist_px + ch_lead + dj)
+                    <= ch.dist_px
+                    <= (eff_grapple_max + ch_lead + dj)
+                    for ch in ts.valid_chandeliers
+                ):
+                    reason = "jump_rush_chandelier"
+                elif any(
+                    c.kind in ("gold_coin", "silver_coin")
+                    and c.bbox.cy < 495.0
+                    and 30.0 <= (c.bbox.cx - self._ref_x) <= 200.0
+                    for c in p.collectibles
+                ):
+                    reason = "jump_rush_coins"
+            elif self._has_obstacle_in(p, -10.0, obs_trigger):
                 reason = "jump_obstacle"
             elif p.next_cliff_dist_px is not None and 0.0 <= p.next_cliff_dist_px <= cliff_trigger:
                 reason = "jump_cliff"
@@ -197,7 +227,7 @@ class BotPolicy:
                 any(
                     (cfg.grapple_min_dist_px + ch_lead + dj)
                     <= ch.dist_px
-                    <= (cfg.grapple_max_dist_px + ch_lead + dj)
+                    <= (eff_grapple_max + ch_lead + dj)
                     for ch in ts.valid_chandeliers
                 )
                 and (self._has_laser_in(p, 0.0, 380.0) or self._has_cliff_in(p, 0.0, 380.0))

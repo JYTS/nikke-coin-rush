@@ -31,6 +31,8 @@ def _perc(
     obstacles: tuple[Obstacle, ...] = (),
     chandeliers: tuple[Chandelier, ...] = (),
     collectibles: tuple[Collectible, ...] = (),
+    is_rush: bool = False,
+    is_transition: bool = False,
 ) -> FramePerception:
     bbox = BBox(425, int((feet_y or 560) - 55), 465, int(feet_y or 560)) if detected and feet_y is not None else None
     return FramePerception(
@@ -50,6 +52,8 @@ def _perc(
         chandeliers=chandeliers,
         collectibles=collectibles,
         infer_ms=1.0,
+        is_rush=is_rush,
+        is_transition=is_transition,
     )
 
 
@@ -230,3 +234,80 @@ def test_tracker_dropout_expiry_and_matched_prior_chandelier_retention() -> None
     # Dropout > 0.15s expires bridge -> eff_feet_y becomes None
     ts_exp = tracker.update(1.30, _perc(feet_y=None, detected=False))
     assert ts_exp.eff_feet_y is None
+
+
+def test_tracker_preserves_vx_across_transition_and_policy_waits() -> None:
+    cfg = BotConfig(default_vx_px_s=560.0, vx_ema_alpha=0.5, enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+
+    ch1 = Chandelier(bbox=BBox(700, 210, 790, 290), anchor_x=745.0, anchor_y=290.0, dist_px=300.0)
+    ch2 = Chandelier(bbox=BBox(665, 210, 755, 290), anchor_x=710.0, anchor_y=290.0, dist_px=265.0)
+    tracker.update(1.00, _perc(feet_y=560.0, chandeliers=(ch1,)))
+    ts2 = tracker.update(1.05, _perc(feet_y=560.0, chandeliers=(ch2,)))
+    assert ts2.vx_px_s == pytest.approx(630.0)
+
+    # Transition frame keeps vx=630.0 intact while policy releases keys with transition_wait
+    ts_tr = tracker.update(1.10, _perc(feet_y=None, detected=False, is_transition=True))
+    assert ts_tr.vx_px_s == pytest.approx(630.0)
+    dec_tr = policy.step(ts_tr)
+    assert dec_tr.desired_space_down is False
+    assert dec_tr.reason == "transition_wait"
+
+
+def test_policy_speed_adaptive_grapple_and_chained_handoff() -> None:
+    cfg = BotConfig(
+        enable_human_jitter=False,
+        default_vx_px_s=560.0,
+        grapple_min_dist_px=165.0,
+        grapple_max_dist_px=285.0,
+        grapple_vx_lead_s=0.14,
+        grapple_min_hold_s=0.20,
+        grapple_travel_px=280.0,
+    )
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(4))
+
+    # Jump at t=1.0, release at t=1.10
+    laser = Obstacle(kind="laser", bbox=BBox(540, 540, 820, 550), dist_px=95.0)
+    policy.step(_ts(1.0, _perc(obstacles=(laser,)), vx=700.0))
+    policy.step(_ts(1.10, _perc(feet_y=450.0, obstacles=(laser,)), vx=700.0, grounded=False))
+
+    # At vx=700 -> eff_grapple_max = 285 + 140*0.14 = 304.6 -> chandelier at 300px catches!
+    ch1 = Chandelier(bbox=BBox(695, 210, 795, 290), anchor_x=745.0, anchor_y=290.0, dist_px=300.0)
+    d_grp = policy.step(_ts(1.18, _perc(feet_y=420.0, obstacles=(laser,), chandeliers=(ch1,)), vx=700.0, grounded=False))
+    assert d_grp.state == "GRAPPLING"
+
+    # At t=1.60 (hold_elapsed=0.42 >= target_hold=280/700=0.40), laser is STILL below,
+    # ch1 has passed (-50px) and ch2 is ahead (+270px >= 165) -> early chained handoff release!
+    laser_below = Obstacle(kind="laser", bbox=BBox(400, 540, 620, 550), dist_px=-45.0)
+    ch1_past = Chandelier(bbox=BBox(350, 210, 440, 290), anchor_x=395.0, anchor_y=290.0, dist_px=-50.0)
+    ch2_next = Chandelier(bbox=BBox(665, 210, 765, 290), anchor_x=715.0, anchor_y=290.0, dist_px=270.0)
+    d_rel = policy.step(
+        _ts(1.60, _perc(feet_y=300.0, obstacles=(laser_below,), chandeliers=(ch1_past, ch2_next)), vx=700.0, grounded=False)
+    )
+    assert d_rel.desired_space_down is False
+    assert d_rel.reason == "grapple_release"
+
+
+def test_policy_rush_mode_chandelier_and_coin_harvesting() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(5))
+
+    # 1. RUSH chandelier approach from ground
+    ch = Chandelier(bbox=BBox(680, 210, 780, 290), anchor_x=730.0, anchor_y=290.0, dist_px=285.0)
+    d_ch = policy.step(_ts(1.0, _perc(chandeliers=(ch,), is_rush=True), vx=600.0))
+    assert d_ch.desired_space_down is True
+    assert d_ch.reason == "jump_rush_chandelier"
+
+    # Release tap & catch in mid-air even with 0 obstacles/cliffs/coins
+    policy.step(_ts(1.12, _perc(feet_y=450.0, chandeliers=(ch,), is_rush=True), vx=600.0, grounded=False))
+    ch_mid = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    d_grp = policy.step(_ts(1.20, _perc(feet_y=420.0, chandeliers=(ch_mid,), is_rush=True), vx=600.0, grounded=False))
+    assert d_grp.state == "GRAPPLING"
+
+    # 2. RUSH elevated coins hop when no chandelier is in range
+    policy.reset()
+    coin = Collectible(kind="gold_coin", bbox=BBox(540, 390, 570, 420))
+    d_coin = policy.step(_ts(2.0, _perc(collectibles=(coin,), is_rush=True), vx=600.0))
+    assert d_coin.desired_space_down is True
+    assert d_coin.reason == "jump_rush_coins"
