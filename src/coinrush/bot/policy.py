@@ -47,6 +47,7 @@ class BotPolicy:
         self._jump_release_t = -math.inf
         self._grapple_start_t = -math.inf
         self._grapple_release_t = -math.inf
+        self._last_land_t = -math.inf
         self._latched_hold_jitter_s = 0.0
         self._latched_dist_jitter_px = self._sample_dist_jitter()
 
@@ -130,7 +131,7 @@ class BotPolicy:
             )
             safe_below = self._safe_below(p)
             hit_max = hold_elapsed >= cfg.grapple_max_hold_s
-            hit_uncond_cap = hold_elapsed >= (target_hold_s + 0.15)
+            hit_uncond_cap = hold_elapsed >= (target_hold_s + 0.12)
             hit_target_safe = hold_elapsed >= target_hold_s and safe_below
             has_high_collectible_ahead = any(
                 c.bbox.cy < 380.0 and 0.0 <= (c.bbox.cx - self._ref_x) <= 160.0
@@ -141,19 +142,41 @@ class BotPolicy:
                 and ts.eff_feet_y is not None
                 and ts.eff_feet_y < cfg.grapple_ceiling_y
                 and safe_below
-                and not has_high_collectible_ahead
+                and (p.is_rush or not has_high_collectible_ahead)
             )
-            handoff_hi = base_grapple_max + ts.vx_px_s * cfg.grapple_release_cooldown_s
-            chain_min_hold_s = min(target_hold_s, max(cfg.grapple_min_hold_s, 360.0 / ts.vx_px_s))
+            hit_launched = (
+                hold_elapsed >= 0.48
+                and ts.eff_feet_y is not None
+                and (
+                    ts.eff_feet_y < 290.0
+                    or (ts.eff_feet_y < 305.0 and ts.vy_px_s < -250.0)
+                )
+                and not any(-25.0 <= ch.dist_px <= 140.0 for ch in ts.valid_chandeliers)
+            )
+            hit_ground_abort = hold_elapsed >= cfg.grapple_min_hold_s and ts.grounded
+            handoff_hi = air_grapple_max + ts.vx_px_s * max(cfg.grapple_release_cooldown_s, 0.12) + 40.0
+            chain_min_hold_s = min(target_hold_s, max(cfg.grapple_min_hold_s, 350.0 / ts.vx_px_s))
             hit_chain_handoff = (
                 hold_elapsed >= chain_min_hold_s
                 and any(cfg.grapple_min_dist_px <= ch.dist_px <= handoff_hi for ch in ts.valid_chandeliers)
                 and not any(0.0 <= ch.dist_px < cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
             )
-            if hit_max or hit_uncond_cap or hit_target_safe or hit_ceiling_safe or hit_chain_handoff:
-                self._state = "AIRBORNE"
+            if (
+                hit_max
+                or hit_uncond_cap
+                or hit_target_safe
+                or hit_ceiling_safe
+                or hit_launched
+                or hit_ground_abort
+                or hit_chain_handoff
+            ):
                 self._grapple_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
+                if hit_ground_abort:
+                    self._state = "IDLE"
+                    self._last_land_t = ts.t
+                    return ActionDecision(False, "IDLE", "grapple_release")
+                self._state = "AIRBORNE"
                 return ActionDecision(False, "AIRBORNE", "grapple_release")
             return ActionDecision(True, "GRAPPLING", "grapple_hold")
 
@@ -166,6 +189,7 @@ class BotPolicy:
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
             self._state = "IDLE"
+            self._last_land_t = ts.t
 
         dj = self._latched_dist_jitter_px
 
@@ -217,6 +241,7 @@ class BotPolicy:
             ) + dj
             ch_lead = ts.vx_px_s * cfg.grapple_approach_lead_s
 
+            post_land_ok = (ts.t - self._last_land_t) >= 0.22
             reason: str | None = None
             if p.is_rush:
                 if any(
@@ -226,11 +251,16 @@ class BotPolicy:
                     for ch in ts.valid_chandeliers
                 ):
                     reason = "jump_rush_chandelier"
-                elif any(
-                    c.kind in ("gold_coin", "silver_coin")
-                    and c.bbox.cy < 495.0
-                    and 30.0 <= (c.bbox.cx - self._ref_x) <= 200.0
-                    for c in p.collectibles
+                elif (
+                    ts.grounded
+                    and post_land_ok
+                    and not any(120.0 <= ch.dist_px <= 500.0 for ch in ts.valid_chandeliers)
+                    and any(
+                        c.kind in ("gold_coin", "silver_coin")
+                        and 345.0 <= c.bbox.cy < 495.0
+                        and 30.0 <= (c.bbox.cx - self._ref_x) <= 200.0
+                        for c in p.collectibles
+                    )
                 ):
                     reason = "jump_rush_coins"
             elif self._has_obstacle_in(p, -10.0, obs_trigger):
@@ -251,10 +281,10 @@ class BotPolicy:
             ):
                 reason = "jump_for_chandelier"
 
-            if reason is None and not p.is_rush and cfg.jump_for_pickups:
+            if reason is None and not p.is_rush and cfg.jump_for_pickups and ts.grounded and post_land_ok:
                 has_safe_pickup = any(
                     c.kind in ("shield", "magnet", "chocolate", "blueprint")
-                    and c.bbox.cy < cfg.pickup_max_cy
+                    and 345.0 <= c.bbox.cy < cfg.pickup_max_cy
                     and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= cfg.pickup_max_px
                     for c in p.collectibles
                 )
@@ -265,19 +295,26 @@ class BotPolicy:
                 ):
                     reason = "jump_pickup"
 
-            if reason is None and not p.is_rush and cfg.jump_for_safe_coins and p.has_ground_under_player:
+            if (
+                reason is None
+                and not p.is_rush
+                and cfg.jump_for_safe_coins
+                and p.has_ground_under_player
+                and ts.grounded
+                and post_land_ok
+            ):
                 elev_coins = sum(
                     1
                     for c in p.collectibles
                     if c.kind in ("gold_coin", "silver_coin")
-                    and c.bbox.cy < 485.0
+                    and 345.0 <= c.bbox.cy < 485.0
                     and 50.0 <= (c.bbox.cx - self._ref_x) <= 155.0
                 )
                 if (
                     elev_coins >= 2
                     and not self._has_obstacle_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
                     and not self._has_cliff_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
-                    and not any(150.0 <= ch.dist_px <= 440.0 for ch in ts.valid_chandeliers)
+                    and not any(120.0 <= ch.dist_px <= 480.0 for ch in ts.valid_chandeliers)
                 ):
                     reason = "jump_safe_coins"
 

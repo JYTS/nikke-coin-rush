@@ -41,7 +41,8 @@ class PerceptionTracker:
         if reset_vx:
             self._vx = self._bot_cfg.default_vx_px_s
         self._prev_t: float | None = None
-        self._prev_track_x1s: list[int] = []
+        self._vx_anchor_t: float | None = None
+        self._vx_anchor_x1s: list[int] = []
         self._prev_valid_ch_x1s: list[int] = []
         self._last_feet_y: float | None = None
         self._last_feet_t: float | None = None
@@ -97,26 +98,37 @@ class PerceptionTracker:
             if self._INTERIOR_X1 < cl.x1 < self._INTERIOR_X2:
                 cur_track_x1s.append(cl.x1)
 
-        if 0.008 <= dt <= 0.15 and self._prev_track_x1s and cur_track_x1s:
-            implied: list[float] = []
-            max_match_err = max(45.0, 0.35 * self._vx * dt)
-            for cx in cur_track_x1s:
-                best_px = None
-                best_err = max_match_err
-                for px in self._prev_track_x1s:
-                    pred_x = px - self._vx * dt
-                    err = abs(cx - pred_x)
-                    if err <= best_err:
-                        best_err = err
-                        best_px = px
-                if best_px is not None:
-                    v = (best_px - cx) / dt
-                    if cfg.min_vx_px_s <= v <= cfg.max_vx_px_s:
-                        implied.append(v)
-            if implied:
-                med_vx = float(statistics.median(implied))
-                a = cfg.vx_ema_alpha
-                self._vx = (1.0 - a) * self._vx + a * med_vx
+        if cur_track_x1s:
+            if self._vx_anchor_t is None or not self._vx_anchor_x1s:
+                self._vx_anchor_t = t
+                self._vx_anchor_x1s = cur_track_x1s
+            else:
+                dt_vx = t - self._vx_anchor_t
+                if 0.048 <= dt_vx <= 0.18:
+                    implied: list[float] = []
+                    max_match_err = max(45.0, 0.35 * self._vx * dt_vx)
+                    for cx in cur_track_x1s:
+                        best_px = None
+                        best_err = max_match_err
+                        for px in self._vx_anchor_x1s:
+                            pred_x = px - self._vx * dt_vx
+                            err = abs(cx - pred_x)
+                            if err <= best_err:
+                                best_err = err
+                                best_px = px
+                        if best_px is not None:
+                            v = (best_px - cx) / dt_vx
+                            if cfg.min_vx_px_s <= v <= cfg.max_vx_px_s:
+                                implied.append(v)
+                    if implied:
+                        med_vx = float(statistics.median(implied))
+                        a = cfg.vx_ema_alpha
+                        self._vx = (1.0 - a) * self._vx + a * med_vx
+                    self._vx_anchor_t = t
+                    self._vx_anchor_x1s = cur_track_x1s
+                elif dt_vx > 0.18:
+                    self._vx_anchor_t = t
+                    self._vx_anchor_x1s = cur_track_x1s
 
         # 2. Player dropout bridging + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
@@ -205,7 +217,6 @@ class PerceptionTracker:
             valid_chandeliers.append(ch)
 
         self._prev_t = t
-        self._prev_track_x1s = cur_track_x1s
         self._prev_valid_ch_x1s = [c.bbox.x1 for c in valid_chandeliers]
 
         return TrackedState(

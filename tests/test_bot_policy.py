@@ -413,3 +413,88 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     policy.reset()
     assert policy.step(_ts(4.0, _perc(has_ground=False, collectibles=(c1, c2)), vx=600.0)).reason != "jump_safe_coins"
     assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_far,)), vx=600.0)).reason != "jump_safe_coins"
+
+
+def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(7))
+
+    # 1. hit_launched releases unconditionally over a cliff once launched (hold >= 0.48s, y < 290)
+    cliff = CliffSegment(x1=360, x2=900)
+    ch1 = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    policy.step(_ts(1.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(1.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    d_g = policy.step(
+        _ts(1.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False)
+    )
+    assert d_g.state == "GRAPPLING"
+
+    # At hold=0.50s (t=1.68), Ade launched to y=275 over cliff -> hit_launched releases to AIRBORNE
+    d_launch = policy.step(
+        TrackedState(1.68, _perc(feet_y=275.0, has_ground=False, cliffs=(cliff,)), 600.0, 275.0, -900.0, False, ())
+    )
+    assert d_launch.desired_space_down is False
+    assert d_launch.state == "AIRBORNE"
+    assert d_launch.reason == "grapple_release"
+
+    # After 0.09s cooldown (t=1.78), fast-falling Ade can catch Chandelier #2 cleanly
+    ch2 = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
+    d_regrab = policy.step(
+        TrackedState(1.78, _perc(feet_y=400.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 400.0, 1100.0, False, (ch2,))
+    )
+    assert d_regrab.desired_space_down is True
+    assert d_regrab.reason == "grapple_chandelier"
+
+    # 2. hit_ground_abort immediately transitions GRAPPLING -> IDLE on landing and blocks opportunistic jumps for 0.22s
+    policy.reset()
+    policy.step(_ts(2.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(2.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    d_g2 = policy.step(_ts(2.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
+    assert d_g2.state == "GRAPPLING"
+    d_abort = policy.step(_ts(2.45, _perc(feet_y=558.0, has_ground=True), vx=600.0, grounded=True))
+    assert d_abort.desired_space_down is False
+    assert d_abort.state == "IDLE"
+    assert d_abort.reason == "grapple_release"
+
+    c1 = Collectible(kind="gold_coin", bbox=BBox(515, 420, 545, 450))
+    c2 = Collectible(kind="gold_coin", bbox=BBox(555, 420, 585, 450))
+    # At t=2.55 (0.10s < 0.22s after landing), safe-coin jump is blocked
+    d_wait = policy.step(_ts(2.55, _perc(collectibles=(c1, c2)), vx=600.0, grounded=True))
+    assert d_wait.desired_space_down is False
+    # Survival obstacle jump remains instant even within 0.22s
+    ob = Obstacle(kind="table", bbox=BBox(540, 530, 585, 560), dist_px=95.0)
+    d_surv = policy.step(_ts(2.56, _perc(obstacles=(ob,), collectibles=(c1, c2)), vx=600.0, grounded=True))
+    assert d_surv.desired_space_down is True
+    assert d_surv.reason == "jump_obstacle"
+
+    # 3. Unreachable ceiling collectibles (cy < 345) must not trigger jump_safe_coins or jump_pickup
+    policy.reset()
+    ceil1 = Collectible(kind="gold_coin", bbox=BBox(515, 220, 545, 250))
+    ceil2 = Collectible(kind="gold_coin", bbox=BBox(555, 250, 585, 280))
+    ceil_bp = Collectible(kind="blueprint", bbox=BBox(530, 260, 552, 285))
+    assert policy.step(_ts(3.00, _perc(collectibles=(ceil1, ceil2)), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(3.10, _perc(collectibles=(ceil_bp,)), vx=600.0)).desired_space_down is False
+
+    # 4. jump_rush_coins yields when chandelier is in [120, 500] and waits 0.22s after landing
+    policy.reset()
+    rush_coin = Collectible(kind="gold_coin", bbox=BBox(520, 410, 550, 440))
+    ch_rush = Chandelier(bbox=BBox(795, 210, 895, 290), anchor_x=845.0, anchor_y=290.0, dist_px=400.0)
+    assert policy.step(_ts(4.00, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush,), is_rush=True), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
+
+
+def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
+    cfg = BotConfig(default_vx_px_s=500.0, min_vx_px_s=420.0, vx_ema_alpha=0.5)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # Simulate 42 FPS (dt=0.024s) at true 514 px/s (1-tick=8px -> 333 px/s < 420, 2-tick=17px -> 708 px/s):
+    # Anchor accumulates until dt_vx >= 0.048s so 2-frame delta is ~25px / 0.048s ≈ 521 px/s (no inflation!)
+    ch0 = Chandelier(bbox=BBox(780, 210, 870, 290), anchor_x=825.0, anchor_y=290.0, dist_px=380.0)
+    ch1 = Chandelier(bbox=BBox(772, 210, 862, 290), anchor_x=817.0, anchor_y=290.0, dist_px=372.0)
+    ch2 = Chandelier(bbox=BBox(755, 210, 845, 290), anchor_x=800.0, anchor_y=290.0, dist_px=355.0)
+    ts0 = tracker.update(1.000, _perc(feet_y=560.0, chandeliers=(ch0,)))
+    ts1 = tracker.update(1.024, _perc(feet_y=560.0, chandeliers=(ch1,)))
+    assert ts1.vx_px_s == pytest.approx(500.0)  # sub-48ms frame does not update EMA
+    ts2 = tracker.update(1.048, _perc(feet_y=560.0, chandeliers=(ch2,)))
+    # implied = (780 - 755) / 0.048 = 520.833; EMA = 0.5*500 + 0.5*520.833 = 510.417
+    assert ts2.vx_px_s == pytest.approx(510.4167, abs=0.5)
