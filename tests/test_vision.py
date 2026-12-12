@@ -182,3 +182,56 @@ def test_vision_config_toml_load_and_validation(tmp_path: Path) -> None:
     bad.vision.playfield_x1 = 920
     with pytest.raises(ValueError, match="playfield"):
         validate_config(bad)
+
+    bad_hp = AppConfig()
+    bad_hp.vision.hp_x1 = 100
+    with pytest.raises(ValueError, match="hp ROI"):
+        validate_config(bad_hp)
+
+    bad_frac = AppConfig()
+    bad_frac.vision.settlement_white_frac = 1.5
+    with pytest.raises(ValueError, match="settlement_white_frac"):
+        validate_config(bad_frac)
+
+
+def test_non_default_narrow_rois_do_not_crash_and_provisional_pickups() -> None:
+    frame = _blank_frame()
+    _draw_hud(frame, hp_frac=0.8)
+    _draw_floor(frame, [(372, 908)])
+
+    # Shifted/narrow ROIs (floor_y1 <= 515, playfield_x1 >= 560, playfield_x2 <= 780)
+    for pf1, pf2, fl1, fl2 in [
+        (580, 900, 500, 512),
+        (368, 760, 565, 576),
+        (810, 910, 565, 576),
+    ]:
+        cfg = VisionConfig(
+            playfield_x1=pf1,
+            playfield_x2=pf2,
+            floor_y1=fl1,
+            floor_y2=fl2,
+            hp_x1=pf1,
+            hp_x2=min(pf2, pf1 + 20),
+            player_x1=pf1,
+            player_x2=min(pf2, pf1 + 20),
+            ref_player_x=pf1 + 5,
+        )
+        res = VisionDetector(cfg).analyze(frame)
+        assert res.state is not None
+
+    # Provisional pickups gated by enable_provisional_pickups
+    f_pick = _blank_frame()
+    _draw_hud(f_pick, hp_frac=0.8)
+    _draw_floor(f_pick, [(372, 908)])
+    # Chocolate (green with dark outline) & Blueprint (cyan with dark outline)
+    cv2.rectangle(f_pick, (600, 350), (636, 386), (10, 10, 10), -1)
+    cv2.rectangle(f_pick, (604, 354), (632, 382), (60, 235, 60), -1)
+    cv2.rectangle(f_pick, (680, 350), (716, 386), (10, 10, 10), -1)
+    cv2.rectangle(f_pick, (684, 354), (712, 382), (240, 220, 40), -1)
+
+    off_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=False)).analyze(f_pick).collectibles]
+    assert "chocolate" not in off_items and "blueprint" not in off_items
+
+    on_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=True)).analyze(f_pick).collectibles]
+    assert "chocolate" in on_items
+    assert "blueprint" in on_items

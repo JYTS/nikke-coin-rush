@@ -30,6 +30,13 @@ def _overlaps(a: BBox, b: BBox) -> bool:
     return not (a.x2 <= b.x1 or b.x2 <= a.x1 or a.y2 <= b.y1 or b.y2 <= a.y1)
 
 
+def _clamp_span(start: int, end: int, limit: int) -> tuple[int, int]:
+    """Clamp [start, end) into [0, limit] so slice indices never wrap or invert."""
+    s = max(0, min(limit, start))
+    e = max(s, min(limit, end))
+    return s, e
+
+
 def _border_dark_frac(v_plane: np.ndarray, x: int, y: int, w: int, h: int, pad: int = 3) -> float:
     """Return fraction of dark outline pixels (V <= 35) in the outer ring around (x, y, w, h)."""
     ph, pw = v_plane.shape
@@ -79,6 +86,8 @@ class VisionDetector:
         ox = cfg.playfield_x1
         pf_bgr = frame_bgr[:, ox : cfg.playfield_x2]
         pf_w = pf_bgr.shape[1]
+        if pf_bgr.size == 0:
+            return self._short_circuit(GameState.UNKNOWN, None, t0)
 
         # 1. Fast LOADING check on subsampled playfield
         mean_bgr, std_bgr = cv2.meanStdDev(pf_bgr[::4, ::4])
@@ -86,7 +95,8 @@ class VisionDetector:
             return self._short_circuit(GameState.LOADING, None, t0)
 
         # 2. SETTLEMENT check (white/yellow comic panel in center)
-        settle_roi = pf_bgr[150:620, max(0, 480 - ox) : min(pf_w, 800 - ox)]
+        sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
+        settle_roi = pf_bgr[150:620, sx1:sx2]
         if settle_roi.size > 0:
             gray_s = cv2.cvtColor(settle_roi, cv2.COLOR_BGR2GRAY)
             if float((gray_s > 210).mean()) > cfg.settlement_white_frac:
@@ -164,17 +174,23 @@ class VisionDetector:
     def _has_top_hud(pf_hsv: np.ndarray, ox: int) -> bool:
         pw = pf_hsv.shape[1]
         y1, y2 = 15, 75
-        lx1, lx2 = max(0, 420 - ox), min(pw, 560 - ox)
-        rx1, rx2 = max(0, 780 - ox), min(pw, 835 - ox)
-        yellow = cv2.inRange(pf_hsv[y1:y2, lx1:lx2], (18, 160, 160), (34, 255, 255))
-        if int(cv2.countNonZero(yellow)) >= 80:
-            return True
-        orange = cv2.inRange(pf_hsv[y1:y2, rx1:rx2], (8, 160, 160), (22, 255, 255))
-        return int(cv2.countNonZero(orange)) >= 80
+        lx1, lx2 = _clamp_span(420 - ox, 560 - ox, pw)
+        if lx2 > lx1:
+            yellow = cv2.inRange(pf_hsv[y1:y2, lx1:lx2], (18, 160, 160), (34, 255, 255))
+            if int(cv2.countNonZero(yellow)) >= 80:
+                return True
+        rx1, rx2 = _clamp_span(780 - ox, 835 - ox, pw)
+        if rx2 > rx1:
+            orange = cv2.inRange(pf_hsv[y1:y2, rx1:rx2], (8, 160, 160), (22, 255, 255))
+            return int(cv2.countNonZero(orange)) >= 80
+        return False
 
     def _read_hp_ratio(self, pf_hsv: np.ndarray, ox: int) -> float:
         cfg = self._cfg
-        roi = pf_hsv[cfg.hp_y1 : cfg.hp_y2, cfg.hp_x1 - ox : cfg.hp_x2 - ox]
+        pw = pf_hsv.shape[1]
+        hx1, hx2 = _clamp_span(cfg.hp_x1 - ox, cfg.hp_x2 - ox, pw)
+        hy1, hy2 = _clamp_span(cfg.hp_y1, cfg.hp_y2, pf_hsv.shape[0])
+        roi = pf_hsv[hy1:hy2, hx1:hx2]
         if roi.size == 0:
             return 0.0
         blue = cv2.inRange(roi, (95, 140, 140), (125, 255, 255))
@@ -183,7 +199,7 @@ class VisionDetector:
 
     def _is_countdown(self, pf_hsv: np.ndarray, ox: int) -> bool:
         pw = pf_hsv.shape[1]
-        x1, x2 = max(0, 490 - ox), min(pw, 790 - ox)
+        x1, x2 = _clamp_span(490 - ox, 790 - ox, pw)
         roi = pf_hsv[220:440, x1:x2]
         if roi.size == 0:
             return False
@@ -276,24 +292,27 @@ class VisionDetector:
 
         # Red table obstacles (exclude laser stanchion red caps and red carpet at y>=565)
         ty1 = 515
-        table_roi = pf_hsv[ty1 : min(563, cfg.floor_y1), pad : pad + pw]
-        red1 = cv2.inRange(table_roi, (0, 145, 100), (10, 255, 255))
-        red2 = cv2.inRange(table_roi, (170, 145, 100), (180, 255, 255))
-        red = cv2.bitwise_or(red1, red2)
-        for lb in laser_bboxes:
-            lx1 = max(0, lb.x1 - 14 - x_start)
-            lx2 = min(pw, lb.x2 + 14 - x_start)
-            red[:, lx1:lx2] = 0
-        red_closed = cv2.morphologyEx(red, cv2.MORPH_CLOSE, _KERNEL_5X5)
-        t_contours, _ = cv2.findContours(red_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for cnt in t_contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            area = cv2.contourArea(cnt)
-            if 28 <= w <= 95 and 18 <= h <= 65 and area >= 150:
-                bbox = BBox(x_start + x, ty1 + y, x_start + x + w, ty1 + y + h)
-                obstacles.append(
-                    Obstacle(kind="table", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
-                )
+        ty2 = min(563, cfg.floor_y1)
+        if ty2 > ty1:
+            table_roi = pf_hsv[ty1:ty2, pad : pad + pw]
+            red1 = cv2.inRange(table_roi, (0, 145, 100), (10, 255, 255))
+            red2 = cv2.inRange(table_roi, (170, 145, 100), (180, 255, 255))
+            red = cv2.bitwise_or(red1, red2)
+            for lb in laser_bboxes:
+                lx1 = max(0, lb.x1 - 14 - x_start)
+                lx2 = min(pw, lb.x2 + 14 - x_start)
+                if lx2 > lx1:
+                    red[:, lx1:lx2] = 0
+            red_closed = cv2.morphologyEx(red, cv2.MORPH_CLOSE, _KERNEL_5X5)
+            t_contours, _ = cv2.findContours(red_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in t_contours:
+                x, y, w, h = cv2.boundingRect(cnt)
+                area = cv2.contourArea(cnt)
+                if 28 <= w <= 95 and 18 <= h <= 65 and area >= 150:
+                    bbox = BBox(x_start + x, ty1 + y, x_start + x + w, ty1 + y + h)
+                    obstacles.append(
+                        Obstacle(kind="table", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
+                    )
 
         obstacles.sort(key=lambda o: o.bbox.x1)
         return tuple(obstacles), laser_bboxes
@@ -460,13 +479,14 @@ class VisionDetector:
         collectibles: tuple[Collectible, ...],
     ) -> PlayerState:
         cfg = self._cfg
-        px1 = cfg.player_x1 - ox
-        px2 = cfg.player_x2 - ox
-        py1 = cfg.player_y1
-        py2 = cfg.player_y2
+        pw = pf_hsv.shape[1]
+        ph = pf_hsv.shape[0]
+        px1, px2 = _clamp_span(cfg.player_x1 - ox, cfg.player_x2 - ox, pw)
+        py1, py2 = _clamp_span(cfg.player_y1, cfg.player_y2, ph)
         roi = pf_hsv[py1:py2, px1:px2]
         if roi.size == 0:
             return PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False)
+        roi_x0 = ox + px1
 
         # Orientation-invariant hair/skin + thick black cartoon outline
         hair = cv2.inRange(roi, (18, 55, 150), (36, 165, 255))
@@ -478,16 +498,16 @@ class VisionDetector:
 
         # Subtract lasers & coins overlapping player band
         for lb in laser_bboxes:
-            lx1 = max(0, lb.x1 - cfg.player_x1)
-            lx2 = min(roi.shape[1], lb.x2 - cfg.player_x1)
+            lx1 = max(0, lb.x1 - roi_x0)
+            lx2 = min(roi.shape[1], lb.x2 - roi_x0)
             ly1 = max(0, lb.y1 - py1)
             ly2 = min(roi.shape[0], lb.y2 - py1)
             if lx2 > lx1 and ly2 > ly1:
                 player_mask[ly1:ly2, lx1:lx2] = 0
         for item in collectibles:
             cb = item.bbox
-            cx1 = max(0, cb.x1 - cfg.player_x1)
-            cx2 = min(roi.shape[1], cb.x2 - cfg.player_x1)
+            cx1 = max(0, cb.x1 - roi_x0)
+            cx2 = min(roi.shape[1], cb.x2 - roi_x0)
             cy1 = max(0, cb.y1 - py1)
             cy2 = min(roi.shape[0], cb.y2 - py1)
             if cx2 > cx1 and cy2 > cy1:
@@ -508,8 +528,8 @@ class VisionDetector:
         # Green eyes bonus (excluding lasers)
         eyes = cv2.inRange(roi, (52, 70, 80), (85, 255, 255))
         for lb in laser_bboxes:
-            lx1 = max(0, lb.x1 - cfg.player_x1)
-            lx2 = min(roi.shape[1], lb.x2 - cfg.player_x1)
+            lx1 = max(0, lb.x1 - roi_x0)
+            lx2 = min(roi.shape[1], lb.x2 - roi_x0)
             ly1 = max(0, lb.y1 - py1)
             ly2 = min(roi.shape[0], lb.y2 - py1)
             if lx2 > lx1 and ly2 > ly1:
@@ -530,9 +550,9 @@ class VisionDetector:
             if score > best_score:
                 best_score = score
                 best_bbox = BBox(
-                    cfg.player_x1 + x,
+                    roi_x0 + x,
                     py1 + y,
-                    cfg.player_x1 + x + w,
+                    roi_x0 + x + w,
                     py1 + y + h,
                 )
 

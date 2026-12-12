@@ -140,11 +140,14 @@ def validate_config(cfg: AppConfig) -> None:
     w_lim, h_lim = cfg.capture.out_w, cfg.capture.out_h
     if not (0 <= v.playfield_x1 < v.playfield_x2 <= w_lim):
         raise ValueError("vision playfield_x1/x2 out of bounds")
-    if not (0 <= v.hp_x1 < v.hp_x2 <= w_lim and 0 <= v.hp_y1 < v.hp_y2 <= h_lim):
+    if not (v.playfield_x1 <= v.hp_x1 < v.hp_x2 <= v.playfield_x2 and 0 <= v.hp_y1 < v.hp_y2 <= h_lim):
         raise ValueError("vision hp ROI out of bounds")
-    if not (0 <= v.floor_y1 < v.floor_y2 <= h_lim):
-        raise ValueError("vision floor_y1/y2 out of bounds")
-    if not (0 <= v.player_x1 < v.player_x2 <= w_lim and 0 <= v.player_y1 < v.player_y2 <= h_lim):
+    if not (0 <= v.floor_y1 < v.floor_y2 <= h_lim and 0 <= v.floor_surface_y <= h_lim):
+        raise ValueError("vision floor_y1/y2 or floor_surface_y out of bounds")
+    if not (
+        v.playfield_x1 <= v.player_x1 < v.player_x2 <= v.playfield_x2
+        and 0 <= v.player_y1 < v.player_y2 <= h_lim
+    ):
         raise ValueError("vision player ROI out of bounds")
     if not (v.player_x1 <= v.ref_player_x <= v.player_x2):
         raise ValueError("vision.ref_player_x must lie within player_x1..player_x2")
@@ -152,13 +155,14 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("vision chandelier_y1/y2 out of bounds")
     if v.min_cliff_width <= 0 or v.floor_close_width <= 0 or v.on_ground_tol_y < 0:
         raise ValueError("vision widths/tolerances invalid")
+    if not math.isfinite(v.loading_std_threshold) or v.loading_std_threshold <= 0:
+        raise ValueError("vision.loading_std_threshold must be finite and > 0")
     for fname, fval in (
-        ("loading_std_threshold", v.loading_std_threshold),
         ("settlement_white_frac", v.settlement_white_frac),
         ("countdown_box_frac", v.countdown_box_frac),
     ):
-        if not math.isfinite(fval) or fval <= 0:
-            raise ValueError(f"vision.{fname} must be finite and > 0")
+        if not math.isfinite(fval) or not (0.0 < fval <= 1.0):
+            raise ValueError(f"vision.{fname} must be in (0, 1]")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
