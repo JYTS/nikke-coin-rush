@@ -169,3 +169,64 @@ def test_bot_eval_on_synthetic_session(tmp_path: Path) -> None:
     rep = evaluate_bot_session(sdir, BotConfig(enable_human_jitter=False), VisionConfig(), seed=0)
     assert rep.playing_fg_frames == 1
     assert rep.spurious_non_playing_presses == 0
+
+
+def test_policy_cliff_edge_and_grapple_release_branches() -> None:
+    cfg = BotConfig(
+        enable_human_jitter=False,
+        grapple_min_hold_s=0.25,
+        grapple_max_hold_s=0.80,
+        grapple_travel_px=300.0,
+        grapple_ceiling_y=240.0,
+    )
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(3))
+
+    # Cliff jump trigger
+    d_cliff = policy.step(_ts(1.0, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    assert d_cliff.desired_space_down is True
+    assert d_cliff.reason == "jump_cliff"
+
+    # Emergency edge jump when ground disappears under feet
+    policy.reset()
+    d_edge = policy.step(_ts(2.0, _perc(feet_y=540.0, has_ground=False), vx=600.0, grounded=False))
+    assert d_edge.desired_space_down is True
+    assert d_edge.reason == "jump_edge"
+
+    # Unconditional cap release (target_hold_s + 0.15 = 0.65s) even when laser is still below
+    policy.reset()
+    ch = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    laser = Obstacle(kind="laser", bbox=BBox(400, 540, 600, 550), dist_px=-45.0)
+    policy.step(_ts(3.0, _perc(obstacles=(laser,)), vx=600.0))
+    policy.step(_ts(3.10, _perc(feet_y=450.0, obstacles=(laser,)), vx=600.0, grounded=False))
+    d_g = policy.step(_ts(3.18, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch,)), vx=600.0, grounded=False))
+    assert d_g.state == "GRAPPLING"
+    d_cap = policy.step(_ts(3.85, _perc(feet_y=300.0, obstacles=(laser,)), vx=600.0, grounded=False))
+    assert d_cap.desired_space_down is False
+    assert d_cap.reason == "grapple_release"
+
+    # Ceiling guard release when eff_feet_y < 240 and safe below
+    policy.reset()
+    policy.step(_ts(4.0, _perc(obstacles=(laser,)), vx=600.0))
+    policy.step(_ts(4.10, _perc(feet_y=450.0, obstacles=(laser,)), vx=600.0, grounded=False))
+    policy.step(_ts(4.18, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch,)), vx=600.0, grounded=False))
+    d_ceil = policy.step(_ts(4.45, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
+    assert d_ceil.desired_space_down is False
+    assert d_ceil.reason == "grapple_release"
+
+
+def test_tracker_dropout_expiry_and_matched_prior_chandelier_retention() -> None:
+    cfg = BotConfig(default_vx_px_s=600.0)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # Previously tracked chandelier moving smoothly into dist_px < 90 while Ade is high (< 365)
+    ch_a = Chandelier(bbox=BBox(540, 210, 630, 290), anchor_x=585.0, anchor_y=290.0, dist_px=140.0)
+    ch_b = Chandelier(bbox=BBox(510, 210, 600, 290), anchor_x=555.0, anchor_y=290.0, dist_px=110.0)
+    ch_c = Chandelier(bbox=BBox(480, 210, 570, 290), anchor_x=525.0, anchor_y=290.0, dist_px=80.0)
+    tracker.update(1.00, _perc(feet_y=420.0, chandeliers=(ch_a,)))
+    tracker.update(1.05, _perc(feet_y=390.0, chandeliers=(ch_b,)))
+    ts_c = tracker.update(1.10, _perc(feet_y=320.0, chandeliers=(ch_c,)))
+    assert len(ts_c.valid_chandeliers) == 1  # retained via motion-predicted prior!
+
+    # Dropout > 0.15s expires bridge -> eff_feet_y becomes None
+    ts_exp = tracker.update(1.30, _perc(feet_y=None, detected=False))
+    assert ts_exp.eff_feet_y is None

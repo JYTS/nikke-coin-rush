@@ -215,6 +215,13 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot.grounded_y_min out of bounds")
     if b.obs_jump_ttc_s <= 0 or b.cliff_jump_ttc_s <= 0 or b.grapple_travel_px <= 0:
         raise ValueError("bot ttc and grapple_travel_px must be > 0")
+    if (
+        b.jump_cooldown_s < 0
+        or b.grapple_after_jump_min_s < 0
+        or b.grapple_release_cooldown_s < 0
+        or b.grapple_approach_lead_s < 0
+    ):
+        raise ValueError("bot cooldown and lead seconds must be >= 0")
     if b.obs_jump_min_px > b.obs_jump_max_px or b.cliff_jump_min_px > b.cliff_jump_max_px:
         raise ValueError("bot jump px min must be <= max")
     if b.grapple_min_dist_px > b.grapple_max_dist_px or b.grapple_min_player_y > b.grapple_max_player_y:

@@ -88,7 +88,7 @@ class BotPolicy:
     def _safe_below(self, p: FramePerception) -> bool:
         return (
             p.has_ground_under_player
-            and not self._has_laser_in(p, -40.0, 90.0)
+            and not self._has_obstacle_in(p, -40.0, 90.0)
             and not self._has_cliff_in(p, -40.0, 90.0)
         )
 

@@ -60,17 +60,19 @@ def evaluate_bot_session(
     # Discrete approaching hazard lifecycle tracking
     active_hazard_key: str | None = None
     active_hazard_covered = False
+    prev_cand_dist: float | None = None
     hazards_total = 0
     hazards_covered = 0
 
     def _close_active_hazard() -> None:
-        nonlocal active_hazard_key, active_hazard_covered, hazards_total, hazards_covered
+        nonlocal active_hazard_key, active_hazard_covered, prev_cand_dist, hazards_total, hazards_covered
         if active_hazard_key is not None:
             hazards_total += 1
             if active_hazard_covered:
                 hazards_covered += 1
             active_hazard_key = None
             active_hazard_covered = False
+            prev_cand_dist = None
 
     for rec in session.frames:
         if not rec.foreground or not rec.filename:
@@ -135,11 +137,13 @@ def evaluate_bot_session(
                     cand_dist = perc.next_cliff_dist_px
                     cand_kind = "cliff"
 
-            if cand_kind is not None:
-                if active_hazard_key is None or active_hazard_key != cand_kind:
+            if cand_kind is not None and cand_dist is not None:
+                new_same_kind = prev_cand_dist is not None and cand_dist > (prev_cand_dist + 40.0)
+                if active_hazard_key is None or active_hazard_key != cand_kind or new_same_kind:
                     _close_active_hazard()
                     active_hazard_key = cand_kind
                     active_hazard_covered = False
+                prev_cand_dist = cand_dist
                 if dec.desired_space_down or dec.state in ("JUMP_TAP", "AIRBORNE", "GRAPPLING") or not ts.grounded:
                     active_hazard_covered = True
             else:
