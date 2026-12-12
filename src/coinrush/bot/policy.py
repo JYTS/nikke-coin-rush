@@ -109,12 +109,8 @@ class BotPolicy:
             max(cfg.grapple_max_dist_px, 345.0),
             cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
         )
-        fall_lead_px = (
-            max(0.0, ts.vy_px_s - 600.0) * cfg.grapple_vy_lead_s
-            if (ts.eff_feet_y is not None and ts.eff_feet_y >= 435.0)
-            else 0.0
-        )
-        air_grapple_max = min(max(base_grapple_max, 285.0), base_grapple_max + fall_lead_px)
+        fall_lead_px = max(0.0, ts.vy_px_s - 400.0) * cfg.grapple_vy_lead_s
+        air_grapple_max = min(max(base_grapple_max, 335.0), base_grapple_max + fall_lead_px)
 
         # 1. Active jump tap hold
         if self._state == "JUMP_TAP":

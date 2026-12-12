@@ -384,15 +384,15 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     assert d_over.desired_space_down is False
     assert d_over.state == "AIRBORNE"
 
-    # 2. Fall-velocity grapple lead: high-altitude (y=390, vy=1300) rejects 278px,
-    #    while low-altitude fast-fall (y=455, vy=1300) catches 278px
-    ch_far = Chandelier(bbox=BBox(673, 210, 773, 290), anchor_x=723.0, anchor_y=290.0, dist_px=278.0)
+    # 2. Fall-velocity grapple lead: high-altitude (y=390) rejects 290px at slow vy=100,
+    #    and catches 290px during fast-fall vy=1300
+    ch_far = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
     d_high = policy.step(
-        TrackedState(1.28, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 1300.0, False, (ch_far,))
+        TrackedState(1.28, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 100.0, False, (ch_far,))
     )
     assert d_high.desired_space_down is False
     d_fast = policy.step(
-        TrackedState(1.31, _perc(feet_y=455.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 455.0, 1300.0, False, (ch_far,))
+        TrackedState(1.31, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 1300.0, False, (ch_far,))
     )
     assert d_fast.desired_space_down is True
     assert d_fast.reason == "grapple_chandelier"
@@ -439,10 +439,10 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert d_launch.state == "AIRBORNE"
     assert d_launch.reason == "grapple_release"
 
-    # After 0.09s cooldown (t=1.78), low fast-falling Ade can catch Chandelier #2 cleanly
-    ch2 = Chandelier(bbox=BBox(670, 210, 770, 290), anchor_x=720.0, anchor_y=290.0, dist_px=275.0)
+    # After 0.09s cooldown (t=1.78), fast-falling Ade can catch Chandelier #2 cleanly
+    ch2 = Chandelier(bbox=BBox(690, 210, 790, 290), anchor_x=740.0, anchor_y=290.0, dist_px=295.0)
     d_regrab = policy.step(
-        TrackedState(1.78, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 450.0, 1100.0, False, (ch2,))
+        TrackedState(1.78, _perc(feet_y=390.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 390.0, 1100.0, False, (ch2,))
     )
     assert d_regrab.desired_space_down is True
     assert d_regrab.reason == "grapple_chandelier"
