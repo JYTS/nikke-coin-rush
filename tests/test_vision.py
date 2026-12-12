@@ -219,13 +219,16 @@ def test_non_default_narrow_rois_do_not_crash_and_provisional_pickups() -> None:
         res = VisionDetector(cfg).analyze(frame)
         assert res.state is not None
 
-    # Calibrated royal-blue blueprint (always enabled) + wide hollow blue sign (rejected) + provisional chocolate
+    # Calibrated royal-blue blueprint + calibrated chocolate (always enabled) + decoys
     f_pick = _blank_frame()
     _draw_hud(f_pick, hp_frac=0.8)
     _draw_floor(f_pick, [(372, 908)])
-    # Chocolate (green with dark outline)
-    cv2.rectangle(f_pick, (600, 350), (636, 386), (10, 10, 10), -1)
-    cv2.rectangle(f_pick, (604, 354), (632, 382), (60, 235, 60), -1)
+    # Calibrated chocolate: green glow outline + red wrapper core in y < 525
+    cv2.rectangle(f_pick, (600, 350), (636, 386), (60, 235, 60), 3)
+    cv2.rectangle(f_pick, (606, 356), (630, 380), (30, 30, 230), -1)
+    # Green-only decoy without red wrapper core (must NOT trigger chocolate)
+    cv2.rectangle(f_pick, (540, 350), (576, 386), (10, 10, 10), -1)
+    cv2.rectangle(f_pick, (544, 354), (572, 382), (60, 235, 60), -1)
     # Royal-blue blueprint (20x25, BGR ~(220, 80, 20) -> H~110, dark outline)
     cv2.rectangle(f_pick, (677, 347), (703, 378), (10, 10, 10), -1)
     cv2.rectangle(f_pick, (680, 350), (700, 375), (220, 80, 20), -1)
@@ -233,11 +236,11 @@ def test_non_default_narrow_rois_do_not_crash_and_provisional_pickups() -> None:
     cv2.rectangle(f_pick, (740, 350), (778, 375), (220, 80, 20), 2)
 
     off_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=False)).analyze(f_pick).collectibles]
-    assert "chocolate" not in off_items
+    assert off_items.count("chocolate") == 1
     assert off_items.count("blueprint") == 1
 
     on_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=True)).analyze(f_pick).collectibles]
-    assert "chocolate" in on_items
+    assert on_items.count("chocolate") == 1
     assert on_items.count("blueprint") == 1
 
 

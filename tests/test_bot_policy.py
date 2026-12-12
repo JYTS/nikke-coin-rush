@@ -185,8 +185,9 @@ def test_policy_cliff_edge_and_grapple_release_branches() -> None:
     )
     policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(3))
 
-    # Cliff jump trigger
-    d_cliff = policy.step(_ts(1.0, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    # Cliff jump trigger (0.105 * 600 = 63; 90px at vx=760 does NOT trigger prematurely)
+    assert policy.step(_ts(0.95, _perc(next_cliff_dist_px=90.0), vx=760.0)).desired_space_down is False
+    d_cliff = policy.step(_ts(1.0, _perc(next_cliff_dist_px=60.0), vx=600.0))
     assert d_cliff.desired_space_down is True
     assert d_cliff.reason == "jump_cliff"
 
@@ -383,14 +384,15 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     assert d_over.desired_space_down is False
     assert d_over.state == "AIRBORNE"
 
-    # 2. Fall-velocity grapple lead: ch at 290px is rejected at vy=100, caught at vy=1300
-    ch_far = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
-    d_slow = policy.step(
-        TrackedState(1.28, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 100.0, False, (ch_far,))
+    # 2. Fall-velocity grapple lead: high-altitude (y=390, vy=1300) rejects 278px,
+    #    while low-altitude fast-fall (y=455, vy=1300) catches 278px
+    ch_far = Chandelier(bbox=BBox(673, 210, 773, 290), anchor_x=723.0, anchor_y=290.0, dist_px=278.0)
+    d_high = policy.step(
+        TrackedState(1.28, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 1300.0, False, (ch_far,))
     )
-    assert d_slow.desired_space_down is False
+    assert d_high.desired_space_down is False
     d_fast = policy.step(
-        TrackedState(1.31, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 1300.0, False, (ch_far,))
+        TrackedState(1.31, _perc(feet_y=455.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 455.0, 1300.0, False, (ch_far,))
     )
     assert d_fast.desired_space_down is True
     assert d_fast.reason == "grapple_chandelier"
@@ -422,7 +424,7 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     # 1. hit_launched releases unconditionally over a cliff once launched (hold >= 0.48s, y < 290)
     cliff = CliffSegment(x1=360, x2=900)
     ch1 = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
-    policy.step(_ts(1.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(1.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
     policy.step(_ts(1.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
     d_g = policy.step(
         _ts(1.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False)
@@ -437,17 +439,17 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert d_launch.state == "AIRBORNE"
     assert d_launch.reason == "grapple_release"
 
-    # After 0.09s cooldown (t=1.78), fast-falling Ade can catch Chandelier #2 cleanly
-    ch2 = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
+    # After 0.09s cooldown (t=1.78), low fast-falling Ade can catch Chandelier #2 cleanly
+    ch2 = Chandelier(bbox=BBox(670, 210, 770, 290), anchor_x=720.0, anchor_y=290.0, dist_px=275.0)
     d_regrab = policy.step(
-        TrackedState(1.78, _perc(feet_y=400.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 400.0, 1100.0, False, (ch2,))
+        TrackedState(1.78, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 450.0, 1100.0, False, (ch2,))
     )
     assert d_regrab.desired_space_down is True
     assert d_regrab.reason == "grapple_chandelier"
 
     # 2. hit_ground_abort immediately transitions GRAPPLING -> IDLE on landing and blocks opportunistic jumps for 0.22s
     policy.reset()
-    policy.step(_ts(2.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(2.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
     policy.step(_ts(2.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
     d_g2 = policy.step(_ts(2.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
     assert d_g2.state == "GRAPPLING"
@@ -485,7 +487,7 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     # 5. hit_ground_abort over a laser stays AIRBORNE and does not fire JUMP_TAP on next tick
     policy.reset()
     laser = Obstacle(kind="laser", bbox=BBox(420, 540, 620, 550), dist_px=-25.0)
-    policy.step(_ts(5.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(5.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
     policy.step(_ts(5.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
     policy.step(_ts(5.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
     d_laser_abort = policy.step(_ts(5.45, _perc(feet_y=505.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
@@ -494,6 +496,25 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     d_next = policy.step(_ts(5.48, _perc(feet_y=515.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
     assert d_next.desired_space_down is False
     assert d_next.state == "AIRBORNE"
+
+    # 6. Open-cliff emergency grapple fires down to y=555 when has_ground=False, but rejects y=530 when has_ground=True
+    policy.reset()
+    ch_open = Chandelier(bbox=BBox(645, 210, 745, 290), anchor_x=695.0, anchor_y=290.0, dist_px=250.0)
+    bp_worth = Collectible(kind="blueprint", bbox=BBox(600, 390, 622, 415))
+    # Enter AIRBORNE first via a jump so Step 4 (Airborne grapple check) is evaluated cleanly
+    policy.step(_ts(5.80, _perc(next_cliff_dist_px=60.0), vx=700.0))
+    policy.step(_ts(5.90, _perc(feet_y=450.0, has_ground=True), vx=700.0, grounded=False))
+    assert (
+        policy.step(
+            TrackedState(6.00, _perc(feet_y=530.0, has_ground=True, collectibles=(bp_worth,), chandeliers=(ch_open,)), 700.0, 530.0, 600.0, False, (ch_open,))
+        ).desired_space_down
+        is False
+    )
+    d_open = policy.step(
+        TrackedState(6.03, _perc(feet_y=530.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_open,)), 700.0, 530.0, 600.0, False, (ch_open,))
+    )
+    assert d_open.desired_space_down is True
+    assert d_open.reason == "grapple_chandelier"
 
 
 def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
