@@ -15,6 +15,9 @@ from typing import Sequence
 import cv2
 
 from coinrush.bot.eval import evaluate_bot_session
+from coinrush.bot.policy import BotPolicy
+from coinrush.bot.runner import BotRunner
+from coinrush.bot.tracker import PerceptionTracker
 from coinrush.capture import Capture, is_near_uniform
 from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
@@ -331,6 +334,60 @@ def cmd_bot_eval(
     return 0
 
 
+def cmd_run(cfg: AppConfig, debug_window: bool, no_jitter: bool) -> int:
+    """Run live non-blocking auto-play bot with F8 start/pause and F9 stop."""
+    if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
+        print(
+            "[错误] 自动跑图要求 capture.out_w=1280 且 capture.out_h=720。",
+            file=sys.stderr,
+        )
+        return 2
+
+    backend = Win32WindowBackend()
+    target = find_game_window(cfg.window, backend)
+    if target is None:
+        print("[错误] 未找到游戏窗口，请先启动游戏并运行 `probe` 确认。")
+        return 1
+
+    ok_elev, elev_msg = check_elevation(target, backend)
+    if not ok_elev and elev_msg:
+        print(f"[错误] {elev_msg}")
+        return 1
+
+    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    toggle_name = cfg.hotkeys.toggle.upper()
+    stop_name = cfg.hotkeys.stop.upper()
+    print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
+    print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
+
+    active_hwnd_box = [target.hwnd]
+    ctrl = KeyController(
+        backend=SendInputKeyBackend(),
+        is_foreground=lambda: active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0],
+        humanizer=Humanizer(cfg.humanizer),
+    )
+    detector = VisionDetector(cfg.vision)
+    tracker = PerceptionTracker(bot_cfg, cfg.vision)
+    policy = BotPolicy(bot_cfg, ref_player_x=cfg.vision.ref_player_x)
+    win_provider = Win32WindowProvider(cfg.window, backend)
+
+    with HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop) as hk:
+        runner = BotRunner(
+            capture_source=Capture(),
+            window_provider=win_provider,
+            key_controller=ctrl,
+            detector=detector,
+            tracker=tracker,
+            policy=policy,
+            hotkeys=hk,
+            cfg=cfg,
+            active_hwnd_box=active_hwnd_box,
+            bot_cfg=bot_cfg,
+            debug_window=debug_window,
+        )
+        return runner.run()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -366,6 +423,10 @@ def build_parser() -> argparse.ArgumentParser:
     beval_p.add_argument("session_dirs", nargs="+", help="一个或多个录制会话目录")
     beval_p.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")
     beval_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
+
+    run_p = sub.add_parser("run", help="启动实机自动跑图（F8 开始/暂停，F9 急停退出）")
+    run_p.add_argument("--debug-window", action="store_true", help="显示实时识别与决策调试窗口（会略微降低帧率）")
+    run_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
     return parser
 
 
@@ -396,6 +457,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_vision_eval(cfg, args.session_dirs, args.dump_dir, args.sample_every)
     if args.command == "bot-eval":
         return cmd_bot_eval(cfg, args.session_dirs, args.seed, args.no_jitter)
+    if args.command == "run":
+        return cmd_run(cfg, args.debug_window, args.no_jitter)
 
     parser.print_help(sys.stderr)
     return 2

@@ -191,3 +191,93 @@ class Capture:
                     out_h,
                 )
         return normalize_frame(frame, out_w, out_h)
+
+    def grab_playfield_canvas(
+        self,
+        client_rect: Rect,
+        x1: int,
+        x2: int,
+        out_w: int = 1280,
+        out_h: int = 720,
+    ) -> np.ndarray | None:
+        """Grab only the playfield sub-rect and place it into a reusable thread-local canvas.
+
+        Note: The returned ``(out_h, out_w, 3)`` uint8 BGR array is a thread-local
+        scratch buffer reused across calls on the same thread. Callers must not
+        retain references across frames without copying.
+        """
+        if client_rect.width <= 0 or client_rect.height <= 0 or not (0 <= x1 < x2 <= out_w):
+            return None
+
+        if aspect_differs(client_rect.width, client_rect.height, out_w, out_h):
+            with self._warn_lock:
+                should_warn = not self._warned_aspect
+                if should_warn:
+                    self._warned_aspect = True
+            if should_warn:
+                logger.warning(
+                    "窗口纵横比 (%dx%d) 与目标 (%dx%d) 偏差超过 2%%，画面将直接拉伸缩放。",
+                    client_rect.width,
+                    client_rect.height,
+                    out_w,
+                    out_h,
+                )
+
+        sx1 = max(client_rect.left, client_rect.left + int(round(x1 * client_rect.width / out_w)))
+        sx2 = min(client_rect.right, client_rect.left + int(round(x2 * client_rect.width / out_w)))
+        if sx2 <= sx1:
+            return None
+        sub_rect = Rect(sx1, client_rect.top, sx2, client_rect.bottom)
+
+        vs = get_virtual_screen()
+        clipped, was_clipped = clip_rect_to_virtual_screen(sub_rect, vs)
+        if was_clipped:
+            with self._warn_lock:
+                should_warn = not self._warned_clip
+                if should_warn:
+                    self._warned_clip = True
+            if should_warn:
+                logger.warning(
+                    "游戏视口子区域超出虚拟桌面边界，已按比例裁剪：%s -> %s",
+                    sub_rect,
+                    clipped,
+                )
+        if clipped is None:
+            return None
+
+        monitor = {
+            "left": clipped.left,
+            "top": clipped.top,
+            "width": clipped.width,
+            "height": clipped.height,
+        }
+        try:
+            raw = self._get_sct().grab(monitor)
+        except ScreenShotError as exc:
+            logger.warning("局部截图失败（可能处于锁屏/UAC/桌面切换状态）: %s", exc)
+            return None
+
+        bgr = cv2.cvtColor(np.asarray(raw), cv2.COLOR_BGRA2BGR)
+
+        key = (out_h, out_w, x1, x2)
+        canvas = getattr(self._local, "canvas", None)
+        if canvas is None or getattr(self._local, "canvas_key", None) != key:
+            canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+            self._local.canvas = canvas
+            self._local.canvas_key = key
+        elif was_clipped:
+            canvas[:, x1:x2] = 0
+
+        dx1 = max(x1, min(x2, int(round((clipped.left - client_rect.left) * out_w / client_rect.width))))
+        dx2 = max(dx1, min(x2, int(round((clipped.right - client_rect.left) * out_w / client_rect.width))))
+        dy1 = max(0, min(out_h, int(round((clipped.top - client_rect.top) * out_h / client_rect.height))))
+        dy2 = max(dy1, min(out_h, int(round((clipped.bottom - client_rect.top) * out_h / client_rect.height))))
+        if dx2 <= dx1 or dy2 <= dy1:
+            return None
+
+        dst_w = dx2 - dx1
+        dst_h = dy2 - dy1
+        if bgr.shape[1] != dst_w or bgr.shape[0] != dst_h:
+            bgr = cv2.resize(bgr, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+        canvas[dy1:dy2, dx1:dx2] = bgr
+        return canvas
