@@ -20,7 +20,8 @@ python -m venv .venv
 .venv\Scripts\python run.py probe
 .venv\Scripts\python run.py input-test
 .venv\Scripts\python run.py record
-.venv\Scripts\python run.py replay recordings\20261212-163000
+.venv\Scripts\python run.py replay recordings\20261212-163000 --vision
+.venv\Scripts\python run.py vision-eval recordings\20261212-170108
 ```
 
 也可以设置 `PYTHONPATH` 后以模块方式运行：

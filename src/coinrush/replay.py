@@ -11,6 +11,11 @@ from typing import Sequence
 import cv2
 import numpy as np
 
+from coinrush.vision.config import VisionConfig
+from coinrush.vision.detector import VisionDetector
+from coinrush.vision.overlay import draw_perception_overlay
+from coinrush.vision.types import FramePerception
+
 _SPEED_STEPS = (0.25, 0.5, 1.0, 1.5, 2.0)
 
 
@@ -177,10 +182,10 @@ def draw_overlay(
     )
     cv2.putText(
         out,
-        "Keys: SPACE=pause  ,/.=step  +/-=speed  Q/Esc=quit",
+        "Keys: SPACE=pause  ,/.=step  +/-=speed  V=vision  Q/Esc=quit",
         (22, 128),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
+        0.46,
         (170, 170, 170),
         1,
         cv2.LINE_AA,
@@ -217,7 +222,12 @@ def _read_frame_image(session: ReplaySession, rec: FrameRecord) -> np.ndarray:
     return blank
 
 
-def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
+def run_replay(
+    session_dir: Path,
+    initial_speed: float = 1.0,
+    vision_cfg: VisionConfig | None = None,
+    show_vision: bool = False,
+) -> int:
     """Open an OpenCV window to replay a recorded session."""
     if initial_speed <= 0:
         raise ValueError("initial_speed must be > 0")
@@ -230,19 +240,44 @@ def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
     win_name = f"coinrush replay - {session.session_dir.name}"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
 
+    detector = VisionDetector(vision_cfg)
+    vision_on = bool(show_vision)
+
     idx = 0
     paused = False
     speed = float(initial_speed)
     n_frames = len(session.frames)
+
+    cached_idx = -1
+    cached_raw: np.ndarray | None = None
+    cached_perc_idx = -1
+    cached_perc: FramePerception | None = None
 
     try:
         while True:
             rec = session.frames[idx]
             if not paused and idx >= n_frames - 1:
                 paused = True
-            img = _read_frame_image(session, rec)
+
+            if idx != cached_idx or cached_raw is None:
+                cached_raw = _read_frame_image(session, rec)
+                cached_idx = idx
+                cached_perc_idx = -1
+                cached_perc = None
+
+            base_img = cached_raw
+            if vision_on:
+                if cached_perc_idx != idx or cached_perc is None:
+                    if base_img.shape == (720, 1280, 3) and base_img.dtype == np.uint8:
+                        cached_perc = detector.analyze(base_img)
+                    else:
+                        cached_perc = None
+                    cached_perc_idx = idx
+                if cached_perc is not None:
+                    base_img = draw_perception_overlay(base_img, cached_perc, detector.config)
+
             state = compute_input_state_at(session.inputs, rec.t)
-            annotated = draw_overlay(img, rec, state, speed=speed, paused=paused)
+            annotated = draw_overlay(base_img, rec, state, speed=speed, paused=paused)
             cv2.imshow(win_name, annotated)
 
             if paused:
@@ -257,7 +292,9 @@ def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
 
             if key in (ord("q"), ord("Q"), 27):  # q / Esc
                 break
-            if key == 32:  # Space
+            if key in (ord("v"), ord("V")):
+                vision_on = not vision_on
+            elif key == 32:  # Space
                 if paused and idx >= n_frames - 1:
                     idx = 0
                     paused = False

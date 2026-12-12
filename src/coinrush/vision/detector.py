@@ -489,10 +489,10 @@ class VisionDetector:
         roi_x0 = ox + px1
 
         # Orientation-invariant hair/skin + thick black cartoon outline
-        hair = cv2.inRange(roi, (18, 55, 150), (36, 165, 255))
-        skin = cv2.inRange(roi, (0, 0, 195), (180, 55, 255))
+        hair = cv2.inRange(roi, (18, 55, 145), (36, 165, 255))
+        skin = cv2.inRange(roi, (0, 0, 185), (180, 55, 255))
         body_colors = cv2.bitwise_or(hair, skin)
-        outline = (roi[:, :, 2] <= 28).astype(np.uint8) * 255
+        outline = (roi[:, :, 2] <= 32).astype(np.uint8) * 255
         outline_dil = cv2.dilate(outline, _KERNEL_5X5)
         player_mask = cv2.bitwise_and(body_colors, outline_dil)
 
@@ -520,13 +520,13 @@ class VisionDetector:
         tut_cyan = cv2.inRange(roi, (84, 150, 170), (104, 255, 255))
         tut_accent = cv2.dilate(
             cv2.bitwise_or(cv2.bitwise_or(tut_red1, tut_red2), tut_cyan),
-            _KERNEL_9X9,
+            _KERNEL_5X5,
         )
         tut_mask = cv2.bitwise_and(pure_white, tut_accent)
         player_mask[tut_mask > 0] = 0
 
         # Green eyes bonus (excluding lasers)
-        eyes = cv2.inRange(roi, (52, 70, 80), (85, 255, 255))
+        eyes = cv2.inRange(roi, (52, 60, 65), (85, 255, 255))
         for lb in laser_bboxes:
             lx1 = max(0, lb.x1 - roi_x0)
             lx2 = min(roi.shape[1], lb.x2 - roi_x0)
@@ -535,7 +535,7 @@ class VisionDetector:
             if lx2 > lx1 and ly2 > ly1:
                 eyes[ly1:ly2, lx1:lx2] = 0
 
-        clustered = cv2.morphologyEx(player_mask, cv2.MORPH_CLOSE, _KERNEL_9X9)
+        clustered = cv2.morphologyEx(player_mask, cv2.MORPH_CLOSE, _KERNEL_5X5)
         contours, _ = cv2.findContours(clustered, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         best_bbox: BBox | None = None
@@ -543,7 +543,7 @@ class VisionDetector:
         for cnt in contours:
             x, y, w, h = cv2.boundingRect(cnt)
             area = cv2.contourArea(cnt)
-            if not (20 <= w <= 85 and 25 <= h <= 95 and area >= 220):
+            if not (16 <= w <= 90 and 20 <= h <= 135 and area >= 150):
                 continue
             eye_px = int(cv2.countNonZero(eyes[y : y + h, x : x + w]))
             score = area + 6.0 * eye_px
@@ -555,6 +555,24 @@ class VisionDetector:
                     roi_x0 + x + w,
                     py1 + y + h,
                 )
+
+        if best_bbox is None:
+            # Secondary fallback when heavily occluded or blinking: green eyes cluster
+            eyes_closed = cv2.morphologyEx(eyes, cv2.MORPH_CLOSE, _KERNEL_7X7)
+            e_cnts, _ = cv2.findContours(eyes_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_eye_area = 0.0
+            for cnt in e_cnts:
+                area = cv2.contourArea(cnt)
+                if area >= 10 and area > best_eye_area:
+                    x, y, w, h = cv2.boundingRect(cnt)
+                    if w <= 35 and h <= 35:
+                        best_eye_area = area
+                        best_bbox = BBox(
+                            max(roi_x0, roi_x0 + x - 14),
+                            max(py1, py1 + y - 16),
+                            min(roi_x0 + roi.shape[1], roi_x0 + x + w + 14),
+                            min(py1 + roi.shape[0], py1 + y + h + 20),
+                        )
 
         if best_bbox is None:
             return PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False)

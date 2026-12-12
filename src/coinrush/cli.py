@@ -26,6 +26,8 @@ from coinrush.recorder import (
     Win32WindowProvider,
 )
 from coinrush.replay import run_replay
+from coinrush.vision.detector import VisionDetector
+from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
     Win32WindowBackend,
     check_elevation,
@@ -230,16 +232,68 @@ def cmd_record(cfg: AppConfig) -> int:
     return 0
 
 
-def cmd_replay(session_dir: str, speed: float) -> int:
+def cmd_replay(cfg: AppConfig, session_dir: str, speed: float, show_vision: bool) -> int:
     """Replay a recorded session directory."""
     if speed <= 0:
         print("[错误] --speed 必须大于 0。", file=sys.stderr)
         return 2
     try:
-        return run_replay(Path(session_dir), initial_speed=speed)
+        return run_replay(
+            Path(session_dir),
+            initial_speed=speed,
+            vision_cfg=cfg.vision,
+            show_vision=show_vision,
+        )
     except (FileNotFoundError, ValueError) as exc:
         print(f"[错误] 无法回放录制目录: {exc}", file=sys.stderr)
         return 1
+
+
+def cmd_vision_eval(
+    cfg: AppConfig,
+    session_dirs: Sequence[str],
+    dump_dir: str | None,
+    sample_every: int,
+) -> int:
+    """Evaluate vision detector offline over one or more recorded sessions."""
+    if sample_every < 0:
+        print("[错误] --sample-every 不能为负数。", file=sys.stderr)
+        return 2
+
+    detector = VisionDetector(cfg.vision)
+    out_dump = Path(dump_dir) if dump_dir else None
+
+    for raw_dir in session_dirs:
+        try:
+            rep = evaluate_session(
+                Path(raw_dir),
+                detector=detector,
+                dump_dir=out_dump,
+                sample_every=sample_every,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[错误] 评估失败 ({raw_dir}): {exc}", file=sys.stderr)
+            return 1
+
+        print(f"=== {rep.session_name} ===")
+        print(
+            f"  帧数: {rep.total_frames} (前台 {rep.foreground_frames}, 后台 {rep.background_frames}) | "
+            f"耗时: mean={rep.mean_infer_ms:.2f}ms, p95={rep.p95_infer_ms:.2f}ms"
+        )
+        print(f"  前台状态分布: {rep.state_counts_fg}")
+        print(
+            f"  PLAYING 前台角色检出: {rep.player_detected_playing_fg}/{rep.playing_fg_frames} "
+            f"({rep.player_detect_rate * 100:.1f}%) | 护盾帧: {rep.shielded_playing_fg}"
+        )
+        print(
+            f"  要素检出帧数: cliffs={rep.cliff_frames} lasers={rep.laser_frames} "
+            f"tables={rep.table_frames} chandeliers={rep.chandelier_frames} "
+            f"coins={rep.coin_frames} pickups={rep.pickup_frames} | settlement={rep.settlement_detected}"
+        )
+        if out_dump is not None:
+            print(f"  导出调试帧: {rep.dumped_images} 张 -> {out_dump}")
+
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -262,9 +316,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("probe", help="检测 DPI、候选游戏窗口、权限并保存一张测试截图")
     sub.add_parser("input-test", help="倒计时 3 秒后向游戏窗口发送测试用 SPACE 轻点与长按")
     sub.add_parser("record", help="使用 F8 开始/停止录制游戏画面与输入事件，F9 退出")
+
     replay_p = sub.add_parser("replay", help="回放已录制的会话并叠加显示按键/鼠标状态")
     replay_p.add_argument("session_dir", help="录制会话目录路径，例如 recordings\\20261212-163000")
     replay_p.add_argument("--speed", type=float, default=1.0, help="初始播放倍速（默认 1.0）")
+    replay_p.add_argument("--vision", action="store_true", help="开启实时视觉识别叠加层（回放中可按 V 切换）")
+
+    eval_p = sub.add_parser("vision-eval", help="离线批量评估视觉识别效果与耗时")
+    eval_p.add_argument("session_dirs", nargs="+", help="一个或多个录制会话目录")
+    eval_p.add_argument("--dump-dir", type=str, default=None, help="可选：导出带识别框的抽样 PNG 目录")
+    eval_p.add_argument("--sample-every", type=int, default=40, help="抽样导出间隔帧数（默认 40）")
     return parser
 
 
@@ -290,7 +351,9 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "record":
         return cmd_record(cfg)
     if args.command == "replay":
-        return cmd_replay(args.session_dir, args.speed)
+        return cmd_replay(cfg, args.session_dir, args.speed, args.vision)
+    if args.command == "vision-eval":
+        return cmd_vision_eval(cfg, args.session_dirs, args.dump_dir, args.sample_every)
 
     parser.print_help(sys.stderr)
     return 2
