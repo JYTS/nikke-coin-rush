@@ -8,6 +8,7 @@ from typing import Callable
 
 import cv2
 import numpy as np
+import pytest
 from pynput import keyboard, mouse
 
 from coinrush.config import AppConfig
@@ -243,3 +244,53 @@ def test_pynput_input_monitor_dedupe_and_injected() -> None:
         ("mouse", "left", "down", True),
         ("mouse", "left", "up", True),
     ]
+
+
+def test_recorder_start_failure_cleans_up_without_runtime_error(tmp_path: Path) -> None:
+    class FailingInputMonitor:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def start(self, t0: float, on_event: Callable[[InputEvent], None]) -> None:
+            raise OSError("hook failed")
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    cfg = AppConfig()
+    monitor = FailingInputMonitor()
+    rec = SessionRecorder(
+        capture_source=FakeCaptureSource(),
+        window_provider=FakeWindowProvider(_sample_window(), foreground=True),
+        input_monitor=monitor,
+        out_root=tmp_path,
+        cfg=cfg,
+    )
+    with pytest.raises(OSError, match="hook failed"):
+        rec.start()
+
+    assert monitor.stopped is True
+    assert rec._writer_thread is None
+    assert rec._frames_fp is None
+    assert rec._inputs_fp is None
+    # Idempotent stop() after failed start() does not raise
+    summary = rec.stop()
+    assert summary.session_dir.is_dir()
+
+
+def test_recorder_unicode_out_root(tmp_path: Path) -> None:
+    unicode_root = tmp_path / "录制_测试"
+    cfg = AppConfig()
+    cfg.capture.fps = 30
+    rec = SessionRecorder(
+        capture_source=FakeCaptureSource(),
+        window_provider=FakeWindowProvider(_sample_window(), foreground=True),
+        input_monitor=FakeInputMonitor(),
+        out_root=unicode_root,
+        cfg=cfg,
+    )
+    rec.start()
+    time.sleep(0.08)
+    summary = rec.stop()
+    assert summary.total_frames >= 1
+    assert (summary.session_dir / "meta.json").is_file()

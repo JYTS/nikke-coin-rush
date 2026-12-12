@@ -10,6 +10,8 @@ from coinrush.cli import build_parser, main as cli_main
 from coinrush.replay import (
     FrameRecord,
     InputRecord,
+    ReplaySession,
+    _read_frame_image,
     compute_input_state_at,
     draw_overlay,
     load_session,
@@ -97,3 +99,43 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
     sub_choices = actions["command"].choices
     assert set(sub_choices.keys()) == {"probe", "input-test", "record", "replay"}
     assert cli_main(["replay", "recordings/missing", "--speed", "0"]) == 2
+
+
+def test_read_frame_image_handles_missing_and_zero_byte_jpeg(tmp_path: Path) -> None:
+    sdir = tmp_path / "录制回放"
+    (sdir / "frames").mkdir(parents=True)
+    empty_jpg = sdir / "frames" / "000000.jpg"
+    empty_jpg.write_bytes(b"")
+
+    session = ReplaySession(
+        session_dir=sdir,
+        meta={"out_size": [1280, 720]},
+        frames=[],
+        inputs=[],
+    )
+
+    rec_empty = FrameRecord(
+        idx=0,
+        t=0.0,
+        grab_ms=1.0,
+        filename="frames/000000.jpg",
+        foreground=True,
+        client_w=1280,
+        client_h=720,
+        skipped="",
+    )
+    img_empty = _read_frame_image(session, rec_empty)
+    assert img_empty.shape == (720, 1280, 3)
+
+    rec_missing = FrameRecord(
+        idx=1,
+        t=0.03,
+        grab_ms=0.0,
+        filename="",
+        foreground=False,
+        client_w=0,
+        client_h=0,
+        skipped="minimized_or_missing",
+    )
+    img_missing = _read_frame_image(session, rec_missing)
+    assert img_missing.shape == (720, 1280, 3)

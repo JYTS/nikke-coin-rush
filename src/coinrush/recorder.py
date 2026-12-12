@@ -289,12 +289,17 @@ class SessionRecorder:
         self._writer_thread = threading.Thread(
             target=self._writer_loop, name="coinrush-writer", daemon=True
         )
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop, name="coinrush-capture", daemon=True
-        )
         self._writer_thread.start()
-        self._input_monitor.start(self._t0, self._on_input_event)
-        self._capture_thread.start()
+        try:
+            self._input_monitor.start(self._t0, self._on_input_event)
+            capture_thread = threading.Thread(
+                target=self._capture_loop, name="coinrush-capture", daemon=True
+            )
+            capture_thread.start()
+            self._capture_thread = capture_thread
+        except Exception:
+            self.stop()
+            raise
 
     def _on_input_event(self, ev: InputEvent) -> None:
         with self._stats_lock:

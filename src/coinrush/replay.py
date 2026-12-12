@@ -193,10 +193,15 @@ def _read_frame_image(session: ReplaySession, rec: FrameRecord) -> np.ndarray:
     if rec.filename:
         img_path = session.session_dir / rec.filename
         if img_path.is_file():
-            arr = np.frombuffer(img_path.read_bytes(), dtype=np.uint8)
-            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-            if img is not None:
-                return img
+            try:
+                raw = img_path.read_bytes()
+                if raw:
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        return img
+            except (cv2.error, OSError):
+                pass
     blank = np.zeros((int(out_h), int(out_w), 3), dtype=np.uint8)
     label = f"No image ({rec.skipped or 'missing'})"
     cv2.putText(
@@ -233,6 +238,8 @@ def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
     try:
         while True:
             rec = session.frames[idx]
+            if not paused and idx >= n_frames - 1:
+                paused = True
             img = _read_frame_image(session, rec)
             state = compute_input_state_at(session.inputs, rec.t)
             annotated = draw_overlay(img, rec, state, speed=speed, paused=paused)
@@ -241,12 +248,8 @@ def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
             if paused:
                 wait_ms = 50
             else:
-                if idx + 1 < n_frames:
-                    dt = max(0.001, session.frames[idx + 1].t - rec.t)
-                    wait_ms = max(1, int(round((dt / speed) * 1000.0)))
-                else:
-                    wait_ms = 50
-                    paused = True
+                dt = max(0.001, session.frames[idx + 1].t - rec.t)
+                wait_ms = max(1, int(round((dt / speed) * 1000.0)))
 
             key = cv2.waitKeyEx(wait_ms)
             if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
@@ -255,7 +258,11 @@ def run_replay(session_dir: Path, initial_speed: float = 1.0) -> int:
             if key in (ord("q"), ord("Q"), 27):  # q / Esc
                 break
             if key == 32:  # Space
-                paused = not paused
+                if paused and idx >= n_frames - 1:
+                    idx = 0
+                    paused = False
+                else:
+                    paused = not paused
             elif key == ord(","):
                 paused = True
                 idx = max(0, idx - 1)
