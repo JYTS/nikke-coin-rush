@@ -482,6 +482,19 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert policy.step(_ts(4.00, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush,), is_rush=True), vx=600.0)).desired_space_down is False
     assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
 
+    # 5. hit_ground_abort over a laser stays AIRBORNE and does not fire JUMP_TAP on next tick
+    policy.reset()
+    laser = Obstacle(kind="laser", bbox=BBox(420, 540, 620, 550), dist_px=-25.0)
+    policy.step(_ts(5.00, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    policy.step(_ts(5.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    policy.step(_ts(5.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
+    d_laser_abort = policy.step(_ts(5.45, _perc(feet_y=505.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
+    assert d_laser_abort.desired_space_down is False
+    assert d_laser_abort.state == "AIRBORNE"
+    d_next = policy.step(_ts(5.48, _perc(feet_y=515.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
+    assert d_next.desired_space_down is False
+    assert d_next.state == "AIRBORNE"
+
 
 def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
     cfg = BotConfig(default_vx_px_s=500.0, min_vx_px_s=420.0, vx_ema_alpha=0.5)

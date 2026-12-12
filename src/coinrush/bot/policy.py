@@ -172,7 +172,7 @@ class BotPolicy:
             ):
                 self._grapple_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
-                if hit_ground_abort:
+                if hit_ground_abort and not self._has_laser_in(p, -30.0, 50.0):
                     self._state = "IDLE"
                     self._last_land_t = ts.t
                     return ActionDecision(False, "IDLE", "grapple_release")

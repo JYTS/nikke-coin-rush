@@ -754,3 +754,66 @@ def test_runner_grapple_whiff_requires_three_consecutive_low_frames(tmp_path: Pa
     assert len(rows) == 1
     meta = json.loads((tmp_path / "whiff" / rows[0]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
     assert meta["run_stats"]["grapple_whiffs"] == 1
+
+
+def test_runner_grapple_whiff_detected_with_default_ground_abort(tmp_path: Path) -> None:
+    """With default grapple_min_hold_s=0.25, ground-abort release after 2+ low frames still emits 1 grapple_whiff."""
+    import json
+    from coinrush.vision.detector import VisionDetector
+
+    def _air_ch_frame(fy: int) -> np.ndarray:
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=fy - 32, with_eyes=True, shield=False)
+        cv2.rectangle(f, (500, 540), (720, 550), (60, 235, 60), -1)
+        cv2.rectangle(f, (605, 210), (705, 290), (10, 10, 10), -1)
+        cv2.rectangle(f, (617, 230), (693, 275), (170, 235, 250), -1)
+        return f
+
+    def _low_grapple_frame(fy: int) -> np.ndarray:
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=fy - 32, with_eyes=True, shield=False)
+        return f
+
+    frames: list[np.ndarray | None] = (
+        [_air_ch_frame(560)] * 2
+        + [_air_ch_frame(420)] * 14
+        + [_low_grapple_frame(535)] * 3
+        + [_settle_frame()]
+    )
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path / "whiff_default")
+    cfg.bot = BotConfig(target_fps=30, enable_human_jitter=False)
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    runner = BotRunner(
+        capture_source=FakeCapture(frames),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+    t_guard = threading.Thread(target=lambda: (__import__("time").sleep(2.5), hk.stop_event.set()), daemon=True)
+    t_guard.start()
+    rc = runner.run()
+    assert rc == 0
+    with (tmp_path / "whiff_default" / "runs.csv").open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    meta = json.loads((tmp_path / "whiff_default" / rows[0]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
+    assert meta["run_stats"]["grapple_whiffs"] == 1
