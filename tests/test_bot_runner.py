@@ -401,3 +401,93 @@ def test_runner_focus_loss_f8_pause_and_down_failure(tmp_path: Path) -> None:
     t3.join(timeout=2.0)
     assert ctrl3.pressed_keys == set()
     assert 1 <= fail_backend.calls <= 10  # paced by 50ms wait, not busy-spinning!
+
+
+def _settle_unready_frame() -> np.ndarray:
+    f = _blank_frame()
+    cv2.rectangle(f, (480, 150), (800, 620), (245, 245, 245), -1)
+    return f  # No orange restart button!
+
+
+def test_runner_pending_settlement_early_restart_and_no_save_runs(tmp_path: Path) -> None:
+    from coinrush.vision.detector import VisionDetector
+
+    # 1. Early restart (unready settlement -> PLAYING) finalizes previous run
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    ctrl = KeyController(
+        backend=FakeKeyBackend(),
+        is_foreground=lambda: True,
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+    ocr_calls = 0
+
+    class _CountingOcr:
+        def recognize_png(self, _png: bytes) -> list[str]:
+            nonlocal ocr_calls
+            ocr_calls += 1
+            return ["DIST 321", "COIN 111", "SCORE 12345"]
+
+    runner = BotRunner(
+        capture_source=FakeCapture([_jump_frame(), _settle_unready_frame(), _jump_frame()]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=ctrl,
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=_CountingOcr(),
+    )
+    t = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk.stop_event.set()), daemon=True)
+    t.start()
+    runner.run()
+    t.join(timeout=2.0)
+
+    assert ocr_calls == 1
+    assert (tmp_path / "runs.csv").is_file()
+
+    # 2. save_enabled=False (--no-save-runs) skips OCR completely
+    cfg2 = AppConfig()
+    cfg2.recording.dir = str(tmp_path / "nosave")
+    cfg2.bot = BotConfig(target_fps=120, enable_human_jitter=False, save_run_logs=False, save_death_clip=False)
+    hk2 = HotkeyListener("f8", "f9")
+    hk2._active = True
+    ocr_calls_2 = 0
+
+    class _CountingOcr2:
+        def recognize_png(self, _png: bytes) -> list[str]:
+            nonlocal ocr_calls_2
+            ocr_calls_2 += 1
+            return []
+
+    runner2 = BotRunner(
+        capture_source=FakeCapture([_jump_frame(), _settle_frame()]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg2.vision),
+        tracker=PerceptionTracker(cfg2.bot, cfg2.vision),
+        policy=BotPolicy(cfg2.bot, ref_player_x=cfg2.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk2,
+        cfg=cfg2,
+        active_hwnd_box=[0x100],
+        ocr_backend=_CountingOcr2(),
+    )
+    t2 = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk2.stop_event.set()), daemon=True)
+    t2.start()
+    runner2.run()
+    t2.join(timeout=2.0)
+    assert ocr_calls_2 == 0
+    assert not (tmp_path / "nosave" / "runs.csv").exists()

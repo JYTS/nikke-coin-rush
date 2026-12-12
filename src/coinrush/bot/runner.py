@@ -340,15 +340,24 @@ class BotRunner:
                             )
                         )
                 elif perc.state == GameState.SETTLEMENT and in_run:
-                    if not pending_settlement:
-                        pending_settlement = True
-                        pending_settlement_t0 = now_t
-                    last_settlement_canvas = canvas.copy()
-                    if (
-                        is_settlement_ready(canvas, vcfg)
-                        or (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S
-                    ):
-                        _submit_pending_run()
+                    if not save_enabled:
+                        avg_g = run_grab_ms / max(1, run_frames)
+                        avg_i = run_infer_ms / max(1, run_frames)
+                        print(
+                            f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
+                            f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
+                        )
+                        _reset_run_stats()
+                    else:
+                        if not pending_settlement:
+                            pending_settlement = True
+                            pending_settlement_t0 = now_t
+                        last_settlement_canvas = canvas.copy()
+                        if (
+                            is_settlement_ready(canvas, vcfg)
+                            or (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S
+                        ):
+                            _submit_pending_run()
                 elif pending_settlement:
                     if (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
                         _submit_pending_run()

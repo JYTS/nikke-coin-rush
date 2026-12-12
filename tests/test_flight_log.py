@@ -91,6 +91,20 @@ def test_classify_death_all_causes_and_ignores_game_over_pending() -> None:
     ]
     assert classify_death(e_drain) == "hp_drained"
 
+    # 6. Sharp HP drop without detected obstacle -> hit_obstacle_hp_zero; empty -> unknown
+    e_sharp = [
+        _entry(5.0, hp=0.22, has_ground=True),
+        _entry(5.04, hp=0.04, has_ground=True),
+    ]
+    assert classify_death(e_sharp) == "hit_obstacle_hp_zero"
+    assert classify_death([]) == "unknown"
+
+    # 7. FlightRecorder caps maxlen at 200
+    rec_capped = FlightRecorder(maxlen=500)
+    for i in range(210):
+        rec_capped.append(_entry(float(i)))
+    assert len(rec_capped) == 200
+
 
 def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path) -> None:
     vcfg = VisionConfig()

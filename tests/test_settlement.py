@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import subprocess
+
 import cv2
 import numpy as np
 import pytest
 
 from coinrush.vision.settlement import (
+    WinRtOcrBackend,
     build_ocr_strip,
     is_settlement_ready,
     parse_ocr_lines,
@@ -64,3 +67,35 @@ def test_build_ocr_strip_and_read_settlement_with_fake_backend() -> None:
     assert res.distance_m == 397
     assert res.coin_point == 442
     assert res.total_score == 47870
+
+
+def test_parse_ocr_lines_unanchored_positional_and_winrt_error_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    res = parse_ocr_lines(["908", "1456", "SCORE 120520"])
+    assert (res.distance_m, res.coin_point, res.total_score) == (908, 1456, 120520)
+
+    res3 = parse_ocr_lines(["397", "442", "47870"])
+    assert (res3.distance_m, res3.coin_point, res3.total_score) == (397, 442, 47870)
+
+    backend = WinRtOcrBackend(timeout_s=0.5)
+
+    def _raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="powershell", timeout=0.5)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    assert backend.recognize_png(b"png") == []
+
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError("not found")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    assert backend.recognize_png(b"png") == []
+
+    class _FailProc:
+        returncode = 1
+        stdout = ""
+        stderr = "boom"
+
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: _FailProc())
+    assert backend.recognize_png(b"png") == []
