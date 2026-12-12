@@ -136,9 +136,10 @@ class BotPolicy:
                 and ts.eff_feet_y < cfg.grapple_ceiling_y
                 and safe_below
             )
+            handoff_hi = eff_grapple_max + ts.vx_px_s * cfg.grapple_release_cooldown_s
             hit_chain_handoff = (
                 hold_elapsed >= target_hold_s
-                and any(ch.dist_px >= cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
+                and any(cfg.grapple_min_dist_px <= ch.dist_px <= handoff_hi for ch in ts.valid_chandeliers)
                 and not any(0.0 <= ch.dist_px < cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
             )
             if hit_max or hit_uncond_cap or hit_target_safe or hit_ceiling_safe or hit_chain_handoff:

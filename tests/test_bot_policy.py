@@ -278,9 +278,18 @@ def test_policy_speed_adaptive_grapple_and_chained_handoff() -> None:
     assert d_grp.state == "GRAPPLING"
 
     # At t=1.60 (hold_elapsed=0.42 >= target_hold=280/700=0.40), laser is STILL below,
-    # ch1 has passed (-50px) and ch2 is ahead (+270px >= 165) -> early chained handoff release!
+    # ch1 has passed (-50px), and a distant ch_far at 450px (> eff_grapple_max + cooldown*vx = 409.6)
+    # must NOT trigger early handoff while unsafe below!
     laser_below = Obstacle(kind="laser", bbox=BBox(400, 540, 620, 550), dist_px=-45.0)
     ch1_past = Chandelier(bbox=BBox(350, 210, 440, 290), anchor_x=395.0, anchor_y=290.0, dist_px=-50.0)
+    ch_far = Chandelier(bbox=BBox(845, 210, 945, 290), anchor_x=895.0, anchor_y=290.0, dist_px=450.0)
+    d_hold = policy.step(
+        _ts(1.59, _perc(feet_y=300.0, obstacles=(laser_below,), chandeliers=(ch1_past, ch_far)), vx=700.0, grounded=False)
+    )
+    assert d_hold.desired_space_down is True
+    assert d_hold.state == "GRAPPLING"
+
+    # Once ch2 is within handoff range (+270px in [165, 409.6]) -> early chained handoff release!
     ch2_next = Chandelier(bbox=BBox(665, 210, 765, 290), anchor_x=715.0, anchor_y=290.0, dist_px=270.0)
     d_rel = policy.step(
         _ts(1.60, _perc(feet_y=300.0, obstacles=(laser_below,), chandeliers=(ch1_past, ch2_next)), vx=700.0, grounded=False)
