@@ -201,6 +201,7 @@ def validate_config(cfg: AppConfig) -> None:
         ("pickup_max_px", b.pickup_max_px),
         ("pickup_max_cy", b.pickup_max_cy),
         ("pickup_clear_ahead_px", b.pickup_clear_ahead_px),
+        ("clip_seconds", b.clip_seconds),
     )
     for fname, fval in bot_floats:
         if not math.isfinite(fval):
@@ -234,6 +235,8 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot jitter values must be >= 0")
     if b.pickup_min_px > b.pickup_max_px or b.pickup_clear_ahead_px < 0:
         raise ValueError("bot pickup bounds invalid")
+    if b.clip_seconds <= 0:
+        raise ValueError("bot.clip_seconds must be > 0")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -369,6 +372,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         pickup_max_px=float(bot_raw.get("pickup_max_px", bd.pickup_max_px)),
         pickup_max_cy=float(bot_raw.get("pickup_max_cy", bd.pickup_max_cy)),
         pickup_clear_ahead_px=float(bot_raw.get("pickup_clear_ahead_px", bd.pickup_clear_ahead_px)),
+        save_run_logs=bool(bot_raw.get("save_run_logs", bd.save_run_logs)),
+        save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
+        clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
     )
 
     cfg = AppConfig(

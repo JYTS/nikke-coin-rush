@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+from pathlib import Path
 import random
 import threading
 
@@ -94,7 +96,13 @@ def _jump_frame() -> np.ndarray:
 def _settle_frame() -> np.ndarray:
     f = _blank_frame()
     cv2.rectangle(f, (480, 150), (800, 620), (245, 245, 245), -1)
+    cv2.rectangle(f, (650, 610), (770, 655), (20, 140, 245), -1)
     return f
+
+
+class FakeOcrBackend:
+    def recognize_png(self, _png_bytes: bytes) -> list[str]:
+        return ["DIST 500", "COIN 300", "SCORE 45000"]
 
 
 def test_grab_playfield_canvas_partial_clip_preserves_coordinates(
@@ -148,8 +156,9 @@ def test_grab_playfield_canvas_partial_clip_preserves_coordinates(
     assert int(canvas3[10, 640, 1]) == 0
 
 
-def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none() -> None:
+def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none(tmp_path: Path) -> None:
     cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
     cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
     active_hwnd = [0x100]
     fg = [True]
@@ -183,6 +192,7 @@ def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none() -> None
         hotkeys=hk,
         cfg=cfg,
         active_hwnd_box=active_hwnd,
+        ocr_backend=FakeOcrBackend(),
     )
 
     def _stop_soon() -> None:
@@ -202,11 +212,21 @@ def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none() -> None
     # Must have emitted at least one down (False) followed by up (True)
     assert any(up is False for _, up in backend.events)
     assert backend.events[-1][1] is True
+    # Settlement OCR + flight log saved to tmp_path/runs.csv
+    runs_csv = tmp_path / "runs.csv"
+    assert runs_csv.is_file()
+    with runs_csv.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    assert rows[0]["distance_m"] == "500"
+    assert rows[0]["total_score"] == "45000"
+    assert (tmp_path / rows[0]["run_dir"] / "settlement.png").is_file()
 
 
-def test_runner_updates_active_hwnd_when_window_recreated() -> None:
+def test_runner_updates_active_hwnd_when_window_recreated(tmp_path: Path) -> None:
     cfg = AppConfig()
-    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False, save_run_logs=False, save_death_clip=False)
     active_hwnd = [0x100]
 
     hk = HotkeyListener("f8", "f9")
@@ -234,6 +254,7 @@ def test_runner_updates_active_hwnd_when_window_recreated() -> None:
         hotkeys=hk,
         cfg=cfg,
         active_hwnd_box=active_hwnd,
+        ocr_backend=FakeOcrBackend(),
     )
 
     def _stop_soon() -> None:
@@ -252,7 +273,7 @@ def test_runner_updates_active_hwnd_when_window_recreated() -> None:
     assert ctrl.pressed_keys == set()
 
 
-def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
+def test_runner_focus_loss_f8_pause_and_down_failure(tmp_path: Path) -> None:
     from pynput import keyboard
     from coinrush.cli import cmd_run
     from coinrush.vision.detector import VisionDetector
@@ -264,7 +285,8 @@ def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
 
     # 2. Focus loss while SPACE is held releases SPACE
     cfg = AppConfig()
-    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False, save_run_logs=False, save_death_clip=False)
     active_hwnd = [0x100]
     fg = [True]
     hk = HotkeyListener("f8", "f9")
@@ -294,6 +316,7 @@ def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
         hotkeys=hk,
         cfg=cfg,
         active_hwnd_box=active_hwnd,
+        ocr_backend=FakeOcrBackend(),
     )
     t = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk.stop_event.set()), daemon=True)
     t.start()
@@ -332,6 +355,7 @@ def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
         hotkeys=hk2,
         cfg=cfg,
         active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
     )
     t2 = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk2.stop_event.set()), daemon=True)
     t2.start()
@@ -339,3 +363,41 @@ def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
     t2.join(timeout=2.0)
     assert ctrl2.pressed_keys == set()
     assert backend2.events[-1] == (0x39, True)
+
+    # 4. Explicit ctrl.down("space") failure does not busy-loop or stick
+    class _FailDownBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def send(self, _scancode: int, up: bool) -> bool:
+            self.calls += 1
+            return up  # down fails, up succeeds
+
+    hk3 = HotkeyListener("f8", "f9")
+    hk3._active = True
+    fail_backend = _FailDownBackend()
+    ctrl3 = KeyController(
+        backend=fail_backend,
+        is_foreground=lambda: True,
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+    runner3 = BotRunner(
+        capture_source=FakeCapture([_jump_frame()]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=ctrl3,
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk3,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+    t3 = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk3.stop_event.set()), daemon=True)
+    t3.start()
+    runner3.run()
+    t3.join(timeout=2.0)
+    assert ctrl3.pressed_keys == set()
+    assert 1 <= fail_backend.calls <= 10  # paced by 50ms wait, not busy-spinning!

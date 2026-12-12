@@ -97,3 +97,6 @@ pickup_min_px = 65.0
 pickup_max_px = 135.0
 pickup_max_cy = 485.0
 pickup_clear_ahead_px = 340.0
+save_run_logs = true
+save_death_clip = true
+clip_seconds = 3.5

@@ -334,7 +334,12 @@ def cmd_bot_eval(
     return 0
 
 
-def cmd_run(cfg: AppConfig, debug_window: bool, no_jitter: bool) -> int:
+def cmd_run(
+    cfg: AppConfig,
+    debug_window: bool,
+    no_jitter: bool,
+    no_save_runs: bool = False,
+) -> int:
     """Run live non-blocking auto-play bot with F8 start/pause and F9 stop."""
     if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
         print(
@@ -354,7 +359,11 @@ def cmd_run(cfg: AppConfig, debug_window: bool, no_jitter: bool) -> int:
         print(f"[错误] {elev_msg}")
         return 1
 
-    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    bot_cfg = cfg.bot
+    if no_jitter:
+        bot_cfg = replace(bot_cfg, enable_human_jitter=False)
+    if no_save_runs:
+        bot_cfg = replace(bot_cfg, save_run_logs=False, save_death_clip=False)
     toggle_name = cfg.hotkeys.toggle.upper()
     stop_name = cfg.hotkeys.stop.upper()
     print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
@@ -427,6 +436,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="启动实机自动跑图（F8 开始/暂停，F9 急停退出）")
     run_p.add_argument("--debug-window", action="store_true", help="显示实时识别与决策调试窗口（会略微降低帧率）")
     run_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
+    run_p.add_argument("--no-save-runs", action="store_true", help="关闭结算自动 OCR 汇总与死前复盘包保存")
     return parser
 
 
@@ -458,7 +468,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "bot-eval":
         return cmd_bot_eval(cfg, args.session_dirs, args.seed, args.no_jitter)
     if args.command == "run":
-        return cmd_run(cfg, args.debug_window, args.no_jitter)
+        return cmd_run(cfg, args.debug_window, args.no_jitter, args.no_save_runs)
 
     parser.print_help(sys.stderr)
     return 2
