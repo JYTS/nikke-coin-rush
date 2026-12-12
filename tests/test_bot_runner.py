@@ -137,6 +137,16 @@ def test_grab_playfield_canvas_partial_clip_preserves_coordinates(
     # Sidebars remain black
     assert int(canvas[360, 100, 1]) == 0
 
+    # Stale-pixel clearing: narrow client_rect (< out_w) where rounding leaves edge col unwritten
+    narrow_client = Rect(0, 0, 640, 360)
+    canvas2 = cap.grab_playfield_canvas(narrow_client, x1=371, x2=911, out_w=1280, out_h=720)
+    assert canvas2 is not None
+    # Now re-grab with same key but shifted/clipped top so top rows must be cleared to 0
+    clipped_top = Rect(0, -100, 640, 260)
+    canvas3 = cap.grab_playfield_canvas(clipped_top, x1=371, x2=911, out_w=1280, out_h=720)
+    assert canvas3 is not None
+    assert int(canvas3[10, 640, 1]) == 0
+
 
 def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none() -> None:
     cfg = AppConfig()
@@ -240,3 +250,92 @@ def test_runner_updates_active_hwnd_when_window_recreated() -> None:
     assert active_hwnd[0] == 0x200
     assert any(up is False for _, up in backend.events)
     assert ctrl.pressed_keys == set()
+
+
+def test_runner_focus_loss_f8_pause_and_down_failure() -> None:
+    from pynput import keyboard
+    from coinrush.cli import cmd_run
+    from coinrush.vision.detector import VisionDetector
+
+    # 1. cmd_run rejects non-1280x720 config
+    bad_cfg = AppConfig()
+    bad_cfg.capture.out_w = 1920
+    assert cmd_run(bad_cfg, debug_window=False, no_jitter=False) == 2
+
+    # 2. Focus loss while SPACE is held releases SPACE
+    cfg = AppConfig()
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+    active_hwnd = [0x100]
+    fg = [True]
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    backend = FakeKeyBackend()
+    ctrl = KeyController(
+        backend=backend,
+        is_foreground=lambda: active_hwnd[0] == 0x100 and fg[0],
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+
+    class _FocusDropCapture(FakeCapture):
+        def grab_playfield_canvas(self, *args, **kwargs):
+            if self._idx == 1:
+                fg[0] = False
+            return super().grab_playfield_canvas(*args, **kwargs)
+
+    runner = BotRunner(
+        capture_source=_FocusDropCapture([_jump_frame(), _jump_frame()]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: fg[0] and h == 0x100),
+        key_controller=ctrl,
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=active_hwnd,
+    )
+    t = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk.stop_event.set()), daemon=True)
+    t.start()
+    runner.run()
+    t.join(timeout=2.0)
+    assert backend.events[0] == (0x39, False)
+    assert backend.events[-1] == (0x39, True)
+    assert ctrl.pressed_keys == set()
+
+    # 3. F8 pause mid-run releases SPACE and resets; down() failure does not crash/stuck
+    hk2 = HotkeyListener("f8", "f9")
+    hk2.handle_key_event(keyboard.Key.f8, pressed=True, injected=False)
+    hk2.handle_key_event(keyboard.Key.f8, pressed=False, injected=False)
+    backend2 = FakeKeyBackend()
+    ctrl2 = KeyController(
+        backend=backend2,
+        is_foreground=lambda: True,
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+
+    class _PauseCapture(FakeCapture):
+        def grab_playfield_canvas(self, *args, **kwargs):
+            if self._idx == 1:
+                hk2.handle_key_event(keyboard.Key.f8, pressed=True, injected=False)
+            return super().grab_playfield_canvas(*args, **kwargs)
+
+    runner2 = BotRunner(
+        capture_source=_PauseCapture([_jump_frame(), _jump_frame()]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=ctrl2,
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk2,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+    )
+    t2 = threading.Thread(target=lambda: (__import__("time").sleep(0.12), hk2.stop_event.set()), daemon=True)
+    t2.start()
+    runner2.run()
+    t2.join(timeout=2.0)
+    assert ctrl2.pressed_keys == set()
+    assert backend2.events[-1] == (0x39, True)

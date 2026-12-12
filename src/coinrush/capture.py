@@ -265,8 +265,6 @@ class Capture:
             canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
             self._local.canvas = canvas
             self._local.canvas_key = key
-        elif was_clipped:
-            canvas[:, x1:x2] = 0
 
         dx1 = max(x1, min(x2, int(round((clipped.left - client_rect.left) * out_w / client_rect.width))))
         dx2 = max(dx1, min(x2, int(round((clipped.right - client_rect.left) * out_w / client_rect.width))))
@@ -274,6 +272,9 @@ class Capture:
         dy2 = max(dy1, min(out_h, int(round((clipped.bottom - client_rect.top) * out_h / client_rect.height))))
         if dx2 <= dx1 or dy2 <= dy1:
             return None
+
+        if was_clipped or dx1 != x1 or dx2 != x2 or dy1 != 0 or dy2 != out_h:
+            canvas[:, x1:x2] = 0
 
         dst_w = dx2 - dx1
         dst_h = dy2 - dy1

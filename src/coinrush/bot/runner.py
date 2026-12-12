@@ -172,6 +172,7 @@ class BotRunner:
                     if not self._ctrl.down("space"):
                         self._reset_control()
                         _reset_run_stats()
+                        self._hk.stop_event.wait(0.05)
                         continue
                 elif not dec.desired_space_down and is_down:
                     self._ctrl.up("space")
