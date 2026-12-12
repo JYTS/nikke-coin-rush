@@ -13,8 +13,8 @@ def parse_hotkey(name: str) -> keyboard.Key | keyboard.KeyCode:
     norm = name.strip().lower()
     if not norm:
         raise ValueError("Hotkey name must not be empty")
-    if hasattr(keyboard.Key, norm):
-        return getattr(keyboard.Key, norm)
+    if norm in keyboard.Key.__members__:
+        return keyboard.Key[norm]
     if len(norm) == 1:
         return keyboard.KeyCode.from_char(norm)
     raise ValueError(f"Unsupported hotkey name: {name!r}")
@@ -47,6 +47,7 @@ class HotkeyListener:
         self._on_stop_cb = on_stop
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._active = False
         self._toggle_held = False
         self._stop_held = False
@@ -106,19 +107,28 @@ class HotkeyListener:
         self.handle_key_event(key, pressed=False, injected=injected)
 
     def start(self) -> None:
-        if self._listener is not None:
-            return
-        self._listener = keyboard.Listener(
-            on_press=self._on_press,
-            on_release=self._on_release,
-        )
-        self._listener.start()
+        with self._lifecycle_lock:
+            if self._listener is not None:
+                return
+            listener = keyboard.Listener(
+                on_press=self._on_press,
+                on_release=self._on_release,
+            )
+            listener.start()
+            listener.wait()
+            self._listener = listener
 
     def stop(self) -> None:
-        if self._listener is not None:
-            self._listener.stop()
-            self._listener.join(timeout=2.0)
+        with self._lifecycle_lock:
+            listener = self._listener
             self._listener = None
+            with self._lock:
+                self._toggle_held = False
+                self._stop_held = False
+        if listener is not None:
+            listener.stop()
+            if threading.current_thread() is not listener:
+                listener.join(timeout=2.0)
 
     def __enter__(self) -> HotkeyListener:
         self.start()

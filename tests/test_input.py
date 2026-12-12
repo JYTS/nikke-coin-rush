@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import ctypes
 import random
+from unittest.mock import MagicMock
+
+import pytest
 
 from coinrush.config import HumanizerConfig
 from coinrush.humanizer import Humanizer
-from coinrush.input import SCANCODES, KeyController
+from coinrush.input import (
+    _INPUT,
+    _KEYEVENTF_KEYUP,
+    _KEYEVENTF_SCANCODE,
+    SCANCODES,
+    KeyController,
+    SendInputKeyBackend,
+)
 
 
 class FakeKeyBackend:
@@ -86,6 +97,106 @@ def test_tap_and_hold_emit_down_then_up_even_if_focus_lost_mid_hold() -> None:
 
 def test_send_failure_does_not_mark_pressed() -> None:
     fg = [True]
-    ctrl, backend = _make_ctrl(fg, succeed=False)
+    ctrl, _backend = _make_ctrl(fg, succeed=False)
     assert ctrl.down("space") is False
     assert ctrl.pressed_keys == set()
+
+
+def test_tap_with_reaction_and_exception_cleanup() -> None:
+    fg = [True]
+    backend = FakeKeyBackend()
+    sleeps: list[float] = []
+    hum = Humanizer(
+        HumanizerConfig(
+            enabled=True,
+            reaction_mean_ms=50.0,
+            reaction_sd_ms=0.0,
+            reaction_min_ms=50.0,
+            reaction_max_ms=50.0,
+            tap_mean_ms=70.0,
+            tap_sd_ms=0.0,
+            tap_min_ms=70.0,
+            tap_max_ms=70.0,
+        ),
+        rng=random.Random(0),
+    )
+    ctrl = KeyController(
+        backend=backend,
+        is_foreground=lambda: fg[0],
+        humanizer=hum,
+        sleep_fn=sleeps.append,
+        register_atexit=False,
+    )
+    dur = ctrl.tap("space", use_reaction=True)
+    assert dur is not None
+    assert sleeps == [pytest.approx(0.05), pytest.approx(0.07)]
+    assert backend.events == [(SCANCODES["space"], False), (SCANCODES["space"], True)]
+
+    # Exception during sleep must still release key
+    def boom_sleep(_s: float) -> None:
+        raise RuntimeError("interrupted")
+
+    ctrl2 = KeyController(
+        backend=FakeKeyBackend(),
+        is_foreground=lambda: True,
+        humanizer=hum,
+        sleep_fn=boom_sleep,
+        register_atexit=False,
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        ctrl2.tap("space", use_reaction=False)
+    assert ctrl2.pressed_keys == set()
+
+
+def test_up_failure_keeps_tracked_until_release_all_succeeds() -> None:
+    fg = [True]
+    backend = FakeKeyBackend(succeed=True)
+    ctrl = KeyController(
+        backend=backend,
+        is_foreground=lambda: fg[0],
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+    assert ctrl.down("space") is True
+    backend.succeed = False
+    assert ctrl.up("space") is False
+    assert ctrl.pressed_keys == {"space"}
+
+    backend.succeed = True
+    ctrl.release_all()
+    assert ctrl.pressed_keys == set()
+
+
+def test_invalid_key_raises_value_error() -> None:
+    ctrl, _ = _make_ctrl([True])
+    with pytest.raises(ValueError, match="Unsupported key"):
+        ctrl.down("enter")
+
+
+def test_send_input_struct_size_and_backend_mock() -> None:
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(_INPUT) == 40
+
+    backend = SendInputKeyBackend()
+    captured: list[tuple[int, int, int]] = []
+
+    def fake_send_input(count: int, pinputs, cbsize: int) -> int:
+        assert count == 1
+        assert cbsize == ctypes.sizeof(_INPUT)
+        inp = ctypes.cast(pinputs, ctypes.POINTER(_INPUT)).contents
+        captured.append((inp.type, inp.union.ki.wScan, inp.union.ki.dwFlags))
+        return 1
+
+    backend._user32 = MagicMock()
+    backend._user32.SendInput.side_effect = fake_send_input
+
+    assert backend.send(0x39, up=False) is True
+    assert backend.send(0x39, up=True) is True
+    assert captured == [
+        (1, 0x39, _KEYEVENTF_SCANCODE),
+        (1, 0x39, _KEYEVENTF_SCANCODE | _KEYEVENTF_KEYUP),
+    ]
+
+    backend._user32.SendInput.side_effect = lambda *_args: 0
+    assert backend.send(0x39, up=False) is False

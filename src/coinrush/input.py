@@ -156,32 +156,35 @@ class KeyController:
     def down(self, key: str = "space") -> bool:
         """Press ``key`` only if the game window is currently foreground."""
         sc = _resolve_scancode(key)
-        if not self._is_foreground():
-            logger.debug("Refusing key-down(%s): target window is not foreground", key)
-            return False
-        if self._backend.send(sc, up=False):
-            with self._lock:
+        with self._lock:
+            if not self._is_foreground():
+                logger.debug("Refusing key-down(%s): target window is not foreground", key)
+                return False
+            if self._backend.send(sc, up=False):
                 self._pressed.add(key.lower())
-            return True
-        return False
+                return True
+            return False
 
     def up(self, key: str = "space") -> bool:
         """Release ``key`` unconditionally (never blocked by focus loss)."""
         sc = _resolve_scancode(key)
-        ok = self._backend.send(sc, up=True)
         with self._lock:
-            self._pressed.discard(key.lower())
-        return ok
+            ok = self._backend.send(sc, up=True)
+            if ok:
+                self._pressed.discard(key.lower())
+            else:
+                logger.warning("Failed to release key %s; keeping tracked for release_all()", key)
+            return ok
 
     def release_all(self) -> None:
         """Release every currently tracked pressed key regardless of focus."""
         with self._lock:
-            keys = list(self._pressed)
-        for key in keys:
-            sc = _resolve_scancode(key)
-            self._backend.send(sc, up=True)
-            with self._lock:
-                self._pressed.discard(key)
+            for key in list(self._pressed):
+                sc = _resolve_scancode(key)
+                if self._backend.send(sc, up=True):
+                    self._pressed.discard(key)
+                else:
+                    logger.warning("release_all failed for key %s", key)
 
     def tap(self, key: str = "space", use_reaction: bool = False) -> float | None:
         """Perform a humanized tap. Returns actual hold duration (s) or None if blocked."""
