@@ -1,0 +1,127 @@
+"""Command-line interface for coinrush."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Sequence
+
+import cv2
+
+from coinrush.capture import Capture, is_near_uniform
+from coinrush.config import AppConfig, load_config
+from coinrush.dpi import get_thread_dpi_awareness_name
+from coinrush.window import (
+    Win32WindowBackend,
+    check_elevation,
+    diagnostic_candidates,
+    find_game_window,
+    is_user_admin,
+)
+
+
+def cmd_probe(cfg: AppConfig) -> int:
+    """Inspect DPI awareness, candidate windows, elevation, and save a probe screenshot."""
+    backend = Win32WindowBackend()
+    admin = is_user_admin()
+    dpi_mode = get_thread_dpi_awareness_name()
+
+    print(f"当前脚本管理员权限: {'是' if admin else '否'}")
+    print(f"当前线程 DPI 感知模式: {dpi_mode}")
+    print(f"配置目标进程名: {cfg.window.process_name!r} | 精确标题: {cfg.window.title_exact!r}")
+
+    candidates = diagnostic_candidates(backend, needle="nikke")
+    print(f"\n名称/标题包含 'nikke' 的可见顶层窗口共 {len(candidates)} 个:")
+    for c in candidates:
+        r = c.client_rect_screen
+        elev = backend.process_elevated(c.pid)
+        elev_str = "未知" if elev is None else ("是" if elev else "否")
+        print(
+            f"  - hwnd=0x{c.hwnd:X} pid={c.pid} exe={c.exe!r} cls={c.cls!r} "
+            f"title={c.title!r} minimized={c.minimized} "
+            f"client=({r.left},{r.top},{r.width}x{r.height}) elevated={elev_str}"
+        )
+
+    target = find_game_window(cfg.window, backend)
+    if target is None:
+        print("\n[未匹配] 未找到符合条件的游戏窗口。")
+        if candidates:
+            exes = sorted({c.exe for c in candidates if c.exe})
+            print(f"提示：如果上方候选窗口中有游戏本体，请将 config.toml 的 window.process_name 改为对应进程名（例如 {exes}）。")
+        else:
+            print("提示：请先启动游戏并保持窗口可见（不要最小化）。")
+        return 1
+
+    r = target.client_rect_screen
+    print(
+        f"\n[已匹配] exe={target.exe!r} pid={target.pid} hwnd=0x{target.hwnd:X} "
+        f"title={target.title!r} client=({r.left},{r.top},{r.width}x{r.height})"
+    )
+
+    ok_elev, elev_msg = check_elevation(target, backend, current_is_admin=admin)
+    if not ok_elev and elev_msg:
+        print(f"[警告] {elev_msg}")
+
+    cap = Capture()
+    try:
+        frame = cap.grab(r)
+        if frame is None:
+            print("[错误] 截取客户区失败（窗口可能已最小化或完全超出屏幕范围）。")
+            return 2
+        norm = cap.normalize(frame, cfg.capture.out_w, cfg.capture.out_h)
+        out_dir = Path(cfg.recording.dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out_path = out_dir / f"probe-{ts}.png"
+        if not cv2.imwrite(str(out_path), norm):
+            print(f"[错误] 保存截图失败: {out_path}")
+            return 2
+        print(f"已保存归一化截图 ({cfg.capture.out_w}x{cfg.capture.out_h}): {out_path}")
+        if is_near_uniform(norm):
+            print("[警告] 截图几乎为纯色/黑屏！如果游戏当前处于独占全屏模式，请改为窗口化或无边框窗口模式。")
+    finally:
+        cap.close_thread()
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="coinrush",
+        description="NIKKE MADE IN RUSH 自动化与数据采集工具",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="配置文件路径（默认依次查找当前目录与仓库根目录下的 config.toml）",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="输出详细调试日志",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("probe", help="检测 DPI、候选游戏窗口、权限并保存一张测试截图")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    if dpi_status is not None:
+        logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
+
+    cfg = load_config(args.config)
+    if args.command == "probe":
+        return cmd_probe(cfg)
+
+    parser.print_help(sys.stderr)
+    return 2

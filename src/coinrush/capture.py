@@ -1,0 +1,179 @@
+"""Screen capture, virtual-screen clipping, normalization, and coordinate mapping."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import threading
+from dataclasses import dataclass
+
+import cv2
+import mss
+import numpy as np
+
+from coinrush.window import Rect
+
+logger = logging.getLogger(__name__)
+
+_SM_XVIRTUALSCREEN = 76
+_SM_YVIRTUALSCREEN = 77
+_SM_CXVIRTUALSCREEN = 78
+_SM_CYVIRTUALSCREEN = 79
+
+
+@dataclass(frozen=True)
+class VirtualScreen:
+    left: int
+    top: int
+    width: int
+    height: int
+
+    @property
+    def right(self) -> int:
+        return self.left + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.top + self.height
+
+
+def get_virtual_screen() -> VirtualScreen:
+    """Query the Windows virtual desktop bounding rectangle."""
+    user32 = ctypes.windll.user32
+    return VirtualScreen(
+        left=int(user32.GetSystemMetrics(_SM_XVIRTUALSCREEN)),
+        top=int(user32.GetSystemMetrics(_SM_YVIRTUALSCREEN)),
+        width=int(user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN)),
+        height=int(user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN)),
+    )
+
+
+def clip_rect_to_virtual_screen(rect: Rect, vs: VirtualScreen) -> tuple[Rect | None, bool]:
+    """Clip ``rect`` to ``vs``. Returns ``(clipped_rect_or_none, was_clipped)``."""
+    left = max(rect.left, vs.left)
+    top = max(rect.top, vs.top)
+    right = min(rect.right, vs.right)
+    bottom = min(rect.bottom, vs.bottom)
+    was_clipped = (left != rect.left) or (top != rect.top) or (right != rect.right) or (bottom != rect.bottom)
+    if right <= left or bottom <= top:
+        return None, True
+    return Rect(left, top, right, bottom), was_clipped
+
+
+def normalize_frame(
+    frame: np.ndarray,
+    out_w: int = 1280,
+    out_h: int = 720,
+) -> np.ndarray:
+    """Resize BGR frame to ``(out_h, out_w, 3)`` using INTER_AREA."""
+    h, w = frame.shape[:2]
+    if w == out_w and h == out_h:
+        return frame
+    return cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+
+def aspect_differs(w: int, h: int, target_w: int = 1280, target_h: int = 720, tol: float = 0.02) -> bool:
+    """Return True if aspect ratio ``w/h`` differs from ``target_w/target_h`` by more than ``tol``."""
+    if w <= 0 or h <= 0 or target_w <= 0 or target_h <= 0:
+        return True
+    actual = w / h
+    target = target_w / target_h
+    return abs(actual - target) / target > tol
+
+
+def is_near_uniform(frame: np.ndarray, std_threshold: float = 3.0) -> bool:
+    """Return True if a frame is near-uniform (e.g. black screen from exclusive fullscreen)."""
+    return float(np.std(frame)) < std_threshold
+
+
+def client_to_norm(
+    x: float,
+    y: float,
+    client_w: int,
+    client_h: int,
+    out_w: int = 1280,
+    out_h: int = 720,
+) -> tuple[float, float]:
+    """Convert client pixel coordinates to normalized ``out_w x out_h`` coordinates."""
+    if client_w <= 0 or client_h <= 0:
+        raise ValueError("client_w and client_h must be > 0")
+    return (x * out_w / client_w, y * out_h / client_h)
+
+
+def norm_to_client(
+    nx: float,
+    ny: float,
+    client_w: int,
+    client_h: int,
+    out_w: int = 1280,
+    out_h: int = 720,
+) -> tuple[float, float]:
+    """Convert normalized ``out_w x out_h`` coordinates back to client pixel coordinates."""
+    if out_w <= 0 or out_h <= 0:
+        raise ValueError("out_w and out_h must be > 0")
+    return (nx * client_w / out_w, ny * client_h / out_h)
+
+
+class Capture:
+    """Thread-safe screen capture wrapper; each thread lazily owns its own mss instance."""
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+        self._warned_clip = False
+        self._warned_aspect = False
+
+    def _get_sct(self) -> mss.mss:
+        sct = getattr(self._local, "sct", None)
+        if sct is None:
+            sct = mss.mss()
+            self._local.sct = sct
+        return sct
+
+    def close_thread(self) -> None:
+        sct = getattr(self._local, "sct", None)
+        if sct is not None:
+            try:
+                sct.close()
+            finally:
+                self._local.sct = None
+
+    def grab(self, rect: Rect) -> np.ndarray | None:
+        """Grab ``rect`` in screen coordinates as a BGR numpy array, or None if invalid/offscreen."""
+        if rect.width <= 0 or rect.height <= 0:
+            return None
+
+        vs = get_virtual_screen()
+        clipped, was_clipped = clip_rect_to_virtual_screen(rect, vs)
+        if was_clipped and not self._warned_clip:
+            logger.warning(
+                "游戏窗口客户区超出虚拟桌面边界，已裁剪：%s -> %s",
+                rect,
+                clipped,
+            )
+            self._warned_clip = True
+        if clipped is None:
+            return None
+
+        monitor = {
+            "left": clipped.left,
+            "top": clipped.top,
+            "width": clipped.width,
+            "height": clipped.height,
+        }
+        raw = self._get_sct().grab(monitor)
+        bgra = np.asarray(raw)
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+
+    def normalize(self, frame: np.ndarray, out_w: int = 1280, out_h: int = 720) -> np.ndarray:
+        """Normalize frame to ``out_w x out_h``, warning once if aspect differs >2%."""
+        h, w = frame.shape[:2]
+        if not self._warned_aspect and aspect_differs(w, h, out_w, out_h):
+            logger.warning(
+                "窗口纵横比 (%dx%d) 与目标 (%dx%d) 偏差超过 2%%，画面将直接拉伸缩放。",
+                w,
+                h,
+                out_w,
+                out_h,
+            )
+            self._warned_aspect = True
+        return normalize_frame(frame, out_w, out_h)

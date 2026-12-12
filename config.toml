@@ -1,0 +1,34 @@
+# nikke-coin-rush configuration
+
+[window]
+# 游戏进程文件名（不区分大小写），用 probe 命令可确认实际进程名
+process_name = "nikke.exe"
+# 可选：若同名进程有多个窗口，可指定精确窗口标题（留空表示不限制）
+title_exact = ""
+
+[capture]
+fps = 30
+jpeg_quality = 90
+out_w = 1280
+out_h = 720
+
+[hotkeys]
+toggle = "f8"
+stop = "f9"
+
+[humanizer]
+enabled = true
+reaction_mean_ms = 60.0
+reaction_sd_ms = 15.0
+reaction_min_ms = 25.0
+reaction_max_ms = 120.0
+tap_mean_ms = 70.0
+tap_sd_ms = 15.0
+tap_min_ms = 40.0
+tap_max_ms = 120.0
+hold_jitter_sd = 0.04
+hold_jitter_max = 0.10
+
+[recording]
+dir = "recordings"
+queue_size = 120

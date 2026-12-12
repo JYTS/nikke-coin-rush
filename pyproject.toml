@@ -1,0 +1,16 @@
+[project]
+name = "nikke-coin-rush"
+version = "0.1.0"
+description = "NIKKE MADE IN RUSH automation and data collection tool"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "mss",
+    "pynput>=1.8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

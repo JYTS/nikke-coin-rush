@@ -1,0 +1,5 @@
+numpy
+opencv-python
+mss
+pynput>=1.8
+pytest

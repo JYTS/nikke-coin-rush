@@ -1,0 +1,184 @@
+"""Configuration dataclasses, TOML loading, and validation."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class WindowConfig:
+    process_name: str = "nikke.exe"
+    title_exact: str | None = None
+
+
+@dataclass
+class CaptureConfig:
+    fps: int = 30
+    jpeg_quality: int = 90
+    out_w: int = 1280
+    out_h: int = 720
+
+
+@dataclass
+class HotkeysConfig:
+    toggle: str = "f8"
+    stop: str = "f9"
+
+
+@dataclass
+class HumanizerConfig:
+    enabled: bool = True
+    reaction_mean_ms: float = 60.0
+    reaction_sd_ms: float = 15.0
+    reaction_min_ms: float = 25.0
+    reaction_max_ms: float = 120.0
+    tap_mean_ms: float = 70.0
+    tap_sd_ms: float = 15.0
+    tap_min_ms: float = 40.0
+    tap_max_ms: float = 120.0
+    hold_jitter_sd: float = 0.04
+    hold_jitter_max: float = 0.10
+
+
+@dataclass
+class RecordingConfig:
+    dir: str = "recordings"
+    queue_size: int = 120
+
+
+@dataclass
+class AppConfig:
+    window: WindowConfig = field(default_factory=WindowConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
+    hotkeys: HotkeysConfig = field(default_factory=HotkeysConfig)
+    humanizer: HumanizerConfig = field(default_factory=HumanizerConfig)
+    recording: RecordingConfig = field(default_factory=RecordingConfig)
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_config_path(explicit_path: str | Path | None = None) -> Path | None:
+    """Resolve config.toml from explicit path, CWD, or repo root."""
+    if explicit_path is not None:
+        p = Path(explicit_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Config file not found: {p}")
+        return p
+
+    cwd_cfg = Path.cwd() / "config.toml"
+    if cwd_cfg.is_file():
+        return cwd_cfg
+
+    root_cfg = _repo_root() / "config.toml"
+    if root_cfg.is_file():
+        return root_cfg
+
+    return None
+
+
+def validate_config(cfg: AppConfig) -> None:
+    """Validate configuration constraints; raise ValueError on invalid values."""
+    if not cfg.window.process_name.strip():
+        raise ValueError("window.process_name must not be empty")
+
+    if cfg.capture.fps <= 0:
+        raise ValueError("capture.fps must be > 0")
+    if not (1 <= cfg.capture.jpeg_quality <= 100):
+        raise ValueError("capture.jpeg_quality must be in 1..100")
+    if cfg.capture.out_w <= 0 or cfg.capture.out_h <= 0:
+        raise ValueError("capture.out_w and capture.out_h must be > 0")
+
+    toggle = cfg.hotkeys.toggle.strip().lower()
+    stop = cfg.hotkeys.stop.strip().lower()
+    if not toggle or not stop:
+        raise ValueError("hotkeys.toggle and hotkeys.stop must not be empty")
+    if toggle == stop:
+        raise ValueError("hotkeys.toggle and hotkeys.stop must be different")
+
+    h = cfg.humanizer
+    if h.reaction_min_ms < 0 or h.reaction_sd_ms < 0:
+        raise ValueError("humanizer reaction timing must be >= 0")
+    if h.reaction_min_ms > h.reaction_max_ms:
+        raise ValueError("humanizer reaction_min_ms must be <= reaction_max_ms")
+    if h.tap_min_ms < 0 or h.tap_sd_ms < 0:
+        raise ValueError("humanizer tap timing must be >= 0")
+    if h.tap_min_ms > h.tap_max_ms:
+        raise ValueError("humanizer tap_min_ms must be <= tap_max_ms")
+    if h.hold_jitter_sd < 0 or h.hold_jitter_max < 0:
+        raise ValueError("humanizer hold_jitter_sd and hold_jitter_max must be >= 0")
+
+    if not cfg.recording.dir.strip():
+        raise ValueError("recording.dir must not be empty")
+    if cfg.recording.queue_size <= 0:
+        raise ValueError("recording.queue_size must be > 0")
+
+
+def load_config(path: str | Path | None = None) -> AppConfig:
+    """Load configuration from TOML file (falling back to defaults) and validate."""
+    resolved = resolve_config_path(path)
+    if resolved is None:
+        cfg = AppConfig()
+        validate_config(cfg)
+        return cfg
+
+    with resolved.open("rb") as f:
+        raw = tomllib.load(f)
+
+    win_raw = raw.get("window", {})
+    title_exact = win_raw.get("title_exact")
+    if isinstance(title_exact, str) and not title_exact.strip():
+        title_exact = None
+
+    window_cfg = WindowConfig(
+        process_name=str(win_raw.get("process_name", "nikke.exe")),
+        title_exact=title_exact,
+    )
+
+    cap_raw = raw.get("capture", {})
+    capture_cfg = CaptureConfig(
+        fps=int(cap_raw.get("fps", 30)),
+        jpeg_quality=int(cap_raw.get("jpeg_quality", 90)),
+        out_w=int(cap_raw.get("out_w", 1280)),
+        out_h=int(cap_raw.get("out_h", 720)),
+    )
+
+    hk_raw = raw.get("hotkeys", {})
+    hotkeys_cfg = HotkeysConfig(
+        toggle=str(hk_raw.get("toggle", "f8")).strip().lower(),
+        stop=str(hk_raw.get("stop", "f9")).strip().lower(),
+    )
+
+    hum_raw = raw.get("humanizer", {})
+    humanizer_cfg = HumanizerConfig(
+        enabled=bool(hum_raw.get("enabled", True)),
+        reaction_mean_ms=float(hum_raw.get("reaction_mean_ms", 60.0)),
+        reaction_sd_ms=float(hum_raw.get("reaction_sd_ms", 15.0)),
+        reaction_min_ms=float(hum_raw.get("reaction_min_ms", 25.0)),
+        reaction_max_ms=float(hum_raw.get("reaction_max_ms", 120.0)),
+        tap_mean_ms=float(hum_raw.get("tap_mean_ms", 70.0)),
+        tap_sd_ms=float(hum_raw.get("tap_sd_ms", 15.0)),
+        tap_min_ms=float(hum_raw.get("tap_min_ms", 40.0)),
+        tap_max_ms=float(hum_raw.get("tap_max_ms", 120.0)),
+        hold_jitter_sd=float(hum_raw.get("hold_jitter_sd", 0.04)),
+        hold_jitter_max=float(hum_raw.get("hold_jitter_max", 0.10)),
+    )
+
+    rec_raw = raw.get("recording", {})
+    recording_cfg = RecordingConfig(
+        dir=str(rec_raw.get("dir", "recordings")),
+        queue_size=int(rec_raw.get("queue_size", 120)),
+    )
+
+    cfg = AppConfig(
+        window=window_cfg,
+        capture=capture_cfg,
+        hotkeys=hotkeys_cfg,
+        humanizer=humanizer_cfg,
+        recording=recording_cfg,
+    )
+    validate_config(cfg)
+    return cfg

@@ -1,1 +1,38 @@
 ﻿# nikke-coin-rush
+
+NIKKE 小游戏《MADE IN RUSH》自动化与数据采集工具（Windows PC 客户端）。
+
+> **风险提示**：在游戏中使用自动化脚本可能违反用户协议并存在封号风险，请自行评估并承担相应风险。
+
+## 环境搭建
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+## 运行命令
+
+可以通过根目录的 `run.py` 直接运行（无需额外设置 `PYTHONPATH`）：
+
+```powershell
+.venv\Scripts\python run.py --help
+.venv\Scripts\python run.py probe
+```
+
+也可以设置 `PYTHONPATH` 后以模块方式运行：
+
+```powershell
+$env:PYTHONPATH = "src"
+.venv\Scripts\python -m coinrush --help
+```
+
+## 管理员权限说明
+
+如果 NIKKE 客户端以管理员权限运行，脚本也必须使用**以管理员身份运行的终端**启动；否则 Windows UIPI 会拦截模拟按键和全局热键，导致按键无效或录制不到输入事件。
+
+## 录制说明（人工游玩采样）
+
+- 启动 `record` 前请确认游戏处于**窗口化或无边框窗口模式**（独占全屏可能导致截图黑屏）。
+- 游玩时可使用 **SPACE 键**或**鼠标左键**跳跃/发射绳索，脚本会同时记录两者的按下与松开时间。
+- 默认热键：`F8` 开始/停止当前局录制，`F9` 退出程序（可在 `config.toml` 中修改）。
