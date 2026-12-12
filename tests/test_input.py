@@ -12,9 +12,12 @@ from coinrush.input import (
     _INPUT,
     _KEYEVENTF_KEYUP,
     _KEYEVENTF_SCANCODE,
+    _MOUSEEVENTF_LEFTDOWN,
+    _MOUSEEVENTF_LEFTUP,
     SCANCODES,
     KeyController,
     SendInputKeyBackend,
+    SendInputMouseBackend,
 )
 
 
@@ -200,3 +203,93 @@ def test_send_input_struct_size_and_backend_mock() -> None:
 
     backend._user32.SendInput.side_effect = lambda *_args: 0
     assert backend.send(0x39, up=False) is False
+
+
+class FakeMouseBackend:
+    def __init__(self, move_ok: bool = True, btn_ok: bool = True) -> None:
+        self.move_ok = move_ok
+        self.btn_ok = btn_ok
+        self.moves: list[tuple[int, int]] = []
+        self.buttons: list[bool] = []
+
+    def move(self, x: int, y: int) -> bool:
+        self.moves.append((x, y))
+        return self.move_ok
+
+    def left_button(self, up: bool) -> bool:
+        self.buttons.append(up)
+        return self.btn_ok
+
+
+def test_click_screen_foreground_short_circuit_and_unconditional_release() -> None:
+    fg = [False]
+    mb = FakeMouseBackend()
+    hum = Humanizer(HumanizerConfig(enabled=False))
+
+    # No mouse backend -> False
+    ctrl_no_m = KeyController(FakeKeyBackend(), lambda: True, hum, sleep_fn=lambda _s: None, register_atexit=False)
+    assert ctrl_no_m.click_screen(100, 200) is False
+
+    # Not foreground -> refused
+    ctrl = KeyController(
+        FakeKeyBackend(), lambda: fg[0], hum, sleep_fn=lambda _s: None, register_atexit=False, mouse_backend=mb
+    )
+    assert ctrl.click_screen(100, 200) is False
+    assert mb.moves == [] and mb.buttons == []
+
+    # Move failure short-circuits before left_button(up=False)
+    fg[0] = True
+    mb.move_ok = False
+    assert ctrl.click_screen(100, 200) is False
+    assert mb.buttons == []
+
+    # Focus lost mid-click -> left_button(up=True) still fires unconditionally
+    mb.move_ok = True
+
+    def _lose_fg(_s: float) -> None:
+        fg[0] = False
+
+    ctrl_fg = KeyController(
+        FakeKeyBackend(), lambda: fg[0], hum, sleep_fn=_lose_fg, register_atexit=False, mouse_backend=mb
+    )
+    assert ctrl_fg.click_screen(715, 633, hold_s=0.05) is True
+    assert mb.moves[-1] == (715, 633)
+    assert mb.buttons == [False, True]
+
+    # Failed mouse-up is retained and released on release_all()
+    fg[0] = True
+    mb2 = FakeMouseBackend()
+    ctrl2 = KeyController(
+        FakeKeyBackend(),
+        lambda: fg[0],
+        hum,
+        sleep_fn=lambda _s: setattr(mb2, "btn_ok", False),
+        register_atexit=False,
+        mouse_backend=mb2,
+    )
+    assert ctrl2.click_screen(10, 20, hold_s=0.05) is True
+    assert ctrl2._mouse_left_down is True
+    mb2.btn_ok = True
+    ctrl2.release_all()
+    assert ctrl2._mouse_left_down is False
+    assert mb2.buttons[-1] is True
+
+
+def test_send_input_mouse_backend_mock() -> None:
+    mb = SendInputMouseBackend()
+    captured: list[tuple[int, int]] = []
+
+    def fake_send_input(count: int, pinputs, cbsize: int) -> int:
+        assert count == 1 and cbsize == ctypes.sizeof(_INPUT)
+        inp = ctypes.cast(pinputs, ctypes.POINTER(_INPUT)).contents
+        captured.append((inp.type, inp.union.mi.dwFlags))
+        return 1
+
+    mb._user32 = MagicMock()
+    mb._user32.SetCursorPos.return_value = 1
+    mb._user32.SendInput.side_effect = fake_send_input
+
+    assert mb.move(500, 600) is True
+    assert mb.left_button(up=False) is True
+    assert mb.left_button(up=True) is True
+    assert captured == [(0, _MOUSEEVENTF_LEFTDOWN), (0, _MOUSEEVENTF_LEFTUP)]

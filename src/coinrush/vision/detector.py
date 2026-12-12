@@ -97,15 +97,22 @@ class VisionDetector:
         # 2. Single HSV conversion of the 544x720 playfield (reused for SETTLEMENT + PLAYING)
         pf_hsv = cv2.cvtColor(pf_bgr, cv2.COLOR_BGR2HSV)
 
-        # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner)
+        # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner,
+        #    or high pure-white coverage >= max(0.45, threshold) during card slide-in)
         sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
         settle_roi_hsv = pf_hsv[150:620, sx1:sx2]
         bx1, bx2 = _clamp_span(545 - ox, 735 - ox, pf_w)
         banner_bgr = pf_bgr[68:108, bx1:bx2]
-        if settle_roi_hsv.size > 0 and banner_bgr.size > 0:
+        if settle_roi_hsv.size > 0:
             white_frac = float(((settle_roi_hsv[:, :, 1] <= 40) & (settle_roi_hsv[:, :, 2] >= 215)).mean())
-            banner_dark = float((cv2.cvtColor(banner_bgr, cv2.COLOR_BGR2GRAY) < 40).mean())
-            if white_frac > cfg.settlement_white_frac and banner_dark >= 0.45:
+            banner_dark = (
+                float((cv2.cvtColor(banner_bgr, cv2.COLOR_BGR2GRAY) < 40).mean())
+                if banner_bgr.size > 0
+                else 0.0
+            )
+            if (white_frac > cfg.settlement_white_frac and banner_dark >= 0.45) or (
+                white_frac >= max(0.45, cfg.settlement_white_frac)
+            ):
                 return self._short_circuit(GameState.SETTLEMENT, None, t0)
 
         # 4. Top HUD presence check (yellow distance banner OR orange pause button)
@@ -476,6 +483,7 @@ class VisionDetector:
         mag_blue = cv2.inRange(roi, (100, 160, 150), (125, 255, 255))
         mag_union = cv2.morphologyEx(cv2.bitwise_or(mag_red, mag_blue), cv2.MORPH_CLOSE, _KERNEL_7X7)
         m_cnts, _ = cv2.findContours(mag_union, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        magnet_boxes: list[BBox] = []
         for cnt in m_cnts:
             x, y, w, h = cv2.boundingRect(cnt)
             if 20 <= w <= 65 and 20 <= h <= 65 and cv2.contourArea(cnt) >= 160:
@@ -483,12 +491,29 @@ class VisionDetector:
                     int(cv2.countNonZero(mag_red[y : y + h, x : x + w])) >= 40
                     and int(cv2.countNonZero(mag_blue[y : y + h, x : x + w])) >= 40
                 ):
-                    items.append(
-                        Collectible(
-                            kind="magnet",
-                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
-                        )
-                    )
+                    mb = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+                    magnet_boxes.append(mb)
+                    items.append(Collectible(kind="magnet", bbox=mb))
+
+        # Blueprint pickup (calibrated royal-blue compact scroll; excludes magnets & wide neon signs)
+        bp_blue = cv2.inRange(roi, (104, 120, 130), (118, 255, 255))
+        bp_closed = cv2.morphologyEx(bp_blue, cv2.MORPH_CLOSE, _KERNEL_5X5)
+        bp_cnts, _ = cv2.findContours(bp_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in bp_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (16 <= w <= 28 and 18 <= h <= 34):
+                continue
+            bpx = int(cv2.countNonZero(bp_blue[y : y + h, x : x + w]))
+            if bpx < 200 or (bpx / float(w * h)) < 0.42:
+                continue
+            if int(cv2.countNonZero(mag_red[y : y + h, x : x + w])) >= 20:
+                continue
+            if _border_dark_frac(v_plane, x, y, w, h) < 0.15:
+                continue
+            bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+            if any(_overlaps(bbox, mb) for mb in magnet_boxes):
+                continue
+            items.append(Collectible(kind="blueprint", bbox=bbox))
 
         if cfg.enable_provisional_pickups:
             # Chocolate (provisional compact green glow)
@@ -500,18 +525,6 @@ class VisionDetector:
                     items.append(
                         Collectible(
                             kind="chocolate",
-                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
-                        )
-                    )
-            # Blueprint (provisional compact cyan)
-            bp = cv2.inRange(roi, (84, 160, 150), (104, 255, 255))
-            b_cnts, _ = cv2.findContours(bp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for cnt in b_cnts:
-                x, y, w, h = cv2.boundingRect(cnt)
-                if 20 <= w <= 55 and 20 <= h <= 55 and _border_dark_frac(v_plane, x, y, w, h) >= 0.12:
-                    items.append(
-                        Collectible(
-                            kind="blueprint",
                             bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
                         )
                     )

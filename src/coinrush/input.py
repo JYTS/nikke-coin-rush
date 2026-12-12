@@ -15,9 +15,12 @@ from coinrush.humanizer import Humanizer
 
 logger = logging.getLogger(__name__)
 
+_INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_SCANCODE = 0x0008
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
 
 SCANCODES: dict[str, int] = {
     "space": 0x39,
@@ -72,6 +75,59 @@ class _INPUT(ctypes.Structure):
 
 class KeyBackend(Protocol):
     def send(self, scancode: int, up: bool) -> bool: ...
+
+
+class MouseBackend(Protocol):
+    def move(self, x: int, y: int) -> bool: ...
+
+    def left_button(self, up: bool) -> bool: ...
+
+
+class SendInputMouseBackend:
+    """Real Win32 mouse backend using SetCursorPos + SendInput left-button events."""
+
+    def __init__(self) -> None:
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._user32.SetCursorPos.restype = wintypes.BOOL
+        self._user32.SendInput.argtypes = [
+            wintypes.UINT,
+            ctypes.POINTER(_INPUT),
+            ctypes.c_int,
+        ]
+        self._user32.SendInput.restype = wintypes.UINT
+
+    def move(self, x: int, y: int) -> bool:
+        ok = bool(self._user32.SetCursorPos(int(x), int(y)))
+        if not ok:
+            logger.error("SetCursorPos(%d, %d) failed (winerr=%d)", x, y, ctypes.get_last_error())
+        return ok
+
+    def left_button(self, up: bool) -> bool:
+        flags = _MOUSEEVENTF_LEFTUP if up else _MOUSEEVENTF_LEFTDOWN
+        inp = _INPUT(
+            type=_INPUT_MOUSE,
+            union=_INPUT_UNION(
+                mi=_MOUSEINPUT(
+                    dx=0,
+                    dy=0,
+                    mouseData=0,
+                    dwFlags=flags,
+                    time=0,
+                    dwExtraInfo=0,
+                )
+            ),
+        )
+        sent = int(self._user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT)))
+        if sent != 1:
+            logger.error(
+                "Mouse SendInput failed (up=%s, sent=%d, winerr=%d)",
+                up,
+                sent,
+                ctypes.get_last_error(),
+            )
+            return False
+        return True
 
 
 class SendInputKeyBackend:
@@ -131,13 +187,16 @@ class KeyController:
         humanizer: Humanizer,
         sleep_fn: Callable[[float], None] = time.sleep,
         register_atexit: bool = True,
+        mouse_backend: MouseBackend | None = None,
     ) -> None:
         self._backend = backend
         self._is_foreground = is_foreground
         self._humanizer = humanizer
         self._sleep = sleep_fn
+        self._mouse_backend = mouse_backend
         self._lock = threading.Lock()
         self._pressed: set[str] = set()
+        self._mouse_left_down = False
         if register_atexit:
             ref = weakref.ref(self)
 
@@ -177,7 +236,7 @@ class KeyController:
             return ok
 
     def release_all(self) -> None:
-        """Release every currently tracked pressed key regardless of focus."""
+        """Release every currently tracked pressed key/mouse button regardless of focus."""
         with self._lock:
             for key in list(self._pressed):
                 sc = _resolve_scancode(key)
@@ -185,6 +244,35 @@ class KeyController:
                     self._pressed.discard(key)
                 else:
                     logger.warning("release_all failed for key %s", key)
+            if self._mouse_left_down and self._mouse_backend is not None:
+                if self._mouse_backend.left_button(up=True):
+                    self._mouse_left_down = False
+                else:
+                    logger.warning("release_all failed for left mouse button")
+
+    def click_screen(self, x: int, y: int, hold_s: float = 0.05) -> bool:
+        """Move and left-click ``(x, y)`` if foreground; release unconditionally."""
+        with self._lock:
+            if self._mouse_backend is None or not self._is_foreground():
+                return False
+            if not self._mouse_backend.move(int(x), int(y)):
+                return False
+            if not self._mouse_backend.left_button(up=False):
+                return False
+            self._mouse_left_down = True
+        try:
+            if hold_s > 0.0:
+                self._sleep(hold_s)
+        finally:
+            with self._lock:
+                if self._mouse_backend is not None:
+                    if self._mouse_backend.left_button(up=True):
+                        self._mouse_left_down = False
+                    else:
+                        logger.warning(
+                            "Failed to release left mouse button; keeping tracked for release_all()"
+                        )
+        return True
 
     def tap(self, key: str = "space", use_reaction: bool = False) -> float | None:
         """Perform a humanized tap. Returns actual hold duration (s) or None if blocked."""

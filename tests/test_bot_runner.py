@@ -98,6 +98,7 @@ def _settle_frame() -> np.ndarray:
     cv2.rectangle(f, (480, 150), (800, 620), (245, 245, 245), -1)
     cv2.rectangle(f, (650, 610), (770, 655), (20, 140, 245), -1)
     cv2.rectangle(f, (510, 618), (625, 656), (50, 50, 50), -1)
+    cv2.rectangle(f, (500, 395), (780, 458), (15, 15, 15), -1)
     return f
 
 
@@ -549,3 +550,207 @@ def test_runner_transition_flash_does_not_split_run(tmp_path: Path) -> None:
         rows = list(csv.DictReader(f))
     assert len(rows) == 1
     assert rows[0]["total_score"] == "90000"
+
+
+def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
+    import json
+    from coinrush.vision.detector import VisionDetector
+
+    def _play_frame(hp: float = 0.8, rush: bool = False) -> np.ndarray:
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=hp)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=528, with_eyes=True, shield=False)
+        if rush:
+            cv2.rectangle(f, (445, 62), (500, 118), (240, 200, 40), -1)
+        return f
+
+    class _FakeMouse:
+        def __init__(self) -> None:
+            self.clicks: list[tuple[int, int]] = []
+
+        def move(self, x: int, y: int) -> bool:
+            self.clicks.append((x, y))
+            return True
+
+        def left_button(self, up: bool) -> bool:
+            return True
+
+    # 1. Saving enabled: mid-run damage_hit (2 consecutive frames) + rush_entry + auto_restart max_runs=2
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path / "save")
+    cfg.bot = BotConfig(
+        target_fps=120,
+        enable_human_jitter=False,
+        auto_restart=True,
+        max_runs=2,
+        restart_delay_s=0.20,
+        restart_retry_s=0.50,
+    )
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    mb = _FakeMouse()
+    settle = _settle_frame()
+    # Run 1: hp=0.8 x3 -> 1-frame glitch hp=0.5 -> hp=0.8 -> 2-frame real drop hp=0.55 x2 -> rush -> settle x30 -> Run 2: play x2 -> settle
+    frames1: list[np.ndarray | None] = (
+        [_play_frame(0.8)] * 3
+        + [_play_frame(0.5)]
+        + [_play_frame(0.8)]
+        + [_play_frame(0.55)] * 2
+        + [_play_frame(0.55, rush=True)] * 2
+        + [settle] * 35
+        + [_play_frame(0.9)] * 2
+        + [settle]
+    )
+    runner = BotRunner(
+        capture_source=FakeCapture(frames1),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+            mouse_backend=mb,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+    # Safety stop fallback in case test stalls
+    t_guard = threading.Thread(target=lambda: (__import__("time").sleep(2.5), hk.stop_event.set()), daemon=True)
+    t_guard.start()
+    rc = runner.run()
+    assert rc == 0
+    assert len(mb.clicks) == 1
+    assert mb.clicks[0] == (715, 633)
+
+    with (tmp_path / "save" / "runs.csv").open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2
+    meta0 = json.loads((tmp_path / "save" / rows[0]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
+    assert meta0["run_stats"]["damage_hits"] == 1
+    assert meta0["run_stats"]["rush_entries"] == 1
+    assert len(meta0["events"]) == 2
+    assert (tmp_path / "save" / rows[0]["run_dir"] / meta0["events"][0]["dir"] / "meta.json").is_file()
+
+    # 2. --no-save-runs (save_enabled=False) with auto_restart=True & max_runs=2 still clicks & exits cleanly
+    cfg2 = AppConfig()
+    cfg2.recording.dir = str(tmp_path / "nosave")
+    cfg2.bot = BotConfig(
+        target_fps=120,
+        enable_human_jitter=False,
+        save_run_logs=False,
+        save_death_clip=False,
+        save_event_clips=False,
+        auto_restart=True,
+        max_runs=2,
+        restart_delay_s=0.20,
+        restart_retry_s=0.50,
+    )
+    hk2 = HotkeyListener("f8", "f9")
+    hk2._active = True
+    mb2 = _FakeMouse()
+    runner2 = BotRunner(
+        capture_source=FakeCapture([_play_frame(0.8)] * 2 + [settle] * 35 + [_play_frame(0.8)] * 2 + [settle]),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+            mouse_backend=mb2,
+        ),
+        detector=VisionDetector(cfg2.vision),
+        tracker=PerceptionTracker(cfg2.bot, cfg2.vision),
+        policy=BotPolicy(cfg2.bot, ref_player_x=cfg2.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk2,
+        cfg=cfg2,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+    t_guard2 = threading.Thread(target=lambda: (__import__("time").sleep(2.5), hk2.stop_event.set()), daemon=True)
+    t_guard2.start()
+    rc2 = runner2.run()
+    assert rc2 == 0
+    assert len(mb2.clicks) == 1
+    assert not (tmp_path / "nosave" / "runs.csv").exists()
+
+
+def test_runner_grapple_whiff_requires_three_consecutive_low_frames(tmp_path: Path) -> None:
+    import json
+    from coinrush.vision.detector import VisionDetector
+
+    def _air_ch_frame(fy: int) -> np.ndarray:
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=fy - 32, with_eyes=True, shield=False)
+        # Laser ahead to trigger jump, then chandelier at +210px to enter GRAPPLING
+        cv2.rectangle(f, (500, 540), (720, 550), (60, 235, 60), -1)
+        cv2.rectangle(f, (605, 210), (705, 290), (10, 10, 10), -1)
+        cv2.rectangle(f, (617, 230), (693, 275), (170, 235, 250), -1)
+        return f
+
+    def _low_grapple_frame(fy: int) -> np.ndarray:
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=fy - 32, with_eyes=True, shield=False)
+        cv2.rectangle(f, (420, 540), (720, 550), (60, 235, 60), -1)
+        return f
+
+    # Hold timing at 30 FPS (0.033s per frame): jump at f0, release tap ~f4 (0.10s), grapple ~f6 (0.17s)
+    # 2 low frames (f16, f17) -> recover to y=420 -> MUST NOT emit whiff;
+    # then 3 consecutive low frames (f19, f20, f21) -> MUST emit 1 grapple_whiff!
+    frames: list[np.ndarray | None] = (
+        [_air_ch_frame(560)] * 2
+        + [_air_ch_frame(420)] * 14
+        + [_low_grapple_frame(535)] * 2
+        + [_air_ch_frame(420)]
+        + [_low_grapple_frame(535)] * 4
+        + [_settle_frame()]
+    )
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path / "whiff")
+    cfg.bot = BotConfig(
+        target_fps=30,
+        enable_human_jitter=False,
+        grapple_min_hold_s=0.80,
+        grapple_max_hold_s=0.95,
+    )
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    runner = BotRunner(
+        capture_source=FakeCapture(frames),
+        window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+    t_guard = threading.Thread(target=lambda: (__import__("time").sleep(2.5), hk.stop_event.set()), daemon=True)
+    t_guard.start()
+    rc = runner.run()
+    assert rc == 0
+    with (tmp_path / "whiff" / "runs.csv").open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 1
+    meta = json.loads((tmp_path / "whiff" / rows[0]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
+    assert meta["run_stats"]["grapple_whiffs"] == 1

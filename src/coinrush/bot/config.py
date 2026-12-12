@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 @dataclass
 class BotConfig:
-    target_fps: int = 45
+    target_fps: int = 60
     default_vx_px_s: float = 560.0
     min_vx_px_s: float = 420.0
     max_vx_px_s: float = 950.0
@@ -16,9 +16,9 @@ class BotConfig:
     obs_jump_ttc_s: float = 0.27
     obs_jump_min_px: float = 105.0
     obs_jump_max_px: float = 230.0
-    cliff_jump_ttc_s: float = 0.18
+    cliff_jump_ttc_s: float = 0.14
     cliff_jump_min_px: float = 65.0
-    cliff_jump_max_px: float = 150.0
+    cliff_jump_max_px: float = 105.0
     jump_cooldown_s: float = 0.22
     grapple_after_jump_min_s: float = 0.055
     grapple_release_cooldown_s: float = 0.15
@@ -26,11 +26,12 @@ class BotConfig:
     grapple_min_dist_px: float = 165.0
     grapple_max_dist_px: float = 250.0
     grapple_vx_lead_s: float = 0.0
+    grapple_vy_lead_s: float = 0.065
     grapple_min_player_y: float = 295.0
     grapple_max_player_y: float = 505.0
     grapple_min_hold_s: float = 0.25
     grapple_max_hold_s: float = 0.90
-    grapple_travel_px: float = 390.0
+    grapple_travel_px: float = 450.0
     grapple_ceiling_y: float = 240.0
     tap_mean_ms: float = 95.0
     tap_sd_ms: float = 10.0
@@ -40,6 +41,8 @@ class BotConfig:
     hold_jitter_s: float = 0.025
     enable_human_jitter: bool = True
     jump_for_pickups: bool = True
+    jump_for_safe_coins: bool = True
+    coin_jump_clear_ahead_px: float = 380.0
     pickup_min_px: float = 65.0
     pickup_max_px: float = 135.0
     pickup_max_cy: float = 485.0
@@ -47,3 +50,9 @@ class BotConfig:
     save_run_logs: bool = True
     save_death_clip: bool = True
     clip_seconds: float = 3.5
+    auto_restart: bool = False
+    max_runs: int = 0
+    restart_delay_s: float = 1.1
+    restart_retry_s: float = 2.5
+    save_event_clips: bool = True
+    max_events_per_run: int = 8

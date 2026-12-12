@@ -186,6 +186,7 @@ def validate_config(cfg: AppConfig) -> None:
         ("grapple_min_dist_px", b.grapple_min_dist_px),
         ("grapple_max_dist_px", b.grapple_max_dist_px),
         ("grapple_vx_lead_s", b.grapple_vx_lead_s),
+        ("grapple_vy_lead_s", b.grapple_vy_lead_s),
         ("grapple_min_player_y", b.grapple_min_player_y),
         ("grapple_max_player_y", b.grapple_max_player_y),
         ("grapple_min_hold_s", b.grapple_min_hold_s),
@@ -202,7 +203,10 @@ def validate_config(cfg: AppConfig) -> None:
         ("pickup_max_px", b.pickup_max_px),
         ("pickup_max_cy", b.pickup_max_cy),
         ("pickup_clear_ahead_px", b.pickup_clear_ahead_px),
+        ("coin_jump_clear_ahead_px", b.coin_jump_clear_ahead_px),
         ("clip_seconds", b.clip_seconds),
+        ("restart_delay_s", b.restart_delay_s),
+        ("restart_retry_s", b.restart_retry_s),
     )
     for fname, fval in bot_floats:
         if not math.isfinite(fval):
@@ -223,6 +227,7 @@ def validate_config(cfg: AppConfig) -> None:
         or b.grapple_release_cooldown_s < 0
         or b.grapple_approach_lead_s < 0
         or b.grapple_vx_lead_s < 0
+        or b.grapple_vy_lead_s < 0
     ):
         raise ValueError("bot cooldown and lead seconds must be >= 0")
     if b.obs_jump_min_px > b.obs_jump_max_px or b.cliff_jump_min_px > b.cliff_jump_max_px:
@@ -235,10 +240,14 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot tap timing bounds invalid")
     if b.dist_jitter_px < 0 or b.hold_jitter_s < 0:
         raise ValueError("bot jitter values must be >= 0")
-    if b.pickup_min_px > b.pickup_max_px or b.pickup_clear_ahead_px < 0:
-        raise ValueError("bot pickup bounds invalid")
+    if b.pickup_min_px > b.pickup_max_px or b.pickup_clear_ahead_px < 0 or b.coin_jump_clear_ahead_px < 0:
+        raise ValueError("bot pickup and safe-coin bounds invalid")
     if b.clip_seconds <= 0:
         raise ValueError("bot.clip_seconds must be > 0")
+    if b.max_runs < 0 or b.max_events_per_run < 0:
+        raise ValueError("bot.max_runs and bot.max_events_per_run must be >= 0")
+    if b.restart_delay_s < 0.2 or b.restart_retry_s < 0.5:
+        raise ValueError("bot.restart_delay_s must be >= 0.2 and restart_retry_s >= 0.5")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -357,6 +366,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         grapple_min_dist_px=float(bot_raw.get("grapple_min_dist_px", bd.grapple_min_dist_px)),
         grapple_max_dist_px=float(bot_raw.get("grapple_max_dist_px", bd.grapple_max_dist_px)),
         grapple_vx_lead_s=float(bot_raw.get("grapple_vx_lead_s", bd.grapple_vx_lead_s)),
+        grapple_vy_lead_s=float(bot_raw.get("grapple_vy_lead_s", bd.grapple_vy_lead_s)),
         grapple_min_player_y=float(bot_raw.get("grapple_min_player_y", bd.grapple_min_player_y)),
         grapple_max_player_y=float(bot_raw.get("grapple_max_player_y", bd.grapple_max_player_y)),
         grapple_min_hold_s=float(bot_raw.get("grapple_min_hold_s", bd.grapple_min_hold_s)),
@@ -371,6 +381,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         hold_jitter_s=float(bot_raw.get("hold_jitter_s", bd.hold_jitter_s)),
         enable_human_jitter=bool(bot_raw.get("enable_human_jitter", bd.enable_human_jitter)),
         jump_for_pickups=bool(bot_raw.get("jump_for_pickups", bd.jump_for_pickups)),
+        jump_for_safe_coins=bool(bot_raw.get("jump_for_safe_coins", bd.jump_for_safe_coins)),
+        coin_jump_clear_ahead_px=float(bot_raw.get("coin_jump_clear_ahead_px", bd.coin_jump_clear_ahead_px)),
         pickup_min_px=float(bot_raw.get("pickup_min_px", bd.pickup_min_px)),
         pickup_max_px=float(bot_raw.get("pickup_max_px", bd.pickup_max_px)),
         pickup_max_cy=float(bot_raw.get("pickup_max_cy", bd.pickup_max_cy)),
@@ -378,6 +390,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         save_run_logs=bool(bot_raw.get("save_run_logs", bd.save_run_logs)),
         save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
         clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
+        auto_restart=bool(bot_raw.get("auto_restart", bd.auto_restart)),
+        max_runs=int(bot_raw.get("max_runs", bd.max_runs)),
+        restart_delay_s=float(bot_raw.get("restart_delay_s", bd.restart_delay_s)),
+        restart_retry_s=float(bot_raw.get("restart_retry_s", bd.restart_retry_s)),
+        save_event_clips=bool(bot_raw.get("save_event_clips", bd.save_event_clips)),
+        max_events_per_run=int(bot_raw.get("max_events_per_run", bd.max_events_per_run)),
     )
 
     cfg = AppConfig(

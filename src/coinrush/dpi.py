@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from typing import Iterator
 
 _PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 _ERROR_ACCESS_DENIED = 5
@@ -77,3 +79,28 @@ def get_thread_dpi_awareness_name() -> str:
         return _AWARENESS_NAMES.get(val, f"UNKNOWN({val})")
     except (AttributeError, OSError):
         return "UNKNOWN"
+
+
+@contextmanager
+def windows_timer_resolution_1ms() -> Iterator[None]:
+    """Request 1ms Windows multimedia timer resolution while inside the block."""
+    winmm = None
+    active = False
+    try:
+        winmm = ctypes.WinDLL("winmm")
+        winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+        winmm.timeBeginPeriod.restype = wintypes.UINT
+        winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+        winmm.timeEndPeriod.restype = wintypes.UINT
+        active = int(winmm.timeBeginPeriod(1)) == 0
+    except (AttributeError, OSError):
+        winmm = None
+        active = False
+    try:
+        yield
+    finally:
+        if active and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except (AttributeError, OSError):
+                pass

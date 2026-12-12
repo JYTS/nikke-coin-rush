@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
+import random
 import time
 from typing import Protocol
 
@@ -14,13 +16,16 @@ import numpy as np
 from coinrush.bot.config import BotConfig
 from coinrush.bot.flight_log import (
     FlightRecorder,
+    RecordedEvent,
     TraceEntry,
     classify_death,
     save_run_artifacts,
 )
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
+from coinrush.capture import norm_to_client
 from coinrush.config import AppConfig
+from coinrush.dpi import windows_timer_resolution_1ms
 from coinrush.hotkeys import HotkeyListener
 from coinrush.input import KeyController
 from coinrush.recorder import WindowProvider
@@ -110,8 +115,15 @@ class BotRunner:
 
         flight_recorder = FlightRecorder(int(round(bcfg.clip_seconds * bcfg.target_fps)))
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coinrush-runlog")
+        event_clip_len = 60
 
-        # Per-run stats
+        # Batch auto-restart state
+        completed_runs = 0
+        settlement_ready_t: float | None = None
+        last_restart_click_t = -1e9
+        restart_rng = random.Random()
+
+        # Per-run stats & mid-run event blackbox state
         in_run = False
         run_start_t: float | None = None
         last_playing_t: float | None = None
@@ -127,10 +139,28 @@ class BotRunner:
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
 
+        run_damage_hits = 0
+        run_grapple_whiffs = 0
+        run_rush_entries = 0
+        hp_window: deque[tuple[float, float]] = deque()
+        dmg_consec = 0
+        last_non_normal_t = -1e9
+        last_dmg_event_t = -1e9
+        last_whiff_event_t = -1e9
+        last_rush_event_t = -1e9
+        whiff_consec = 0
+        was_in_rush = False
+        grapple_entered_t: float | None = None
+        pending_events: list[dict] = []
+        run_events: list[RecordedEvent] = []
+
         def _reset_run_stats() -> None:
             nonlocal in_run, run_start_t, last_playing_t, run_jumps, run_grapples
             nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
+            nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
+            nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
+            nonlocal whiff_consec, was_in_rush, grapple_entered_t
             in_run = False
             run_start_t = None
             last_playing_t = None
@@ -145,12 +175,42 @@ class BotRunner:
             pending_settlement = False
             pending_settlement_t0 = 0.0
             last_settlement_canvas = None
+            run_damage_hits = 0
+            run_grapple_whiffs = 0
+            run_rush_entries = 0
+            hp_window.clear()
+            dmg_consec = 0
+            last_non_normal_t = -1e9
+            last_dmg_event_t = -1e9
+            last_whiff_event_t = -1e9
+            last_rush_event_t = -1e9
+            whiff_consec = 0
+            was_in_rush = False
+            grapple_entered_t = None
+            pending_events.clear()
+            run_events.clear()
             flight_recorder.clear()
+
+        def _enqueue_event(kind: str, run_t: float, detail: dict) -> None:
+            if (
+                bcfg.save_death_clip
+                and bcfg.save_event_clips
+                and (len(run_events) + len(pending_events)) < bcfg.max_events_per_run
+            ):
+                pending_events.append(
+                    {
+                        "kind": kind,
+                        "run_t": run_t,
+                        "detail": detail,
+                        "post_left": 15,
+                    }
+                )
 
         def _finalize_worker(
             entries: list[TraceEntry],
             s_canvas: np.ndarray | None,
             stats: dict,
+            events: list[RecordedEvent],
         ) -> None:
             try:
                 settlement = (
@@ -171,6 +231,7 @@ class BotRunner:
                         run_stats=stats,
                         save_clip=bcfg.save_death_clip,
                         save_csv=bcfg.save_run_logs,
+                        events=events,
                     )
 
                 dist_s = f"{settlement.distance_m}m" if settlement.distance_m is not None else "?"
@@ -180,6 +241,7 @@ class BotRunner:
                 print(
                     f"[本局结算] 距离={dist_s} 金币分={coin_s} 总分={score_s} 死因={death_cause} | "
                     f"帧数={stats['frames']} 跳跃={stats['jumps']} 钩爪={stats['grapples']} "
+                    f"受伤={stats['damage_hits']} 空钩={stats['grapple_whiffs']} 进RUSH={stats['rush_entries']} "
                     f"峰值速度={stats['max_vx']:.0f}px/s | 平均抓图={stats['avg_grab_ms']:.1f}ms "
                     f"识别={stats['avg_infer_ms']:.1f}ms{dir_s}"
                 )
@@ -187,7 +249,21 @@ class BotRunner:
                 logger.exception("后台保存结算日志失败: %s", exc)
 
         def _submit_pending_run() -> None:
+            nonlocal completed_runs
             entries = flight_recorder.snapshot()
+            if pending_events:
+                clip_tail = entries[-event_clip_len:]
+                for pev in pending_events:
+                    run_events.append(
+                        RecordedEvent(
+                            kind=pev["kind"],
+                            run_t=pev["run_t"],
+                            detail=pev["detail"],
+                            entries=list(clip_tail),
+                        )
+                    )
+                pending_events.clear()
+            events_snap = list(run_events)
             s_canvas = last_settlement_canvas
             dur_s = (
                 max(0.0, last_playing_t - run_start_t)
@@ -199,94 +275,78 @@ class BotRunner:
                 "frames": run_frames,
                 "jumps": run_jumps,
                 "grapples": run_grapples,
+                "damage_hits": run_damage_hits,
+                "grapple_whiffs": run_grapple_whiffs,
+                "rush_entries": run_rush_entries,
                 "max_vx": run_max_vx,
                 "avg_grab_ms": run_grab_ms / max(1, run_frames),
                 "avg_infer_ms": run_infer_ms / max(1, run_frames),
             }
+            if run_frames > 0 or s_canvas is not None:
+                completed_runs += 1
             _reset_run_stats()
             if entries or s_canvas is not None:
-                executor.submit(_finalize_worker, entries, s_canvas, stats)
+                executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap)
 
         try:
-            while not self._hk.stop_event.is_set():
-                tick_t0 = time.perf_counter()
+            with windows_timer_resolution_1ms():
+                while not self._hk.stop_event.is_set():
+                    tick_t0 = time.perf_counter()
 
-                if not self._hk.is_active:
-                    if was_active or self._ctrl.pressed_keys or pending_settlement:
-                        self._reset_control()
-                        if pending_settlement:
-                            _submit_pending_run()
-                        else:
-                            _reset_run_stats()
-                        if was_active:
-                            print("[暂停] 已暂停并释放按键（按 F8 继续，F9 退出）。")
-                    was_active = False
-                    self._hk.stop_event.wait(0.05)
-                    continue
+                    if not self._hk.is_active:
+                        settlement_ready_t = None
+                        if was_active or self._ctrl.pressed_keys or pending_settlement:
+                            self._reset_control()
+                            if pending_settlement:
+                                _submit_pending_run()
+                            else:
+                                _reset_run_stats()
+                            if was_active:
+                                print("[暂停] 已暂停并释放按键（按 F8 继续，F9 退出）。")
+                        was_active = False
+                        self._hk.stop_event.wait(0.05)
+                        continue
 
-                if not was_active:
-                    was_active = True
-                    print("[运行中] 自动操作已启动（按 F8 暂停，F9 急停）。")
+                    if not was_active:
+                        was_active = True
+                        print("[运行中] 自动操作已启动（按 F8 暂停，F9 急停）。")
 
-                # Throttle window enumeration; fast-check foreground every tick
-                if cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
-                    cached_win = self._window_provider.find_window()
-                    last_win_query = tick_t0
-                    self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
+                    # Throttle window enumeration; fast-check foreground every tick
+                    if cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
+                        cached_win = self._window_provider.find_window()
+                        last_win_query = tick_t0
+                        self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
 
-                if (
-                    cached_win is None
-                    or cached_win.minimized
-                    or cached_win.client_rect_screen.width <= 0
-                    or cached_win.client_rect_screen.height <= 0
-                    or not self._window_provider.is_foreground(cached_win.hwnd)
-                ):
-                    if self._ctrl.pressed_keys or in_run or pending_settlement:
-                        self._reset_control()
-                        if pending_settlement:
-                            _submit_pending_run()
-                        else:
-                            _reset_run_stats()
-                    cached_win = None
-                    self._active_hwnd_box[0] = 0
-                    self._hk.stop_event.wait(0.05)
-                    continue
+                    if (
+                        cached_win is None
+                        or cached_win.minimized
+                        or cached_win.client_rect_screen.width <= 0
+                        or cached_win.client_rect_screen.height <= 0
+                        or not self._window_provider.is_foreground(cached_win.hwnd)
+                    ):
+                        settlement_ready_t = None
+                        if self._ctrl.pressed_keys or in_run or pending_settlement:
+                            self._reset_control()
+                            if pending_settlement:
+                                _submit_pending_run()
+                            else:
+                                _reset_run_stats()
+                        cached_win = None
+                        self._active_hwnd_box[0] = 0
+                        self._hk.stop_event.wait(0.05)
+                        continue
 
-                g0 = time.perf_counter()
-                canvas = self._capture.grab_playfield_canvas(
-                    cached_win.client_rect_screen,
-                    vcfg.playfield_x1,
-                    vcfg.playfield_x2,
-                    self._cfg.capture.out_w,
-                    self._cfg.capture.out_h,
-                )
-                grab_ms = (time.perf_counter() - g0) * 1000.0
-                if canvas is None:
-                    self._reset_control()
-                    if pending_settlement:
-                        _submit_pending_run()
-                    else:
-                        _reset_run_stats()
-                    self._hk.stop_event.wait(0.05)
-                    continue
-
-                now_t = time.perf_counter()
-                perc = self._detector.analyze(canvas)
-
-                # Finalize previous run BEFORE recording a new run on early restart
-                if pending_settlement and perc.state in (
-                    GameState.LOADING,
-                    GameState.COUNTDOWN,
-                    GameState.PLAYING,
-                ):
-                    _submit_pending_run()
-
-                ts: TrackedState = self._tracker.update(now_t, perc)
-                dec: ActionDecision = self._policy.step(ts)
-
-                is_down = "space" in self._ctrl.pressed_keys
-                if dec.desired_space_down and not is_down:
-                    if not self._ctrl.down("space"):
+                    g0 = time.perf_counter()
+                    canvas = self._capture.grab_playfield_canvas(
+                        cached_win.client_rect_screen,
+                        vcfg.playfield_x1,
+                        vcfg.playfield_x2,
+                        self._cfg.capture.out_w,
+                        self._cfg.capture.out_h,
+                    )
+                    grab_ms = (time.perf_counter() - g0) * 1000.0
+                    if canvas is None:
+                        settlement_ready_t = None
                         self._reset_control()
                         if pending_settlement:
                             _submit_pending_run()
@@ -294,95 +354,280 @@ class BotRunner:
                             _reset_run_stats()
                         self._hk.stop_event.wait(0.05)
                         continue
-                elif not dec.desired_space_down and is_down:
-                    self._ctrl.up("space")
 
-                actual_down = "space" in self._ctrl.pressed_keys
+                    now_t = time.perf_counter()
+                    perc = self._detector.analyze(canvas)
 
-                if perc.state == GameState.PLAYING:
-                    if not in_run:
-                        in_run = True
-                        run_start_t = now_t
-                    last_playing_t = now_t
-                    run_frames += 1
-                    run_grab_ms += grab_ms
-                    run_infer_ms += perc.infer_ms
-                    run_max_vx = max(run_max_vx, ts.vx_px_s)
-                    if dec.state == "JUMP_TAP" and prev_state != "JUMP_TAP":
-                        run_jumps += 1
-                    elif dec.state == "GRAPPLING" and prev_state != "GRAPPLING":
-                        run_grapples += 1
-                    prev_state = dec.state
-                    if save_enabled:
-                        flight_recorder.append(
-                            TraceEntry(
-                                t=now_t,
-                                pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
-                                perception=perc,
-                                ts=ts,
-                                decision=dec,
-                                space_down=actual_down,
-                                grab_ms=grab_ms,
-                            )
-                        )
-                elif perc.state == GameState.GAME_OVER_PENDING and in_run:
-                    if save_enabled and game_over_pending_frames < self._MAX_GAME_OVER_PENDING_FRAMES:
-                        game_over_pending_frames += 1
-                        flight_recorder.append(
-                            TraceEntry(
-                                t=now_t,
-                                pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
-                                perception=perc,
-                                ts=ts,
-                                decision=dec,
-                                space_down=actual_down,
-                                grab_ms=grab_ms,
-                            )
-                        )
-                elif perc.state == GameState.SETTLEMENT and in_run:
-                    if not save_enabled:
-                        avg_g = run_grab_ms / max(1, run_frames)
-                        avg_i = run_infer_ms / max(1, run_frames)
-                        print(
-                            f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
-                            f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
-                        )
-                        _reset_run_stats()
-                    else:
-                        if not pending_settlement:
-                            pending_settlement = True
-                            pending_settlement_t0 = now_t
-                        last_settlement_canvas = canvas.copy()
-                        if (
-                            is_settlement_ready(canvas, vcfg)
-                            or (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S
-                        ):
-                            _submit_pending_run()
-                elif pending_settlement:
-                    if (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
+                    # Finalize previous run BEFORE recording a new run on early restart
+                    if pending_settlement and perc.state in (
+                        GameState.LOADING,
+                        GameState.COUNTDOWN,
+                        GameState.PLAYING,
+                    ):
                         _submit_pending_run()
 
-                if self._debug_window:
-                    vis = draw_perception_overlay(canvas, perc, vcfg)
-                    cv2.putText(
-                        vis,
-                        f"BOT: {dec.state} ({dec.reason}) vx={ts.vx_px_s:.0f} down={int(dec.desired_space_down)}",
-                        (926, 365),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.48,
-                        (80, 220, 255),
-                        1,
-                        cv2.LINE_AA,
-                    )
-                    cv2.imshow(win_name, vis)
-                    if cv2.waitKey(1) in (ord("q"), ord("Q"), 27):
+                    ts: TrackedState = self._tracker.update(now_t, perc)
+                    dec: ActionDecision = self._policy.step(ts)
+
+                    is_down = "space" in self._ctrl.pressed_keys
+                    if dec.desired_space_down and not is_down:
+                        if not self._ctrl.down("space"):
+                            settlement_ready_t = None
+                            self._reset_control()
+                            if pending_settlement:
+                                _submit_pending_run()
+                            else:
+                                _reset_run_stats()
+                            self._hk.stop_event.wait(0.05)
+                            continue
+                    elif not dec.desired_space_down and is_down:
+                        self._ctrl.up("space")
+
+                    actual_down = "space" in self._ctrl.pressed_keys
+
+                    if perc.state == GameState.PLAYING:
+                        settlement_ready_t = None
+                        if not in_run:
+                            in_run = True
+                            run_start_t = now_t
+                        last_playing_t = now_t
+                        run_frames += 1
+                        run_grab_ms += grab_ms
+                        run_infer_ms += perc.infer_ms
+                        run_max_vx = max(run_max_vx, ts.vx_px_s)
+                        if dec.state == "JUMP_TAP" and prev_state != "JUMP_TAP":
+                            run_jumps += 1
+                        elif dec.state == "GRAPPLING" and prev_state != "GRAPPLING":
+                            run_grapples += 1
+                            grapple_entered_t = now_t
+                        elif dec.state != "GRAPPLING":
+                            grapple_entered_t = None
+                        prev_state = dec.state
+
+                        if save_enabled:
+                            flight_recorder.append(
+                                TraceEntry(
+                                    t=now_t,
+                                    pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
+                                    perception=perc,
+                                    ts=ts,
+                                    decision=dec,
+                                    space_down=actual_down,
+                                    grab_ms=grab_ms,
+                                )
+                            )
+
+                        run_elapsed = now_t - (run_start_t or now_t)
+
+                        # Event 1: Mid-run damage hit (0.25s rolling max + 2 consecutive frames + post-RUSH settling)
+                        if perc.is_rush or perc.is_transition:
+                            hp_window.clear()
+                            dmg_consec = 0
+                            last_non_normal_t = now_t
+                        elif perc.hp_ratio is not None:
+                            while hp_window and (now_t - hp_window[0][0]) > 0.25:
+                                hp_window.popleft()
+                            if (now_t - last_non_normal_t) < 0.5:
+                                dmg_consec = 0
+                                hp_window.append((now_t, perc.hp_ratio))
+                            else:
+                                baseline = max((h for _, h in hp_window), default=None)
+                                if baseline is not None and (baseline - perc.hp_ratio) >= 0.08:
+                                    dmg_consec += 1
+                                else:
+                                    dmg_consec = 0
+                                hp_window.append((now_t, perc.hp_ratio))
+                                if dmg_consec >= 2 and (now_t - last_dmg_event_t) >= 1.0:
+                                    run_damage_hits += 1
+                                    last_dmg_event_t = now_t
+                                    _enqueue_event(
+                                        "damage_hit",
+                                        run_elapsed,
+                                        {
+                                            "hp_before": round(baseline, 4),
+                                            "hp_after": round(perc.hp_ratio, 4),
+                                            "delta": round(baseline - perc.hp_ratio, 4),
+                                        },
+                                    )
+                                    hp_window.clear()
+                                    dmg_consec = 0
+
+                        # Event 2: Grapple whiff (3 consecutive low frames >= 520 after hold >= 0.25s)
+                        if (
+                            dec.state == "GRAPPLING"
+                            and grapple_entered_t is not None
+                            and (now_t - grapple_entered_t) >= 0.25
+                            and ts.eff_feet_y is not None
+                            and ts.eff_feet_y >= 520.0
+                        ):
+                            whiff_consec += 1
+                            if whiff_consec >= 3 and (now_t - last_whiff_event_t) >= 1.2:
+                                run_grapple_whiffs += 1
+                                last_whiff_event_t = now_t
+                                whiff_consec = 0
+                                _enqueue_event(
+                                    "grapple_whiff",
+                                    run_elapsed,
+                                    {
+                                        "hold_s": round(now_t - grapple_entered_t, 3),
+                                        "feet_y": round(ts.eff_feet_y, 1),
+                                    },
+                                )
+                        else:
+                            whiff_consec = 0
+
+                        # Event 3: RUSH bonus stage entry
+                        if not perc.is_transition:
+                            if perc.is_rush and not was_in_rush and (now_t - last_rush_event_t) >= 3.0:
+                                run_rush_entries += 1
+                                last_rush_event_t = now_t
+                                _enqueue_event(
+                                    "rush_entry",
+                                    run_elapsed,
+                                    {
+                                        "hp_ratio": round(perc.hp_ratio, 4)
+                                        if perc.hp_ratio is not None
+                                        else None,
+                                    },
+                                )
+                            was_in_rush = perc.is_rush
+
+                        # Advance pending post-event frame capture windows
+                        if pending_events and save_enabled:
+                            still_pending: list[dict] = []
+                            snap_all: list[TraceEntry] | None = None
+                            for pev in pending_events:
+                                pev["post_left"] -= 1
+                                if pev["post_left"] <= 0:
+                                    if snap_all is None:
+                                        snap_all = flight_recorder.snapshot()
+                                    run_events.append(
+                                        RecordedEvent(
+                                            kind=pev["kind"],
+                                            run_t=pev["run_t"],
+                                            detail=pev["detail"],
+                                            entries=list(snap_all[-event_clip_len:]),
+                                        )
+                                    )
+                                else:
+                                    still_pending.append(pev)
+                            pending_events = still_pending
+
+                    elif perc.state == GameState.GAME_OVER_PENDING and in_run:
+                        settlement_ready_t = None
+                        if save_enabled and game_over_pending_frames < self._MAX_GAME_OVER_PENDING_FRAMES:
+                            game_over_pending_frames += 1
+                            flight_recorder.append(
+                                TraceEntry(
+                                    t=now_t,
+                                    pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
+                                    perception=perc,
+                                    ts=ts,
+                                    decision=dec,
+                                    space_down=actual_down,
+                                    grab_ms=grab_ms,
+                                )
+                            )
+                    elif perc.state == GameState.SETTLEMENT and in_run:
+                        if not save_enabled:
+                            avg_g = run_grab_ms / max(1, run_frames)
+                            avg_i = run_infer_ms / max(1, run_frames)
+                            print(
+                                f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
+                                f"受伤={run_damage_hits} 空钩={run_grapple_whiffs} 进RUSH={run_rush_entries} "
+                                f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
+                            )
+                            completed_runs += 1
+                            _reset_run_stats()
+                        else:
+                            if not pending_settlement:
+                                pending_settlement = True
+                                pending_settlement_t0 = now_t
+                            last_settlement_canvas = canvas.copy()
+                            if (
+                                is_settlement_ready(canvas, vcfg)
+                                or (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S
+                            ):
+                                _submit_pending_run()
+                    elif pending_settlement:
+                        if (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
+                            _submit_pending_run()
+
+                    if perc.state != GameState.SETTLEMENT:
+                        settlement_ready_t = None
+
+                    # Batch max-runs completion gate (works across ready, timeout, early-restart, --no-save-runs)
+                    if (
+                        bcfg.auto_restart
+                        and bcfg.max_runs > 0
+                        and completed_runs >= bcfg.max_runs
+                        and not pending_settlement
+                    ):
+                        print(f"[批量完成] 已完成 {completed_runs}/{bcfg.max_runs} 局，自动停止。")
                         self._hk.stop_event.set()
                         break
 
-                elapsed = time.perf_counter() - tick_t0
-                remain = period - elapsed
-                if remain > 0.0:
-                    self._hk.stop_event.wait(remain)
+                    # Safe auto-restart click on ready SETTLEMENT screen
+                    if (
+                        bcfg.auto_restart
+                        and perc.state == GameState.SETTLEMENT
+                        and not pending_settlement
+                    ):
+                        if is_settlement_ready(canvas, vcfg):
+                            if settlement_ready_t is None:
+                                settlement_ready_t = now_t
+                            elif (
+                                (now_t - settlement_ready_t) >= bcfg.restart_delay_s
+                                and (now_t - last_restart_click_t) >= bcfg.restart_retry_s
+                            ):
+                                fresh_win = self._window_provider.find_window()
+                                cached_win = fresh_win
+                                last_win_query = now_t
+                                self._active_hwnd_box[0] = fresh_win.hwnd if fresh_win is not None else 0
+                                last_restart_click_t = now_t
+                                if (
+                                    fresh_win is not None
+                                    and not fresh_win.minimized
+                                    and fresh_win.client_rect_screen.width > 0
+                                    and fresh_win.client_rect_screen.height > 0
+                                    and self._window_provider.is_foreground(fresh_win.hwnd)
+                                ):
+                                    dx = restart_rng.uniform(-18.0, 18.0) if bcfg.enable_human_jitter else 0.0
+                                    dy = restart_rng.uniform(-6.0, 6.0) if bcfg.enable_human_jitter else 0.0
+                                    cx, cy = norm_to_client(
+                                        715.0 + dx,
+                                        633.0 + dy,
+                                        fresh_win.client_rect_screen.width,
+                                        fresh_win.client_rect_screen.height,
+                                        self._cfg.capture.out_w,
+                                        self._cfg.capture.out_h,
+                                    )
+                                    sx = fresh_win.client_rect_screen.left + int(round(cx))
+                                    sy = fresh_win.client_rect_screen.top + int(round(cy))
+                                    if self._ctrl.click_screen(sx, sy, hold_s=0.055):
+                                        print(f"[自动重开] 点击重新开始 (已完成第 {completed_runs} 局)")
+
+                    if self._debug_window:
+                        vis = draw_perception_overlay(canvas, perc, vcfg)
+                        cv2.putText(
+                            vis,
+                            f"BOT: {dec.state} ({dec.reason}) vx={ts.vx_px_s:.0f} down={int(dec.desired_space_down)}",
+                            (926, 365),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.48,
+                            (80, 220, 255),
+                            1,
+                            cv2.LINE_AA,
+                        )
+                        cv2.imshow(win_name, vis)
+                        if cv2.waitKey(1) in (ord("q"), ord("Q"), 27):
+                            self._hk.stop_event.set()
+                            break
+
+                    elapsed = time.perf_counter() - tick_t0
+                    remain = period - elapsed
+                    if remain > 0.0:
+                        self._hk.stop_event.wait(remain)
         except KeyboardInterrupt:
             print("\n[中断] 收到 Ctrl+C，正在释放所有按键...")
             return 130

@@ -104,10 +104,12 @@ class BotPolicy:
             self.reset()
             return ActionDecision(False, "IDLE", "transition_wait")
 
-        eff_grapple_max = min(
+        base_grapple_max = min(
             max(cfg.grapple_max_dist_px, 345.0),
             cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
         )
+        fall_lead_px = max(0.0, ts.vy_px_s - 400.0) * cfg.grapple_vy_lead_s
+        air_grapple_max = min(max(base_grapple_max, 335.0), base_grapple_max + fall_lead_px)
 
         # 1. Active jump tap hold
         if self._state == "JUMP_TAP":
@@ -130,15 +132,21 @@ class BotPolicy:
             hit_max = hold_elapsed >= cfg.grapple_max_hold_s
             hit_uncond_cap = hold_elapsed >= (target_hold_s + 0.15)
             hit_target_safe = hold_elapsed >= target_hold_s and safe_below
+            has_high_collectible_ahead = any(
+                c.bbox.cy < 380.0 and 0.0 <= (c.bbox.cx - self._ref_x) <= 160.0
+                for c in p.collectibles
+            )
             hit_ceiling_safe = (
-                hold_elapsed >= cfg.grapple_min_hold_s
+                hold_elapsed >= max(cfg.grapple_min_hold_s, 0.45)
                 and ts.eff_feet_y is not None
                 and ts.eff_feet_y < cfg.grapple_ceiling_y
                 and safe_below
+                and not has_high_collectible_ahead
             )
-            handoff_hi = eff_grapple_max + ts.vx_px_s * cfg.grapple_release_cooldown_s
+            handoff_hi = base_grapple_max + ts.vx_px_s * cfg.grapple_release_cooldown_s
+            chain_min_hold_s = min(target_hold_s, max(cfg.grapple_min_hold_s, 360.0 / ts.vx_px_s))
             hit_chain_handoff = (
-                hold_elapsed >= target_hold_s
+                hold_elapsed >= chain_min_hold_s
                 and any(cfg.grapple_min_dist_px <= ch.dist_px <= handoff_hi for ch in ts.valid_chandeliers)
                 and not any(0.0 <= ch.dist_px < cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
             )
@@ -149,10 +157,12 @@ class BotPolicy:
                 return ActionDecision(False, "AIRBORNE", "grapple_release")
             return ActionDecision(True, "GRAPPLING", "grapple_hold")
 
-        # 3. Landed transition
+        # 3. Landed transition (keep AIRBORNE when directly over a laser)
+        over_laser = self._has_laser_in(p, -30.0, 50.0)
         if (
             self._state == "AIRBORNE"
             and ts.grounded
+            and not over_laser
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
             self._state = "IDLE"
@@ -170,13 +180,17 @@ class BotPolicy:
             )
             if height_ok:
                 lo_ch = cfg.grapple_min_dist_px + dj
-                hi_ch = eff_grapple_max + dj
+                hi_ch = air_grapple_max + dj
                 has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
                 if has_target_ch:
                     worth = (
                         p.is_rush
                         or self._has_laser_in(p, -50.0, 280.0)
                         or self._has_cliff_in(p, -50.0, 280.0)
+                        or any(
+                            c.kind in ("blueprint", "chocolate") and (c.bbox.cx - self._ref_x) >= -20.0
+                            for c in p.collectibles
+                        )
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
                     if worth:
@@ -185,9 +199,10 @@ class BotPolicy:
                         self._latched_hold_jitter_s = self._sample_hold_jitter()
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
 
-        # 5. Ground / edge jump check
+        # 5. Ground / edge jump check (never override AIRBORNE over a laser)
         if (
             (self._state == "IDLE" or ts.grounded)
+            and not (self._state == "AIRBORNE" and over_laser)
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
             obs_trigger = _clamp(
@@ -207,7 +222,7 @@ class BotPolicy:
                 if any(
                     (cfg.grapple_min_dist_px + ch_lead + dj)
                     <= ch.dist_px
-                    <= (eff_grapple_max + ch_lead + dj)
+                    <= (base_grapple_max + ch_lead + dj)
                     for ch in ts.valid_chandeliers
                 ):
                     reason = "jump_rush_chandelier"
@@ -228,16 +243,17 @@ class BotPolicy:
                 any(
                     (cfg.grapple_min_dist_px + ch_lead + dj)
                     <= ch.dist_px
-                    <= (eff_grapple_max + ch_lead + dj)
+                    <= (base_grapple_max + ch_lead + dj)
                     for ch in ts.valid_chandeliers
                 )
                 and (self._has_laser_in(p, 0.0, 380.0) or self._has_cliff_in(p, 0.0, 380.0))
                 and not self._has_obstacle_in(p, -10.0, 60.0)
             ):
                 reason = "jump_for_chandelier"
-            elif cfg.jump_for_pickups:
+
+            if reason is None and not p.is_rush and cfg.jump_for_pickups:
                 has_safe_pickup = any(
-                    c.kind in ("shield", "magnet", "chocolate")
+                    c.kind in ("shield", "magnet", "chocolate", "blueprint")
                     and c.bbox.cy < cfg.pickup_max_cy
                     and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= cfg.pickup_max_px
                     for c in p.collectibles
@@ -248,6 +264,22 @@ class BotPolicy:
                     and not self._has_cliff_in(p, 0.0, cfg.pickup_clear_ahead_px)
                 ):
                     reason = "jump_pickup"
+
+            if reason is None and not p.is_rush and cfg.jump_for_safe_coins and p.has_ground_under_player:
+                elev_coins = sum(
+                    1
+                    for c in p.collectibles
+                    if c.kind in ("gold_coin", "silver_coin")
+                    and c.bbox.cy < 485.0
+                    and 50.0 <= (c.bbox.cx - self._ref_x) <= 155.0
+                )
+                if (
+                    elev_coins >= 2
+                    and not self._has_obstacle_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
+                    and not self._has_cliff_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
+                    and not any(150.0 <= ch.dist_px <= 440.0 for ch in ts.valid_chandeliers)
+                ):
+                    reason = "jump_safe_coins"
 
             if reason is not None:
                 tap_dur = self._sample_tap_duration()

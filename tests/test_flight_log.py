@@ -8,9 +8,11 @@ import numpy as np
 
 from coinrush.bot.flight_log import (
     FlightRecorder,
+    RecordedEvent,
     TraceEntry,
     classify_death,
     save_run_artifacts,
+    summarize_runs,
 )
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.tracker import TrackedState
@@ -99,11 +101,11 @@ def test_classify_death_all_causes_and_ignores_game_over_pending() -> None:
     assert classify_death(e_sharp) == "hit_obstacle_hp_zero"
     assert classify_death([]) == "unknown"
 
-    # 7. FlightRecorder caps maxlen at 200
+    # 7. FlightRecorder caps maxlen at 260
     rec_capped = FlightRecorder(maxlen=500)
-    for i in range(210):
+    for i in range(270):
         rec_capped.append(_entry(float(i)))
-    assert len(rec_capped) == 200
+    assert len(rec_capped) == 260
 
 
 def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path) -> None:
@@ -161,3 +163,66 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     assert rows[0]["total_score"] == "120520"
     assert rows[1]["run_dir"] == ""
     assert rows[1]["total_score"] == "5000"
+
+
+def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> None:
+    assert summarize_runs(tmp_path)["count"] == 0
+
+    vcfg = VisionConfig()
+    ev_entries = [_entry(10.0), _entry(10.02, hp=0.62)]
+    events = [RecordedEvent(kind="damage_hit", run_t=10.0, detail={"delta": 0.18}, entries=ev_entries)]
+    stats1 = {
+        "duration_s": 50.0,
+        "frames": 2,
+        "jumps": 5,
+        "grapples": 2,
+        "damage_hits": 1,
+        "grapple_whiffs": 0,
+        "rush_entries": 1,
+        "max_vx": 700.0,
+        "avg_grab_ms": 4.0,
+        "avg_infer_ms": 2.0,
+    }
+    rd1 = save_run_artifacts(
+        out_root=tmp_path,
+        entries=ev_entries,
+        settlement_canvas=None,
+        vision_cfg=vcfg,
+        settlement=SettlementResult(800, 900, 98000, ()),
+        death_cause="hp_drained",
+        run_stats=stats1,
+        save_clip=True,
+        save_csv=True,
+        events=events,
+    )
+    assert rd1 is not None
+    ev_dir = rd1 / "events" / "00-damage_hit"
+    assert (ev_dir / "meta.json").is_file()
+    ev_sess = load_session(ev_dir)
+    assert len(ev_sess.frames) == 2
+
+    # Second run without event keys in meta.json + blank score in CSV
+    save_run_artifacts(
+        out_root=tmp_path,
+        entries=[],
+        settlement_canvas=None,
+        vision_cfg=vcfg,
+        settlement=SettlementResult(400, None, None, ()),
+        death_cause="fell_in_cliff",
+        run_stats={"duration_s": 20.0, "frames": 1},
+        save_clip=False,
+        save_csv=True,
+    )
+
+    rep_all = summarize_runs(tmp_path)
+    assert rep_all["count"] == 2
+    assert rep_all["avg_distance_m"] == 600.0
+    assert rep_all["avg_total_score"] == 98000.0
+    assert rep_all["hp_drained_count"] == 1
+    assert rep_all["event_runs"] == 1
+    assert rep_all["total_damage_hits"] == 1
+    assert rep_all["total_rush_entries"] == 1
+
+    rep_last1 = summarize_runs(tmp_path, last_n=1)
+    assert rep_last1["count"] == 1
+    assert rep_last1["avg_distance_m"] == 400.0
