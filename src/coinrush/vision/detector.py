@@ -97,15 +97,22 @@ class VisionDetector:
         # 2. Single HSV conversion of the 544x720 playfield (reused for SETTLEMENT + PLAYING)
         pf_hsv = cv2.cvtColor(pf_bgr, cv2.COLOR_BGR2HSV)
 
-        # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner)
+        # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner,
+        #    or high pure-white coverage >= max(0.45, threshold) during card slide-in)
         sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
         settle_roi_hsv = pf_hsv[150:620, sx1:sx2]
         bx1, bx2 = _clamp_span(545 - ox, 735 - ox, pf_w)
         banner_bgr = pf_bgr[68:108, bx1:bx2]
-        if settle_roi_hsv.size > 0 and banner_bgr.size > 0:
+        if settle_roi_hsv.size > 0:
             white_frac = float(((settle_roi_hsv[:, :, 1] <= 40) & (settle_roi_hsv[:, :, 2] >= 215)).mean())
-            banner_dark = float((cv2.cvtColor(banner_bgr, cv2.COLOR_BGR2GRAY) < 40).mean())
-            if white_frac > cfg.settlement_white_frac and banner_dark >= 0.45:
+            banner_dark = (
+                float((cv2.cvtColor(banner_bgr, cv2.COLOR_BGR2GRAY) < 40).mean())
+                if banner_bgr.size > 0
+                else 0.0
+            )
+            if (white_frac > cfg.settlement_white_frac and banner_dark >= 0.45) or (
+                white_frac >= max(0.45, cfg.settlement_white_frac)
+            ):
                 return self._short_circuit(GameState.SETTLEMENT, None, t0)
 
         # 4. Top HUD presence check (yellow distance banner OR orange pause button)

@@ -279,6 +279,6 @@ class Capture:
         dst_w = dx2 - dx1
         dst_h = dy2 - dy1
         if bgr.shape[1] != dst_w or bgr.shape[0] != dst_h:
-            bgr = cv2.resize(bgr, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+            bgr = cv2.resize(bgr, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
         canvas[dy1:dy2, dx1:dx2] = bgr
         return canvas

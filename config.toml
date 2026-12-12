@@ -61,7 +61,7 @@ enable_provisional_pickups = false
 
 # 局内非阻塞自动决策状态机参数 (run / bot-eval)
 [bot]
-target_fps = 45
+target_fps = 60
 default_vx_px_s = 560.0
 min_vx_px_s = 420.0
 max_vx_px_s = 950.0
@@ -70,15 +70,15 @@ grounded_y_min = 495.0
 obs_jump_ttc_s = 0.27
 obs_jump_min_px = 105.0
 obs_jump_max_px = 230.0
-cliff_jump_ttc_s = 0.18
+cliff_jump_ttc_s = 0.14
 cliff_jump_min_px = 65.0
-cliff_jump_max_px = 150.0
+cliff_jump_max_px = 105.0
 jump_cooldown_s = 0.22
 grapple_after_jump_min_s = 0.055
 grapple_release_cooldown_s = 0.15
 grapple_approach_lead_s = 0.16
 grapple_min_dist_px = 165.0
-grapple_max_dist_px = 250.0
+grapple_max_dist_px = 258.0
 grapple_vx_lead_s = 0.0
 grapple_min_player_y = 295.0
 grapple_max_player_y = 505.0
@@ -101,3 +101,9 @@ pickup_clear_ahead_px = 340.0
 save_run_logs = true
 save_death_clip = true
 clip_seconds = 3.5
+auto_restart = false
+max_runs = 0
+restart_delay_s = 1.1
+restart_retry_s = 2.5
+save_event_clips = true
+max_events_per_run = 8

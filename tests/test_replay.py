@@ -97,7 +97,16 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
     parser = build_parser()
     actions = {a.dest: a for a in parser._actions}
     sub_choices = actions["command"].choices
-    assert set(sub_choices.keys()) == {"probe", "input-test", "record", "replay", "vision-eval", "bot-eval", "run"}
+    assert set(sub_choices.keys()) == {
+        "probe",
+        "input-test",
+        "record",
+        "replay",
+        "vision-eval",
+        "bot-eval",
+        "run",
+        "run-report",
+    }
     assert cli_main(["replay", "recordings/missing", "--speed", "0"]) == 2
 
 

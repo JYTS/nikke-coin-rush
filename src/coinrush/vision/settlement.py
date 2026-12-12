@@ -33,6 +33,8 @@ _CONFUSABLE_DIGITS = str.maketrans(
         "Z": "2",
         "z": "2",
         "G": "6",
+        "Y": "4",
+        "y": "4",
     }
 )
 
@@ -156,14 +158,33 @@ def _clean_white_on_black(roi_bgr: np.ndarray) -> np.ndarray:
     return cv2.copyMakeBorder(bw, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
 
 
-def _clean_yellow_score(roi_bgr: np.ndarray) -> np.ndarray:
+def _clean_yellow_score(
+    roi_bgr: np.ndarray,
+    fx: float = 2.4,
+    fy: float = 3.2,
+    shear: float = 0.0,
+    dilate_k: int = 0,
+) -> np.ndarray:
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
     yel = cv2.inRange(hsv, (14, 90, 150), (40, 255, 255))
-    up = cv2.resize(yel, None, fx=2.4, fy=3.2, interpolation=cv2.INTER_CUBIC)
-    _, bw = cv2.threshold(up, 110, 255, cv2.THRESH_BINARY_INV)
-    col_has_ink = np.where((bw < 128).any(axis=0))[0]
-    if col_has_ink.size > 0:
-        bw = bw[:, max(0, int(col_has_ink[0]) - 8) : min(bw.shape[1], int(col_has_ink[-1]) + 10)]
+    cols = np.where(yel.any(axis=0))[0]
+    if cols.size == 0:
+        return np.full((80, 220), 255, dtype=np.uint8)
+    sub = yel[:, max(0, int(cols[0]) - 3) : min(roi_bgr.shape[1], int(cols[-1]) + 4)]
+    up = cv2.resize(sub, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
+    _, bin_y = cv2.threshold(up, 110, 255, cv2.THRESH_BINARY)
+    if shear != 0.0:
+        h, w = bin_y.shape
+        pad_x = int(abs(shear) * h) + 10
+        mat = np.float32([[1.0, shear, pad_x], [0.0, 1.0, 0.0]])
+        bin_y = cv2.warpAffine(bin_y, mat, (w + 2 * pad_x, h), flags=cv2.INTER_LINEAR, borderValue=0)
+        _, bin_y = cv2.threshold(bin_y, 100, 255, cv2.THRESH_BINARY)
+    if dilate_k > 0:
+        bin_y = cv2.dilate(bin_y, np.ones((dilate_k, dilate_k), np.uint8), iterations=1)
+    dcols = np.where(bin_y.any(axis=0))[0]
+    if dcols.size > 0:
+        bin_y = bin_y[:, max(0, int(dcols[0]) - 8) : min(bin_y.shape[1], int(dcols[-1]) + 10)]
+    bw = 255 - bin_y
     prefix = np.full((bw.shape[0], 220), 255, dtype=np.uint8)
     cv2.putText(prefix, "SCORE", (10, bw.shape[0] - 18), cv2.FONT_HERSHEY_SIMPLEX, 2.0, 0, 5, cv2.LINE_AA)
     line = np.hstack([prefix, bw])
@@ -171,19 +192,23 @@ def _clean_yellow_score(roi_bgr: np.ndarray) -> np.ndarray:
 
 
 def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
-    """Crop, binarize, and stack DISTANCE / COIN POINT / TOTAL SCORE ROIs."""
+    """Crop, binarize, and stack DISTANCE / COIN POINT / 3-view TOTAL SCORE ROIs."""
     _validate_frame(frame_bgr)
     c_dist = _clean_white_on_black(frame_bgr[395:424, 710:770])
     c_coin = _clean_white_on_black(frame_bgr[428:458, 710:790])
-    c_score = _clean_yellow_score(frame_bgr[493:523, 550:722])
-    max_w = max(c_dist.shape[1], c_coin.shape[1], c_score.shape[1])
+    roi_s = frame_bgr[493:523, 540:725]
+    s1 = _clean_yellow_score(roi_s, fx=2.4, fy=3.2, shear=0.0, dilate_k=0)
+    s2 = _clean_yellow_score(roi_s, fx=3.0, fy=3.0, shear=-0.22, dilate_k=2)
+    s3 = _clean_yellow_score(roi_s, fx=2.4, fy=3.2, shear=-0.16, dilate_k=0)
+    rows = (c_dist, c_coin, s1, s2, s3)
+    max_w = max(r.shape[1] for r in rows)
 
     def _pad_w(img: np.ndarray) -> np.ndarray:
         if img.shape[1] >= max_w:
             return img
         return cv2.copyMakeBorder(img, 0, 0, 0, max_w - img.shape[1], cv2.BORDER_CONSTANT, value=255)
 
-    return np.vstack([_pad_w(c_dist), _pad_w(c_coin), _pad_w(c_score)])
+    return np.vstack([_pad_w(r) for r in rows])
 
 
 def _extract_digits(tail: str) -> int | None:
@@ -199,6 +224,7 @@ def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
     distance_m: int | None = None
     coin_point: int | None = None
     total_score: int | None = None
+    score_candidates: list[int] = []
     unanchored: list[str] = []
 
     for raw in lines:
@@ -213,8 +239,8 @@ def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
                 distance_m = val
             elif key == "COIN" and coin_point is None:
                 coin_point = val
-            elif key == "SCORE" and total_score is None:
-                total_score = val
+            elif key == "SCORE" and val is not None:
+                score_candidates.append(val)
         else:
             head = re.split(r"[米mM]", s, maxsplit=1)[0]
             if any(ch.isdigit() for ch in head):
@@ -224,7 +250,13 @@ def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
         distance_m = _extract_digits(unanchored[0])
     if coin_point is None and len(unanchored) >= 2:
         coin_point = _extract_digits(unanchored[1])
-    if total_score is None and len(unanchored) >= 3:
+    if score_candidates:
+        if distance_m is not None and coin_point is not None:
+            est = distance_m * 100 + coin_point * 20
+            total_score = min(score_candidates, key=lambda v: abs(v - est))
+        else:
+            total_score = score_candidates[0]
+    elif total_score is None and len(unanchored) >= 3:
         total_score = _extract_digits(unanchored[2])
 
     return SettlementResult(

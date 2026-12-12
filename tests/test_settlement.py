@@ -84,6 +84,14 @@ def test_parse_ocr_lines_unanchored_positional_and_winrt_error_paths(
     res3 = parse_ocr_lines(["397", "442", "47870"])
     assert (res3.distance_m, res3.coin_point, res3.total_score) == (397, 442, 47870)
 
+    # Multi-view SCORE disambiguation + 'Y' -> '4' mapping + empty 'SCORE ' guard
+    res_mv = parse_ocr_lines(["402", "451", "SCORE ", "SCORE 98915", "SCORE H8Y15"])
+    assert (res_mv.distance_m, res_mv.coin_point, res_mv.total_score) == (402, 451, 48415)
+
+    # Fallback to first valid SCORE candidate when distance/coin are missing
+    res_fb = parse_ocr_lines(["SCORE 12345", "SCORE 67890"])
+    assert res_fb.total_score == 12345
+
     backend = WinRtOcrBackend(timeout_s=0.5)
 
     def _raise_timeout(*_args, **_kwargs):

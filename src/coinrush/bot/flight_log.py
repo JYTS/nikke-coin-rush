@@ -35,11 +35,19 @@ class TraceEntry:
     grab_ms: float = 0.0
 
 
+@dataclass
+class RecordedEvent:
+    kind: str
+    run_t: float
+    detail: dict
+    entries: list[TraceEntry]
+
+
 class FlightRecorder:
     """Bounded ring buffer holding the last few seconds of playfield frames and bot trace."""
 
     def __init__(self, maxlen: int) -> None:
-        self._buf: deque[TraceEntry] = deque(maxlen=max(1, min(200, int(maxlen))))
+        self._buf: deque[TraceEntry] = deque(maxlen=max(1, min(260, int(maxlen))))
 
     def append(self, entry: TraceEntry) -> None:
         self._buf.append(entry)
@@ -116,6 +124,88 @@ def _create_unique_run_dir(runs_root: Path) -> Path:
             suffix += 1
 
 
+def _write_clip_bundle(
+    clip_dir: Path,
+    entries: Sequence[TraceEntry],
+    vision_cfg: VisionConfig,
+) -> None:
+    """Write replay-compatible frames/, frames.csv, inputs.csv, and bot_trace.csv into ``clip_dir``."""
+    frames_dir = clip_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    x1, x2 = vision_cfg.playfield_x1, vision_cfg.playfield_x2
+    canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
+    t0 = entries[0].t if entries else 0.0
+
+    with (
+        (clip_dir / "frames.csv").open("w", encoding="utf-8", newline="") as f_fp,
+        (clip_dir / "inputs.csv").open("w", encoding="utf-8", newline="") as i_fp,
+        (clip_dir / "bot_trace.csv").open("w", encoding="utf-8", newline="") as b_fp,
+    ):
+        fw = csv.writer(f_fp)
+        iw = csv.writer(i_fp)
+        bw = csv.writer(b_fp)
+        fw.writerow(["idx", "t", "grab_ms", "filename", "foreground", "client_w", "client_h", "skipped"])
+        iw.writerow(["t", "device", "key", "event", "injected"])
+        bw.writerow(
+            [
+                "idx",
+                "t",
+                "game_state",
+                "vx",
+                "eff_y",
+                "grounded",
+                "has_ground",
+                "bot_state",
+                "reason",
+                "space_down",
+                "hp_ratio",
+                "next_cliff",
+                "obs_count",
+                "ch_count",
+            ]
+        )
+
+        prev_down = False
+        for idx, entry in enumerate(entries):
+            rel_t = max(0.0, entry.t - t0)
+            rel_name = f"frames/{idx:06d}.jpg"
+            canvas[:, x1:x2] = entry.pf_bgr
+            ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            if ok:
+                (clip_dir / rel_name).write_bytes(buf.tobytes())
+                fw.writerow([idx, f"{rel_t:.6f}", f"{entry.grab_ms:.2f}", rel_name, 1, 1280, 720, ""])
+            else:
+                fw.writerow([idx, f"{rel_t:.6f}", f"{entry.grab_ms:.2f}", "", 1, 1280, 720, "encode_failed"])
+
+            if idx == 0 and entry.space_down:
+                iw.writerow([f"{rel_t:.6f}", "keyboard", "space", "down", 1])
+            elif entry.space_down != prev_down:
+                ev_name = "down" if entry.space_down else "up"
+                iw.writerow([f"{rel_t:.6f}", "keyboard", "space", ev_name, 1])
+            prev_down = entry.space_down
+
+            p = entry.perception
+            bw.writerow(
+                [
+                    idx,
+                    f"{rel_t:.6f}",
+                    p.state.value,
+                    f"{entry.ts.vx_px_s:.1f}",
+                    f"{entry.ts.eff_feet_y:.1f}" if entry.ts.eff_feet_y is not None else "",
+                    int(entry.ts.grounded),
+                    int(p.has_ground_under_player),
+                    entry.decision.state,
+                    entry.decision.reason,
+                    int(entry.space_down),
+                    f"{p.hp_ratio:.4f}" if p.hp_ratio is not None else "",
+                    f"{p.next_cliff_dist_px:.1f}" if p.next_cliff_dist_px is not None else "",
+                    len(p.obstacles),
+                    len(entry.ts.valid_chandeliers),
+                ]
+            )
+
+
 def save_run_artifacts(
     out_root: Path,
     entries: Sequence[TraceEntry],
@@ -126,87 +216,41 @@ def save_run_artifacts(
     run_stats: dict,
     save_clip: bool = True,
     save_csv: bool = True,
+    events: Sequence[RecordedEvent] = (),
 ) -> Path | None:
-    """Save replayable pre-death clip + bot_trace.csv and/or append a row to ``runs.csv``."""
+    """Save replayable pre-death clip, event clips, and/or append a row to ``runs.csv``."""
     out_root = Path(out_root)
     run_dir: Path | None = None
 
     if save_clip:
         run_dir = _create_unique_run_dir(out_root / "runs")
-        frames_dir = run_dir / "frames"
-        frames_dir.mkdir(parents=True, exist_ok=True)
+        _write_clip_bundle(run_dir, entries, vision_cfg)
 
-        x1, x2 = vision_cfg.playfield_x1, vision_cfg.playfield_x2
-        canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
-        t0 = entries[0].t if entries else 0.0
-
-        with (
-            (run_dir / "frames.csv").open("w", encoding="utf-8", newline="") as f_fp,
-            (run_dir / "inputs.csv").open("w", encoding="utf-8", newline="") as i_fp,
-            (run_dir / "bot_trace.csv").open("w", encoding="utf-8", newline="") as b_fp,
-        ):
-            fw = csv.writer(f_fp)
-            iw = csv.writer(i_fp)
-            bw = csv.writer(b_fp)
-            fw.writerow(["idx", "t", "grab_ms", "filename", "foreground", "client_w", "client_h", "skipped"])
-            iw.writerow(["t", "device", "key", "event", "injected"])
-            bw.writerow(
-                [
-                    "idx",
-                    "t",
-                    "game_state",
-                    "vx",
-                    "eff_y",
-                    "grounded",
-                    "has_ground",
-                    "bot_state",
-                    "reason",
-                    "space_down",
-                    "hp_ratio",
-                    "next_cliff",
-                    "obs_count",
-                    "ch_count",
-                ]
+        event_summaries: list[dict] = []
+        for i, ev in enumerate(events):
+            ev_rel = f"events/{i:02d}-{ev.kind}"
+            ev_dir = run_dir / ev_rel
+            _write_clip_bundle(ev_dir, ev.entries, vision_cfg)
+            ev_meta = {
+                "app_version": __version__,
+                "out_size": [1280, 720],
+                "normalized": True,
+                "event_kind": ev.kind,
+                "run_t": round(float(ev.run_t), 3),
+                "detail": ev.detail,
+            }
+            (ev_dir / "meta.json").write_text(
+                json.dumps(ev_meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
             )
-
-            prev_down = False
-            for idx, entry in enumerate(entries):
-                rel_t = max(0.0, entry.t - t0)
-                rel_name = f"frames/{idx:06d}.jpg"
-                canvas[:, x1:x2] = entry.pf_bgr
-                ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-                if ok:
-                    (run_dir / rel_name).write_bytes(buf.tobytes())
-                    fw.writerow([idx, f"{rel_t:.6f}", f"{entry.grab_ms:.2f}", rel_name, 1, 1280, 720, ""])
-                else:
-                    fw.writerow([idx, f"{rel_t:.6f}", f"{entry.grab_ms:.2f}", "", 1, 1280, 720, "encode_failed"])
-
-                if idx == 0 and entry.space_down:
-                    iw.writerow([f"{rel_t:.6f}", "keyboard", "space", "down", 1])
-                elif entry.space_down != prev_down:
-                    ev_name = "down" if entry.space_down else "up"
-                    iw.writerow([f"{rel_t:.6f}", "keyboard", "space", ev_name, 1])
-                prev_down = entry.space_down
-
-                p = entry.perception
-                bw.writerow(
-                    [
-                        idx,
-                        f"{rel_t:.6f}",
-                        p.state.value,
-                        f"{entry.ts.vx_px_s:.1f}",
-                        f"{entry.ts.eff_feet_y:.1f}" if entry.ts.eff_feet_y is not None else "",
-                        int(entry.ts.grounded),
-                        int(p.has_ground_under_player),
-                        entry.decision.state,
-                        entry.decision.reason,
-                        int(entry.space_down),
-                        f"{p.hp_ratio:.4f}" if p.hp_ratio is not None else "",
-                        f"{p.next_cliff_dist_px:.1f}" if p.next_cliff_dist_px is not None else "",
-                        len(p.obstacles),
-                        len(entry.ts.valid_chandeliers),
-                    ]
-                )
+            event_summaries.append(
+                {
+                    "kind": ev.kind,
+                    "run_t": round(float(ev.run_t), 3),
+                    "dir": ev_rel,
+                    "detail": ev.detail,
+                }
+            )
 
         if settlement_canvas is not None:
             ok_s, buf_s = cv2.imencode(".png", settlement_canvas)
@@ -225,6 +269,7 @@ def save_run_artifacts(
                 "raw_lines": list(settlement.raw_lines),
             },
             "run_stats": run_stats,
+            "events": event_summaries,
         }
         (run_dir / "meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2),
@@ -280,3 +325,86 @@ def save_run_artifacts(
             )
 
     return run_dir
+
+
+def _opt_int(val: str | None) -> int | None:
+    if val is None:
+        return None
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def summarize_runs(out_root: Path, last_n: int | None = None) -> dict:
+    """Aggregate ``runs.csv`` and per-run ``meta.json`` telemetry for batch diagnostics."""
+    out_root = Path(out_root)
+    csv_path = out_root / "runs.csv"
+    if not csv_path.is_file():
+        return {"count": 0}
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fp:
+        rows = list(csv.DictReader(fp))
+    if not rows:
+        return {"count": 0}
+
+    if last_n is not None and last_n > 0:
+        rows = rows[-last_n:]
+
+    dists = [v for r in rows if (v := _opt_int(r.get("distance_m"))) is not None]
+    coins = [v for r in rows if (v := _opt_int(r.get("coin_point"))) is not None]
+    scores = [v for r in rows if (v := _opt_int(r.get("total_score"))) is not None]
+
+    death_causes: dict[str, int] = {}
+    for r in rows:
+        cause = (r.get("death_cause") or "unknown").strip() or "unknown"
+        death_causes[cause] = death_causes.get(cause, 0) + 1
+
+    event_runs = 0
+    total_dmg = 0
+    total_whiffs = 0
+    total_rush = 0
+    for r in rows:
+        rel_dir = (r.get("run_dir") or "").strip()
+        if not rel_dir:
+            continue
+        meta_path = out_root / rel_dir / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        rstats = meta.get("run_stats")
+        if isinstance(rstats, dict) and "damage_hits" in rstats:
+            event_runs += 1
+            total_dmg += int(rstats.get("damage_hits", 0) or 0)
+            total_whiffs += int(rstats.get("grapple_whiffs", 0) or 0)
+            total_rush += int(rstats.get("rush_entries", 0) or 0)
+
+    count = len(rows)
+    hp_drained = death_causes.get("hp_drained", 0)
+    return {
+        "count": count,
+        "dists_count": len(dists),
+        "avg_distance_m": (sum(dists) / len(dists)) if dists else None,
+        "max_distance_m": max(dists) if dists else None,
+        "min_distance_m": min(dists) if dists else None,
+        "avg_coin_point": (sum(coins) / len(coins)) if coins else None,
+        "scores_count": len(scores),
+        "avg_total_score": (sum(scores) / len(scores)) if scores else None,
+        "max_total_score": max(scores) if scores else None,
+        "hp_drained_count": hp_drained,
+        "hp_drained_rate": hp_drained / count,
+        "death_causes": death_causes,
+        "event_runs": event_runs,
+        "total_damage_hits": total_dmg,
+        "avg_damage_hits": (total_dmg / event_runs) if event_runs else None,
+        "total_grapple_whiffs": total_whiffs,
+        "avg_grapple_whiffs": (total_whiffs / event_runs) if event_runs else None,
+        "total_rush_entries": total_rush,
+        "avg_rush_entries": (total_rush / event_runs) if event_runs else None,
+    }

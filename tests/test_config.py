@@ -139,3 +139,30 @@ def test_bot_config_toml_load_and_validation(tmp_path: Path) -> None:
     bad_lead_nan.bot.grapple_vx_lead_s = float("nan")
     with pytest.raises(ValueError, match="finite"):
         validate_config(bad_lead_nan)
+
+    # C10 auto_restart and event blackbox fields
+    c10_path = tmp_path / "c10.toml"
+    c10_path.write_text(
+        "[bot]\nauto_restart = true\nmax_runs = 10\nrestart_delay_s = 1.5\n"
+        "restart_retry_s = 3.0\nsave_event_clips = false\nmax_events_per_run = 4\n",
+        encoding="utf-8",
+    )
+    c10 = load_config(c10_path)
+    assert c10.bot.auto_restart is True
+    assert c10.bot.max_runs == 10
+    assert c10.bot.restart_delay_s == pytest.approx(1.5)
+    assert c10.bot.restart_retry_s == pytest.approx(3.0)
+    assert c10.bot.save_event_clips is False
+    assert c10.bot.max_events_per_run == 4
+
+    for field_name, bad_val in [
+        ("max_runs", -1),
+        ("max_events_per_run", -2),
+        ("restart_delay_s", 0.1),
+        ("restart_retry_s", 0.4),
+        ("restart_delay_s", float("nan")),
+    ]:
+        bad_c10 = AppConfig()
+        setattr(bad_c10.bot, field_name, bad_val)
+        with pytest.raises(ValueError):
+            validate_config(bad_c10)

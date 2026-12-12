@@ -203,6 +203,8 @@ def validate_config(cfg: AppConfig) -> None:
         ("pickup_max_cy", b.pickup_max_cy),
         ("pickup_clear_ahead_px", b.pickup_clear_ahead_px),
         ("clip_seconds", b.clip_seconds),
+        ("restart_delay_s", b.restart_delay_s),
+        ("restart_retry_s", b.restart_retry_s),
     )
     for fname, fval in bot_floats:
         if not math.isfinite(fval):
@@ -239,6 +241,10 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot pickup bounds invalid")
     if b.clip_seconds <= 0:
         raise ValueError("bot.clip_seconds must be > 0")
+    if b.max_runs < 0 or b.max_events_per_run < 0:
+        raise ValueError("bot.max_runs and bot.max_events_per_run must be >= 0")
+    if b.restart_delay_s < 0.2 or b.restart_retry_s < 0.5:
+        raise ValueError("bot.restart_delay_s must be >= 0.2 and restart_retry_s >= 0.5")
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
@@ -378,6 +384,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         save_run_logs=bool(bot_raw.get("save_run_logs", bd.save_run_logs)),
         save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
         clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
+        auto_restart=bool(bot_raw.get("auto_restart", bd.auto_restart)),
+        max_runs=int(bot_raw.get("max_runs", bd.max_runs)),
+        restart_delay_s=float(bot_raw.get("restart_delay_s", bd.restart_delay_s)),
+        restart_retry_s=float(bot_raw.get("restart_retry_s", bd.restart_retry_s)),
+        save_event_clips=bool(bot_raw.get("save_event_clips", bd.save_event_clips)),
+        max_events_per_run=int(bot_raw.get("max_events_per_run", bd.max_events_per_run)),
     )
 
     cfg = AppConfig(

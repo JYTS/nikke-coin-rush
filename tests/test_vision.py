@@ -251,11 +251,17 @@ def test_orange_red_low_hp_and_non_black_settlement_banner_rejection() -> None:
         assert res.state == GameState.PLAYING
         assert res.hp_ratio == pytest.approx(frac, abs=0.02)
 
-    # White center panel WITHOUT black '训练结果' banner must NOT trigger SETTLEMENT
+    # Moderate white panel (~0.35) WITHOUT black '训练结果' banner must NOT trigger SETTLEMENT
     non_settle = _blank_frame()
-    cv2.rectangle(non_settle, (480, 150), (800, 620), (245, 245, 245), -1)
+    cv2.rectangle(non_settle, (480, 150), (800, 315), (245, 245, 245), -1)
     cv2.rectangle(non_settle, (545, 68), (735, 108), (200, 200, 200), -1)
     assert det.analyze(non_settle).state != GameState.SETTLEMENT
+
+    # High pure-white panel (>= 0.45) WITHOUT black banner (sliding-in settlement card) MUST trigger SETTLEMENT
+    sliding_settle = _blank_frame()
+    cv2.rectangle(sliding_settle, (480, 150), (800, 480), (245, 245, 245), -1)
+    cv2.rectangle(sliding_settle, (545, 68), (735, 108), (200, 200, 200), -1)
+    assert det.analyze(sliding_settle).state == GameState.SETTLEMENT
 
 
 def test_rush_mode_and_golden_transition_flash() -> None:

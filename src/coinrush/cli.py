@@ -15,6 +15,7 @@ from typing import Sequence
 import cv2
 
 from coinrush.bot.eval import evaluate_bot_session
+from coinrush.bot.flight_log import summarize_runs
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import PerceptionTracker
@@ -23,7 +24,7 @@ from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
 from coinrush.hotkeys import HotkeyListener
 from coinrush.humanizer import Humanizer
-from coinrush.input import KeyController, SendInputKeyBackend
+from coinrush.input import KeyController, SendInputKeyBackend, SendInputMouseBackend
 from coinrush.recorder import (
     PynputInputMonitor,
     RecordingSummary,
@@ -339,6 +340,8 @@ def cmd_run(
     debug_window: bool,
     no_jitter: bool,
     no_save_runs: bool = False,
+    auto_restart: bool = False,
+    max_runs: int | None = None,
 ) -> int:
     """Run live non-blocking auto-play bot with F8 start/pause and F9 stop."""
     if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
@@ -346,6 +349,9 @@ def cmd_run(
             "[错误] 自动跑图要求 capture.out_w=1280 且 capture.out_h=720。",
             file=sys.stderr,
         )
+        return 2
+    if max_runs is not None and max_runs < 0:
+        print("[错误] --max-runs 不能为负数。", file=sys.stderr)
         return 2
 
     backend = Win32WindowBackend()
@@ -363,10 +369,18 @@ def cmd_run(
     if no_jitter:
         bot_cfg = replace(bot_cfg, enable_human_jitter=False)
     if no_save_runs:
-        bot_cfg = replace(bot_cfg, save_run_logs=False, save_death_clip=False)
+        bot_cfg = replace(bot_cfg, save_run_logs=False, save_death_clip=False, save_event_clips=False)
+    if auto_restart:
+        bot_cfg = replace(bot_cfg, auto_restart=True)
+    if max_runs is not None:
+        bot_cfg = replace(bot_cfg, max_runs=max_runs)
+
     toggle_name = cfg.hotkeys.toggle.upper()
     stop_name = cfg.hotkeys.stop.upper()
     print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
+    if bot_cfg.auto_restart:
+        limit_s = f"{bot_cfg.max_runs} 局" if bot_cfg.max_runs > 0 else "不限局数"
+        print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，F8 暂停，F9 急停）。")
     print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
 
     active_hwnd_box = [target.hwnd]
@@ -374,6 +388,7 @@ def cmd_run(
         backend=SendInputKeyBackend(),
         is_foreground=lambda: active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0],
         humanizer=Humanizer(cfg.humanizer),
+        mouse_backend=SendInputMouseBackend(),
     )
     detector = VisionDetector(cfg.vision)
     tracker = PerceptionTracker(bot_cfg, cfg.vision)
@@ -395,6 +410,39 @@ def cmd_run(
             debug_window=debug_window,
         )
         return runner.run()
+
+
+def cmd_run_report(cfg: AppConfig, last_n: int | None = None) -> int:
+    """Print aggregate statistics from runs.csv and event metadata."""
+    if last_n is not None and last_n <= 0:
+        print("[错误] --last 必须大于 0。", file=sys.stderr)
+        return 2
+    summary = summarize_runs(Path(cfg.recording.dir), last_n=last_n)
+    if summary["count"] == 0:
+        print(f"暂无跑局记录：{Path(cfg.recording.dir) / 'runs.csv'}")
+        return 0
+    scope = f"最近 {summary['count']} 局" if last_n else f"全部 {summary['count']} 局"
+    avg_d = f"{summary['avg_distance_m']:.1f}m" if summary["avg_distance_m"] is not None else "-"
+    max_d = f"{summary['max_distance_m']}m" if summary["max_distance_m"] is not None else "-"
+    avg_s = f"{summary['avg_total_score']:.0f}" if summary["avg_total_score"] is not None else "-"
+    max_s = f"{summary['max_total_score']}" if summary["max_total_score"] is not None else "-"
+    avg_c = f"{summary['avg_coin_point']:.0f}" if summary["avg_coin_point"] is not None else "-"
+    print(f"=== 跑局汇总 ({scope}) ===")
+    print(
+        f"  距离: avg={avg_d} max={max_d} | 金币分 avg={avg_c} | 总分: avg={avg_s} max={max_s}"
+    )
+    print(
+        f"  自然耗血结束: {summary['hp_drained_count']}/{summary['count']} "
+        f"({summary['hp_drained_rate'] * 100:.1f}%) | 死因分布: {summary['death_causes']}"
+    )
+    if summary["event_runs"] > 0:
+        print(
+            f"  事件黑匣子 ({summary['event_runs']} 局含事件统计): "
+            f"中途受伤={summary['total_damage_hits']} (均 {summary['avg_damage_hits']:.2f}/局) | "
+            f"空钩={summary['total_grapple_whiffs']} (均 {summary['avg_grapple_whiffs']:.2f}/局) | "
+            f"进RUSH={summary['total_rush_entries']} (均 {summary['avg_rush_entries']:.2f}/局)"
+        )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -436,7 +484,12 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="启动实机自动跑图（F8 开始/暂停，F9 急停退出）")
     run_p.add_argument("--debug-window", action="store_true", help="显示实时识别与决策调试窗口（会略微降低帧率）")
     run_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
-    run_p.add_argument("--no-save-runs", action="store_true", help="关闭结算自动 OCR 汇总与死前复盘包保存")
+    run_p.add_argument("--no-save-runs", action="store_true", help="关闭结算自动 OCR 汇总与复盘包保存")
+    run_p.add_argument("--auto-restart", action="store_true", help="结算页自动点击“重新开始”连跑多局")
+    run_p.add_argument("--max-runs", type=int, default=None, help="配合 --auto-restart 使用，跑满 N 局后自动停止（0=不限）")
+
+    rep_p = sub.add_parser("run-report", help="汇总 runs.csv 与事件黑匣子失误统计")
+    rep_p.add_argument("--last", type=int, default=None, help="仅统计最近 N 局")
     return parser
 
 
@@ -468,7 +521,16 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "bot-eval":
         return cmd_bot_eval(cfg, args.session_dirs, args.seed, args.no_jitter)
     if args.command == "run":
-        return cmd_run(cfg, args.debug_window, args.no_jitter, args.no_save_runs)
+        return cmd_run(
+            cfg,
+            args.debug_window,
+            args.no_jitter,
+            args.no_save_runs,
+            args.auto_restart,
+            args.max_runs,
+        )
+    if args.command == "run-report":
+        return cmd_run_report(cfg, args.last)
 
     parser.print_help(sys.stderr)
     return 2
