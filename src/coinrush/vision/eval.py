@@ -70,12 +70,15 @@ def evaluate_session(
         img_path = session.session_dir / rec.filename
         if not img_path.is_file():
             continue
-        raw = img_path.read_bytes()
-        if not raw:
+        try:
+            raw = img_path.read_bytes()
+            if not raw:
+                continue
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except (OSError, cv2.error):
             continue
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
+        if img is None or img.shape != (720, 1280, 3) or img.dtype != np.uint8:
             continue
 
         perc = detector.analyze(img)

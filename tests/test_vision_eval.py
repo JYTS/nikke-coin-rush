@@ -85,3 +85,25 @@ def test_evaluate_session_and_cli_vision_eval(tmp_path: Path) -> None:
 
     assert cli_main(["vision-eval", str(sdir), "--sample-every", "0"]) == 0
     assert cli_main(["vision-eval", str(sdir), "--sample-every", "-1"]) == 2
+
+
+def test_evaluate_session_skips_empty_corrupt_and_wrong_shape_frames(tmp_path: Path) -> None:
+    sdir = _make_synthetic_session(tmp_path)
+    # Add 3 bad frames: empty, corrupt bytes, and wrong-shape (640x480)
+    (sdir / "frames" / "000003.jpg").write_bytes(b"")
+    (sdir / "frames" / "000004.jpg").write_bytes(b"not-a-jpeg")
+    small = np.zeros((480, 640, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", small)
+    assert ok
+    (sdir / "frames" / "000005.jpg").write_bytes(buf.tobytes())
+
+    with (sdir / "frames.csv").open("a", encoding="utf-8", newline="") as f:
+        f.write(
+            "3,0.09,1.0,frames/000003.jpg,1,1280,720,\n"
+            "4,0.12,1.0,frames/000004.jpg,1,1280,720,\n"
+            "5,0.15,1.0,frames/000005.jpg,1,640,480,\n"
+        )
+
+    rep = evaluate_session(sdir, VisionDetector(), dump_dir=None, sample_every=0)
+    assert rep.total_frames == 3
+    assert rep.playing_fg_frames == 1

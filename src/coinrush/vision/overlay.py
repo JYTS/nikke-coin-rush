@@ -115,7 +115,7 @@ def draw_perception_overlay(
     cliff_str = f"{perception.next_cliff_dist_px:.0f}px" if perception.next_cliff_dist_px is not None else "-"
     pl = perception.player
     fy_str = f"{pl.feet_y:.0f}" if pl.feet_y is not None else "-"
-    obs_str = ", ".join(f"{o.kind}({o.dist_px:+.0f})" for o in perception.obstacles[:3]) or "-"
+    obs_str = ", ".join(f"{o.kind}({o.dist_px:+.0f})" for o in perception.obstacles[:2]) or "-"
     ch_str = ", ".join(f"{c.dist_px:+.0f}" for c in perception.chandeliers[:2]) or "-"
     n_gold = sum(1 for c in perception.collectibles if c.kind == "gold_coin")
     n_silv = sum(1 for c in perception.collectibles if c.kind == "silver_coin")

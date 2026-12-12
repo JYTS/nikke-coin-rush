@@ -267,7 +267,7 @@ def run_replay(
 
             base_img = cached_raw
             if vision_on:
-                if cached_perc_idx != idx or cached_perc is None:
+                if cached_perc_idx != idx:
                     if base_img.shape == (720, 1280, 3) and base_img.dtype == np.uint8:
                         cached_perc = detector.analyze(base_img)
                     else:
