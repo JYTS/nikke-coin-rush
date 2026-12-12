@@ -219,22 +219,26 @@ def test_non_default_narrow_rois_do_not_crash_and_provisional_pickups() -> None:
         res = VisionDetector(cfg).analyze(frame)
         assert res.state is not None
 
-    # Provisional pickups gated by enable_provisional_pickups
+    # Calibrated royal-blue blueprint (always enabled) + wide hollow blue sign (rejected) + provisional chocolate
     f_pick = _blank_frame()
     _draw_hud(f_pick, hp_frac=0.8)
     _draw_floor(f_pick, [(372, 908)])
-    # Chocolate (green with dark outline) & Blueprint (cyan with dark outline)
+    # Chocolate (green with dark outline)
     cv2.rectangle(f_pick, (600, 350), (636, 386), (10, 10, 10), -1)
     cv2.rectangle(f_pick, (604, 354), (632, 382), (60, 235, 60), -1)
-    cv2.rectangle(f_pick, (680, 350), (716, 386), (10, 10, 10), -1)
-    cv2.rectangle(f_pick, (684, 354), (712, 382), (240, 220, 40), -1)
+    # Royal-blue blueprint (20x25, BGR ~(220, 80, 20) -> H~110, dark outline)
+    cv2.rectangle(f_pick, (677, 347), (703, 378), (10, 10, 10), -1)
+    cv2.rectangle(f_pick, (680, 350), (700, 375), (220, 80, 20), -1)
+    # Wide hollow blue neon sign (38x25, hollow interior -> fill < 0.42, must NOT trigger blueprint!)
+    cv2.rectangle(f_pick, (740, 350), (778, 375), (220, 80, 20), 2)
 
     off_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=False)).analyze(f_pick).collectibles]
-    assert "chocolate" not in off_items and "blueprint" not in off_items
+    assert "chocolate" not in off_items
+    assert off_items.count("blueprint") == 1
 
     on_items = [c.kind for c in VisionDetector(VisionConfig(enable_provisional_pickups=True)).analyze(f_pick).collectibles]
     assert "chocolate" in on_items
-    assert "blueprint" in on_items
+    assert on_items.count("blueprint") == 1
 
 
 def test_orange_red_low_hp_and_non_black_settlement_banner_rejection() -> None:

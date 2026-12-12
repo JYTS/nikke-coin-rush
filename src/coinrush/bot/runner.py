@@ -148,6 +148,7 @@ class BotRunner:
         last_dmg_event_t = -1e9
         last_whiff_event_t = -1e9
         last_rush_event_t = -1e9
+        whiff_consec = 0
         was_in_rush = False
         grapple_entered_t: float | None = None
         pending_events: list[dict] = []
@@ -159,7 +160,7 @@ class BotRunner:
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
             nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
             nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
-            nonlocal was_in_rush, grapple_entered_t
+            nonlocal whiff_consec, was_in_rush, grapple_entered_t
             in_run = False
             run_start_t = None
             last_playing_t = None
@@ -183,6 +184,7 @@ class BotRunner:
             last_dmg_event_t = -1e9
             last_whiff_event_t = -1e9
             last_rush_event_t = -1e9
+            whiff_consec = 0
             was_in_rush = False
             grapple_entered_t = None
             pending_events.clear()
@@ -450,25 +452,29 @@ class BotRunner:
                                     hp_window.clear()
                                     dmg_consec = 0
 
-                        # Event 2: Grapple whiff (fell near floor while still holding GRAPPLING)
+                        # Event 2: Grapple whiff (3 consecutive low frames >= 520 after hold >= 0.25s)
                         if (
                             dec.state == "GRAPPLING"
                             and grapple_entered_t is not None
-                            and (now_t - grapple_entered_t) >= 0.22
+                            and (now_t - grapple_entered_t) >= 0.25
                             and ts.eff_feet_y is not None
-                            and ts.eff_feet_y >= 515.0
-                            and (now_t - last_whiff_event_t) >= 1.2
+                            and ts.eff_feet_y >= 520.0
                         ):
-                            run_grapple_whiffs += 1
-                            last_whiff_event_t = now_t
-                            _enqueue_event(
-                                "grapple_whiff",
-                                run_elapsed,
-                                {
-                                    "hold_s": round(now_t - grapple_entered_t, 3),
-                                    "feet_y": round(ts.eff_feet_y, 1),
-                                },
-                            )
+                            whiff_consec += 1
+                            if whiff_consec >= 3 and (now_t - last_whiff_event_t) >= 1.2:
+                                run_grapple_whiffs += 1
+                                last_whiff_event_t = now_t
+                                whiff_consec = 0
+                                _enqueue_event(
+                                    "grapple_whiff",
+                                    run_elapsed,
+                                    {
+                                        "hold_s": round(now_t - grapple_entered_t, 3),
+                                        "feet_y": round(ts.eff_feet_y, 1),
+                                    },
+                                )
+                        else:
+                            whiff_consec = 0
 
                         # Event 3: RUSH bonus stage entry
                         if not perc.is_transition:

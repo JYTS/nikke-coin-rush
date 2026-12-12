@@ -47,6 +47,10 @@ class PerceptionTracker:
         self._last_feet_t: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
+        self._was_grounded = False
+        self._ground_streak = 0
+        self._vy_ema = 0.0
+        self._outlier_rejected_prev = False
 
     def update(self, t: float, perception: FramePerception) -> TrackedState:
         cfg = self._bot_cfg
@@ -114,14 +118,27 @@ class PerceptionTracker:
                 a = cfg.vx_ema_alpha
                 self._vx = (1.0 - a) * self._vx + a * med_vx
 
-        # 2. Player dropout bridging (zero-order hold, NO noisy velocity extrapolation)
+        # 2. Player dropout bridging + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
+        is_outlier = False
         if raw_y is not None:
-            eff_feet_y: float | None = max(
-                float(vcfg.player_y1), min(float(vcfg.floor_surface_y), float(raw_y))
-            )
-            self._last_feet_y = eff_feet_y
-            self._last_feet_t = t
+            clamped_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), float(raw_y)))
+            if (
+                not self._was_grounded
+                and not self._outlier_rejected_prev
+                and self._last_feet_y is not None
+                and self._last_feet_t is not None
+                and 0.0 < (t - self._last_feet_t) <= 0.06
+                and (clamped_y - self._last_feet_y) > 95.0
+                and self._vy_ema < 600.0
+                and clamped_y >= float(vcfg.floor_surface_y - 25)
+            ):
+                is_outlier = True
+                eff_feet_y: float | None = self._last_feet_y
+            else:
+                eff_feet_y = clamped_y
+                self._last_feet_y = eff_feet_y
+                self._last_feet_t = t
         elif (
             self._last_feet_y is not None
             and self._last_feet_t is not None
@@ -130,28 +147,42 @@ class PerceptionTracker:
             eff_feet_y = self._last_feet_y
         else:
             eff_feet_y = None
+        self._outlier_rejected_prev = is_outlier
 
-        grounded = bool(
+        raw_grounded = bool(
             perception.has_ground_under_player
             and eff_feet_y is not None
             and eff_feet_y >= cfg.grounded_y_min
         )
+        if raw_grounded:
+            self._ground_streak += 1
+        else:
+            self._ground_streak = 0
 
-        # 3. Compute damped vy_px_s only when both prev and current are raw & airborne
-        vy_px_s = 0.0
-        if grounded:
+        if self._was_grounded or self._prev_t is None:
+            grounded = raw_grounded
+        else:
+            grounded = self._ground_streak >= 2
+        self._was_grounded = grounded
+
+        # 3. EMA-smoothed vy_px_s (skip outlier frames; reset on grounded or dropout expiry)
+        if grounded or eff_feet_y is None:
+            self._vy_ema = 0.0
             self._last_raw_airborne_y = None
             self._last_raw_airborne_t = None
-        elif raw_y is not None:
+        elif raw_y is not None and not is_outlier:
             if (
                 self._last_raw_airborne_y is not None
                 and self._last_raw_airborne_t is not None
                 and 0.008 <= (t - self._last_raw_airborne_t) <= 0.15
             ):
-                vy_px_s = (raw_y - self._last_raw_airborne_y) / (t - self._last_raw_airborne_t)
-                vy_px_s = max(-1500.0, min(1500.0, vy_px_s))
-            self._last_raw_airborne_y = raw_y
+                vy_raw = (eff_feet_y - self._last_raw_airborne_y) / (t - self._last_raw_airborne_t)
+                vy_raw = max(-1500.0, min(1500.0, vy_raw))
+                self._vy_ema = vy_raw if self._vy_ema == 0.0 else (0.55 * vy_raw + 0.45 * self._vy_ema)
+                self._vy_ema = max(-1500.0, min(1500.0, self._vy_ema))
+            self._last_raw_airborne_y = eff_feet_y
             self._last_raw_airborne_t = t
+        vy_px_s = self._vy_ema
 
         # 4. Filter false chandeliers near somersaulting Ade unless matched to prior valid track
         valid_chandeliers: list[Chandelier] = []

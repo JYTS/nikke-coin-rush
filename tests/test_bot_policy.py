@@ -208,12 +208,22 @@ def test_policy_cliff_edge_and_grapple_release_branches() -> None:
     assert d_cap.desired_space_down is False
     assert d_cap.reason == "grapple_release"
 
-    # Ceiling guard release when eff_feet_y < 240 and safe below
+    # Ceiling guard requires hold >= 0.45s and no high collectibles ahead
     policy.reset()
     policy.step(_ts(4.0, _perc(obstacles=(laser,)), vx=600.0))
     policy.step(_ts(4.10, _perc(feet_y=450.0, obstacles=(laser,)), vx=600.0, grounded=False))
     policy.step(_ts(4.18, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch,)), vx=600.0, grounded=False))
-    d_ceil = policy.step(_ts(4.45, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
+    # At t=4.45 (0.27s < 0.45s) -> still GRAPPLING
+    d_early = policy.step(_ts(4.45, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
+    assert d_early.desired_space_down is True
+    assert d_early.state == "GRAPPLING"
+    # At t=4.65 (0.47s >= 0.45s) with high coin ahead -> still GRAPPLING
+    high_coin = Collectible(kind="gold_coin", bbox=BBox(520, 300, 550, 330))
+    d_coin = policy.step(_ts(4.65, _perc(feet_y=220.0, has_ground=True, collectibles=(high_coin,)), vx=600.0, grounded=False))
+    assert d_coin.desired_space_down is True
+    assert d_coin.state == "GRAPPLING"
+    # Once high coin is collected -> ceiling guard releases!
+    d_ceil = policy.step(_ts(4.67, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
     assert d_ceil.desired_space_down is False
     assert d_ceil.reason == "grapple_release"
 
@@ -320,3 +330,86 @@ def test_policy_rush_mode_chandelier_and_coin_harvesting() -> None:
     d_coin = policy.step(_ts(2.0, _perc(collectibles=(coin,), is_rush=True), vx=600.0))
     assert d_coin.desired_space_down is True
     assert d_coin.reason == "jump_rush_coins"
+
+
+def test_tracker_glitch_rejection_two_frame_landing_and_vy_reset() -> None:
+    cfg = BotConfig(default_vx_px_s=600.0)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # Jump into airborne
+    tracker.update(1.00, _perc(feet_y=560.0))
+    ts1 = tracker.update(1.03, _perc(feet_y=450.0))
+    assert ts1.grounded is False
+
+    # 1-frame downward glitch (450 -> 562 while vy < 600) MUST be rejected & not spike vy
+    ts_glitch = tracker.update(1.06, _perc(feet_y=562.0))
+    assert ts_glitch.eff_feet_y == pytest.approx(450.0)
+    assert ts_glitch.grounded is False
+    assert ts_glitch.vy_px_s == pytest.approx(0.0)
+
+    # Real landing requires 2 consecutive grounded frames (1st frame: False, 2nd frame: True)
+    ts_rise = tracker.update(1.09, _perc(feet_y=480.0))
+    assert ts_rise.vy_px_s > 0.0
+    ts_l1 = tracker.update(1.12, _perc(feet_y=558.0))
+    assert ts_l1.grounded is False
+    ts_l2 = tracker.update(1.15, _perc(feet_y=560.0))
+    assert ts_l2.grounded is True
+    assert ts_l2.vy_px_s == pytest.approx(0.0)
+
+    # Airborne vy_ema resets to 0.0 when dropout expires (> 0.15s)
+    tracker.update(1.20, _perc(feet_y=400.0))
+    tracker.update(1.23, _perc(feet_y=430.0))
+    ts_air = tracker.update(1.26, _perc(feet_y=460.0))
+    assert ts_air.vy_px_s > 0.0
+    ts_exp = tracker.update(1.50, _perc(feet_y=None, detected=False))
+    assert ts_exp.eff_feet_y is None
+    assert ts_exp.vy_px_s == pytest.approx(0.0)
+
+
+def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -> None:
+    cfg = BotConfig(
+        enable_human_jitter=False,
+        grapple_max_dist_px=250.0,
+        grapple_vx_lead_s=0.0,
+        grapple_vy_lead_s=0.065,
+    )
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(6))
+
+    # 1. AIRBORNE over a laser [-30, 50]: even if grounded=True, must NOT fire JUMP_TAP
+    laser = Obstacle(kind="laser", bbox=BBox(420, 540, 620, 550), dist_px=-25.0)
+    policy.step(_ts(1.00, _perc(obstacles=(laser,)), vx=600.0))
+    policy.step(_ts(1.10, _perc(feet_y=450.0, obstacles=(laser,)), vx=600.0, grounded=False))
+    d_over = policy.step(_ts(1.25, _perc(feet_y=520.0, obstacles=(laser,)), vx=600.0, grounded=True))
+    assert d_over.desired_space_down is False
+    assert d_over.state == "AIRBORNE"
+
+    # 2. Fall-velocity grapple lead: ch at 290px is rejected at vy=100, caught at vy=1300
+    ch_far = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
+    d_slow = policy.step(
+        TrackedState(1.28, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 100.0, False, (ch_far,))
+    )
+    assert d_slow.desired_space_down is False
+    d_fast = policy.step(
+        TrackedState(1.31, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 1300.0, False, (ch_far,))
+    )
+    assert d_fast.desired_space_down is True
+    assert d_fast.reason == "grapple_chandelier"
+
+    # 3. Blueprint triggers jump_pickup; >=2 elevated safe coins trigger jump_safe_coins
+    policy.reset()
+    bp = Collectible(kind="blueprint", bbox=BBox(530, 390, 552, 415))
+    d_bp = policy.step(_ts(2.0, _perc(collectibles=(bp,)), vx=600.0))
+    assert d_bp.desired_space_down is True
+    assert d_bp.reason == "jump_pickup"
+
+    policy.reset()
+    c1 = Collectible(kind="gold_coin", bbox=BBox(515, 420, 545, 450))
+    c2 = Collectible(kind="gold_coin", bbox=BBox(555, 420, 585, 450))
+    d_sc = policy.step(_ts(3.0, _perc(collectibles=(c1, c2)), vx=600.0))
+    assert d_sc.desired_space_down is True
+    assert d_sc.reason == "jump_safe_coins"
+
+    # Blocked if cliff/obstacle/chandelier is ahead or ground missing under player
+    policy.reset()
+    assert policy.step(_ts(4.0, _perc(has_ground=False, collectibles=(c1, c2)), vx=600.0)).reason != "jump_safe_coins"
+    assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_far,)), vx=600.0)).reason != "jump_safe_coins"

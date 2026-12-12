@@ -24,9 +24,16 @@ def test_is_settlement_ready_detects_orange_restart_button() -> None:
     cv2.rectangle(flash, (368, 120), (912, 700), (30, 165, 250), -1)
     assert is_settlement_ready(flash) is False
 
-    # Draw orange '重新开始' button AND dark '返回' button -> True
+    # Blank white settlement card with orange halftone border & dark bottom (no black score rows yet) -> False
+    blank_card = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    cv2.rectangle(blank_card, (650, 610), (770, 655), (20, 140, 245), -1)
+    cv2.rectangle(blank_card, (510, 618), (625, 656), (50, 50, 50), -1)
+    assert is_settlement_ready(blank_card) is False
+
+    # Draw orange '重新开始', dark '返回', AND black DISTANCE/COIN POINT rows -> True
     cv2.rectangle(frame, (650, 610), (770, 655), (20, 140, 245), -1)
     cv2.rectangle(frame, (510, 618), (625, 656), (50, 50, 50), -1)
+    cv2.rectangle(frame, (500, 395), (780, 458), (15, 15, 15), -1)
     assert is_settlement_ready(frame) is True
 
 

@@ -138,7 +138,7 @@ def is_settlement_ready(
     frame_bgr: np.ndarray,
     vision_cfg: VisionConfig | None = None,
 ) -> bool:
-    """Return True when both orange '重新开始' and dark '返回' buttons are visible."""
+    """Return True when orange '重新开始', dark '返回', and black score rows are all visible."""
     _validate_frame(frame_bgr)
     _ = vision_cfg
     roi = frame_bgr[600:670, 640:790]
@@ -148,7 +148,11 @@ def is_settlement_ready(
         return False
     ret_roi = frame_bgr[615:660, 505:630]
     ret_dark = float((cv2.cvtColor(ret_roi, cv2.COLOR_BGR2GRAY) < 85).mean())
-    return ret_dark >= 0.45
+    if ret_dark < 0.45:
+        return False
+    rows_roi = frame_bgr[395:458, 500:780]
+    rows_dark = float((cv2.cvtColor(rows_roi, cv2.COLOR_BGR2GRAY) < 45).mean())
+    return rows_dark >= 0.55
 
 
 def _clean_white_on_black(roi_bgr: np.ndarray) -> np.ndarray:

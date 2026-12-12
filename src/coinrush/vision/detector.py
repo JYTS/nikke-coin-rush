@@ -483,6 +483,7 @@ class VisionDetector:
         mag_blue = cv2.inRange(roi, (100, 160, 150), (125, 255, 255))
         mag_union = cv2.morphologyEx(cv2.bitwise_or(mag_red, mag_blue), cv2.MORPH_CLOSE, _KERNEL_7X7)
         m_cnts, _ = cv2.findContours(mag_union, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        magnet_boxes: list[BBox] = []
         for cnt in m_cnts:
             x, y, w, h = cv2.boundingRect(cnt)
             if 20 <= w <= 65 and 20 <= h <= 65 and cv2.contourArea(cnt) >= 160:
@@ -490,12 +491,29 @@ class VisionDetector:
                     int(cv2.countNonZero(mag_red[y : y + h, x : x + w])) >= 40
                     and int(cv2.countNonZero(mag_blue[y : y + h, x : x + w])) >= 40
                 ):
-                    items.append(
-                        Collectible(
-                            kind="magnet",
-                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
-                        )
-                    )
+                    mb = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+                    magnet_boxes.append(mb)
+                    items.append(Collectible(kind="magnet", bbox=mb))
+
+        # Blueprint pickup (calibrated royal-blue compact scroll; excludes magnets & wide neon signs)
+        bp_blue = cv2.inRange(roi, (104, 120, 130), (118, 255, 255))
+        bp_closed = cv2.morphologyEx(bp_blue, cv2.MORPH_CLOSE, _KERNEL_5X5)
+        bp_cnts, _ = cv2.findContours(bp_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in bp_cnts:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (16 <= w <= 28 and 18 <= h <= 34):
+                continue
+            bpx = int(cv2.countNonZero(bp_blue[y : y + h, x : x + w]))
+            if bpx < 200 or (bpx / float(w * h)) < 0.42:
+                continue
+            if int(cv2.countNonZero(mag_red[y : y + h, x : x + w])) >= 20:
+                continue
+            if _border_dark_frac(v_plane, x, y, w, h) < 0.15:
+                continue
+            bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+            if any(_overlaps(bbox, mb) for mb in magnet_boxes):
+                continue
+            items.append(Collectible(kind="blueprint", bbox=bbox))
 
         if cfg.enable_provisional_pickups:
             # Chocolate (provisional compact green glow)
@@ -507,18 +525,6 @@ class VisionDetector:
                     items.append(
                         Collectible(
                             kind="chocolate",
-                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
-                        )
-                    )
-            # Blueprint (provisional compact cyan)
-            bp = cv2.inRange(roi, (84, 160, 150), (104, 255, 255))
-            b_cnts, _ = cv2.findContours(bp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for cnt in b_cnts:
-                x, y, w, h = cv2.boundingRect(cnt)
-                if 20 <= w <= 55 and 20 <= h <= 55 and _border_dark_frac(v_plane, x, y, w, h) >= 0.12:
-                    items.append(
-                        Collectible(
-                            kind="blueprint",
                             bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
                         )
                     )

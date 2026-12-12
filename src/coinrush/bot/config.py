@@ -24,13 +24,14 @@ class BotConfig:
     grapple_release_cooldown_s: float = 0.15
     grapple_approach_lead_s: float = 0.16
     grapple_min_dist_px: float = 165.0
-    grapple_max_dist_px: float = 258.0
+    grapple_max_dist_px: float = 250.0
     grapple_vx_lead_s: float = 0.0
+    grapple_vy_lead_s: float = 0.065
     grapple_min_player_y: float = 295.0
     grapple_max_player_y: float = 505.0
     grapple_min_hold_s: float = 0.25
     grapple_max_hold_s: float = 0.90
-    grapple_travel_px: float = 390.0
+    grapple_travel_px: float = 450.0
     grapple_ceiling_y: float = 240.0
     tap_mean_ms: float = 95.0
     tap_sd_ms: float = 10.0
@@ -40,6 +41,8 @@ class BotConfig:
     hold_jitter_s: float = 0.025
     enable_human_jitter: bool = True
     jump_for_pickups: bool = True
+    jump_for_safe_coins: bool = True
+    coin_jump_clear_ahead_px: float = 380.0
     pickup_min_px: float = 65.0
     pickup_max_px: float = 135.0
     pickup_max_cy: float = 485.0
