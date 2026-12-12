@@ -24,8 +24,8 @@ class BotConfig:
     grapple_release_cooldown_s: float = 0.15
     grapple_approach_lead_s: float = 0.16
     grapple_min_dist_px: float = 165.0
-    grapple_max_dist_px: float = 285.0
-    grapple_vx_lead_s: float = 0.14
+    grapple_max_dist_px: float = 250.0
+    grapple_vx_lead_s: float = 0.0
     grapple_min_player_y: float = 295.0
     grapple_max_player_y: float = 505.0
     grapple_min_hold_s: float = 0.25
