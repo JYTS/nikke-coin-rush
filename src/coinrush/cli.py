@@ -16,8 +16,16 @@ import cv2
 from coinrush.capture import Capture, is_near_uniform
 from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
+from coinrush.hotkeys import HotkeyListener
 from coinrush.humanizer import Humanizer
 from coinrush.input import KeyController, SendInputKeyBackend
+from coinrush.recorder import (
+    PynputInputMonitor,
+    RecordingSummary,
+    SessionRecorder,
+    Win32WindowProvider,
+)
+from coinrush.replay import run_replay
 from coinrush.window import (
     Win32WindowBackend,
     check_elevation,
@@ -157,6 +165,83 @@ def cmd_input_test(cfg: AppConfig) -> int:
         ctrl.release_all()
 
 
+def _print_recording_summary(summary: RecordingSummary) -> None:
+    print(
+        f"[录制完成] {summary.session_dir} | 时长 {summary.duration_s:.2f}s | "
+        f"总帧 {summary.total_frames} (跳过 {summary.skipped_frames}, 丢帧 {summary.dropped_frames}) | "
+        f"人工输入 {summary.human_input_events} 次 (注入 {summary.injected_input_events} 次)"
+    )
+    for w in summary.warnings:
+        print(f"  {w}")
+
+
+def cmd_record(cfg: AppConfig) -> int:
+    """Interactive F8-toggle / F9-stop multi-session recorder."""
+    backend = Win32WindowBackend()
+    target = find_game_window(cfg.window, backend)
+    if target is None:
+        print("[错误] 未找到游戏窗口，请先启动游戏并运行 `probe` 确认。")
+        return 1
+
+    ok_elev, elev_msg = check_elevation(target, backend)
+    if not ok_elev and elev_msg:
+        print(f"[错误] {elev_msg}")
+        return 1
+
+    toggle_name = cfg.hotkeys.toggle.upper()
+    stop_name = cfg.hotkeys.stop.upper()
+    print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
+    print(f"操作说明：按 {toggle_name} 开始/停止录制一局（可连续录多局），按 {stop_name} 或 Ctrl+C 退出。")
+    print("游玩时请使用 SPACE 键或鼠标左键操作，脚本会自动同步记录画面和输入事件。")
+
+    win_provider = Win32WindowProvider(cfg.window, backend)
+    out_root = Path(cfg.recording.dir)
+    recorder: SessionRecorder | None = None
+
+    with HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop) as hk:
+        try:
+            while not hk.stop_event.is_set():
+                if hk.toggle_event.wait(timeout=0.1):
+                    hk.toggle_event.clear()
+                    should_record = hk.is_active
+                    if should_record and recorder is None:
+                        recorder = SessionRecorder(
+                            capture_source=Capture(),
+                            window_provider=win_provider,
+                            input_monitor=PynputInputMonitor(),
+                            out_root=out_root,
+                            cfg=cfg,
+                        )
+                        recorder.start()
+                        print(f"[开始录制] 输出目录: {recorder.session_dir} (再次按 {toggle_name} 结束本局)")
+                    elif not should_record and recorder is not None:
+                        summary = recorder.stop()
+                        recorder = None
+                        _print_recording_summary(summary)
+        except KeyboardInterrupt:
+            print("\n[中断] 收到 Ctrl+C，正在收尾当前录制...")
+        finally:
+            if recorder is not None:
+                summary = recorder.stop()
+                _print_recording_summary(summary)
+                recorder = None
+
+    print("录制程序已退出。")
+    return 0
+
+
+def cmd_replay(session_dir: str, speed: float) -> int:
+    """Replay a recorded session directory."""
+    if speed <= 0:
+        print("[错误] --speed 必须大于 0。", file=sys.stderr)
+        return 2
+    try:
+        return run_replay(Path(session_dir), initial_speed=speed)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[错误] 无法回放录制目录: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -176,6 +261,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("probe", help="检测 DPI、候选游戏窗口、权限并保存一张测试截图")
     sub.add_parser("input-test", help="倒计时 3 秒后向游戏窗口发送测试用 SPACE 轻点与长按")
+    sub.add_parser("record", help="使用 F8 开始/停止录制游戏画面与输入事件，F9 退出")
+    replay_p = sub.add_parser("replay", help="回放已录制的会话并叠加显示按键/鼠标状态")
+    replay_p.add_argument("session_dir", help="录制会话目录路径，例如 recordings\\20261212-163000")
+    replay_p.add_argument("--speed", type=float, default=1.0, help="初始播放倍速（默认 1.0）")
     return parser
 
 
@@ -198,6 +287,10 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_probe(cfg)
     if args.command == "input-test":
         return cmd_input_test(cfg)
+    if args.command == "record":
+        return cmd_record(cfg)
+    if args.command == "replay":
+        return cmd_replay(args.session_dir, args.speed)
 
     parser.print_help(sys.stderr)
     return 2
