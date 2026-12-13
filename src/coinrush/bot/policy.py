@@ -110,7 +110,7 @@ class BotPolicy:
             cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
         )
         fall_lead_px = max(0.0, ts.vy_px_s - 400.0) * cfg.grapple_vy_lead_s
-        air_grapple_max = min(max(base_grapple_max, 335.0), base_grapple_max + fall_lead_px)
+        air_grapple_max = min(max(base_grapple_max, 345.0), base_grapple_max + fall_lead_px)
 
         # 1. Active jump tap hold
         if self._state == "JUMP_TAP":
@@ -144,6 +144,7 @@ class BotPolicy:
                 and safe_below
                 and (p.is_rush or not has_high_collectible_ahead)
             )
+            no_ch_under = not any(-25.0 <= ch.dist_px <= 140.0 for ch in ts.valid_chandeliers)
             hit_launched = (
                 hold_elapsed >= 0.48
                 and ts.eff_feet_y is not None
@@ -151,7 +152,14 @@ class BotPolicy:
                     ts.eff_feet_y < 290.0
                     or (ts.eff_feet_y < 305.0 and ts.vy_px_s < -250.0)
                 )
-                and not any(-25.0 <= ch.dist_px <= 140.0 for ch in ts.valid_chandeliers)
+                and no_ch_under
+            )
+            hit_post_apex_fall = (
+                hold_elapsed >= cfg.grapple_min_hold_s
+                and ts.eff_feet_y is not None
+                and ts.eff_feet_y <= 360.0
+                and ts.vy_px_s >= 350.0
+                and no_ch_under
             )
             hit_ground_abort = hold_elapsed >= cfg.grapple_min_hold_s and ts.grounded
             handoff_hi = air_grapple_max + ts.vx_px_s * max(cfg.grapple_release_cooldown_s, 0.12) + 40.0
@@ -167,6 +175,7 @@ class BotPolicy:
                 or hit_target_safe
                 or hit_ceiling_safe
                 or hit_launched
+                or hit_post_apex_fall
                 or hit_ground_abort
                 or hit_chain_handoff
             ):
@@ -209,7 +218,12 @@ class BotPolicy:
             )
             if height_ok:
                 lo_ch = cfg.grapple_min_dist_px + dj
-                hi_ch = air_grapple_max + dj
+                eff_hi_jitter = (
+                    max(0.0, dj)
+                    if (ts.vy_px_s > 600.0 or not p.has_ground_under_player)
+                    else dj
+                )
+                hi_ch = air_grapple_max + eff_hi_jitter
                 has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
                 if has_target_ch:
                     worth = (

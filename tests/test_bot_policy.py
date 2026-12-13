@@ -516,6 +516,47 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert d_open.desired_space_down is True
     assert d_open.reason == "grapple_chandelier"
 
+    # 7. hit_post_apex_fall releases early when Ade is falling past apex after >= grapple_min_hold_s
+    policy.reset()
+    policy.step(_ts(7.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    policy.step(_ts(7.10, _perc(feet_y=360.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False))
+    ch_high = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    d_gh = policy.step(_ts(7.18, _perc(feet_y=300.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_high,)), vx=840.0, grounded=False))
+    assert d_gh.state == "GRAPPLING"
+    # At hold=0.28s (t=7.46), Ade reached ceiling and is now falling (y=310, vy=+650) -> early release!
+    d_fall_rel = policy.step(
+        TrackedState(7.46, _perc(feet_y=310.0, has_ground=False, cliffs=(cliff,)), 840.0, 310.0, 650.0, False, ())
+    )
+    assert d_fall_rel.desired_space_down is False
+    assert d_fall_rel.state == "AIRBORNE"
+    assert d_fall_rel.reason == "grapple_release"
+
+    # 8. Negative dist jitter must not shrink air_grapple_max during fast-fall or open-cliff catches
+    class _MinRng(random.Random):
+        def uniform(self, a: float, b: float) -> float:
+            return a
+
+    jit_cfg = BotConfig(
+        enable_human_jitter=True,
+        dist_jitter_px=8.0,
+        grapple_vy_lead_s=0.11,
+        tap_mean_ms=95.0,
+        tap_min_ms=95.0,
+        tap_max_ms=95.0,
+        tap_sd_ms=0.0,
+    )
+    jit_policy = BotPolicy(jit_cfg, ref_player_x=445, rng=_MinRng(0))
+    jit_policy.step(_ts(8.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    d_tap_rel = jit_policy.step(_ts(8.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False))
+    assert d_tap_rel.reason == "tap_release"
+    # vy=1026 -> air_grapple_max = 250 + 626*0.11 = 318.86; with dj=-8, unguarded hi_ch=310.86 would miss 315!
+    ch_edge = Chandelier(bbox=BBox(710, 210, 810, 290), anchor_x=760.0, anchor_y=290.0, dist_px=315.0)
+    d_jit = jit_policy.step(
+        TrackedState(8.18, _perc(feet_y=470.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_edge,)), 840.0, 470.0, 1026.0, False, (ch_edge,))
+    )
+    assert d_jit.desired_space_down is True
+    assert d_jit.reason == "grapple_chandelier"
+
 
 def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
     cfg = BotConfig(default_vx_px_s=500.0, min_vx_px_s=420.0, vx_ema_alpha=0.5)
