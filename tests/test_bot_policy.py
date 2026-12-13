@@ -532,12 +532,15 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert policy.step(_ts(3.00, _perc(collectibles=(ceil1, ceil2)), vx=600.0)).desired_space_down is False
     assert policy.step(_ts(3.10, _perc(collectibles=(ceil_bp,)), vx=600.0)).desired_space_down is False
 
-    # 4. jump_rush_coins yields when chandelier is in [120, 500] and waits 0.22s after landing
+    # 4. jump_rush_coins yields when chandelier is in [120, 420] and waits 0.10s after landing
     policy.reset()
     rush_coin = Collectible(kind="gold_coin", bbox=BBox(520, 410, 550, 440))
     ch_rush = Chandelier(bbox=BBox(795, 210, 895, 290), anchor_x=845.0, anchor_y=290.0, dist_px=400.0)
     assert policy.step(_ts(4.00, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush,), is_rush=True), vx=600.0)).desired_space_down is False
-    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
+    ch_rush_far = Chandelier(bbox=BBox(845, 210, 945, 290), anchor_x=895.0, anchor_y=290.0, dist_px=450.0)
+    policy._last_land_t = 4.05
+    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush_far,), is_rush=True), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(4.16, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush_far,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
 
     # 5. hit_ground_abort over a laser stays AIRBORNE and does not fire JUMP_TAP on next tick
     policy.reset()
@@ -1007,7 +1010,7 @@ def test_policy_rejects_above_anchor_close_grapple_and_allows_below_anchor() -> 
     pol._state = "AIRBORNE"
     pol._jump_release_t = 0.0
 
-    # 1. Above chandelier anchor (y=289 <= 329 - 25) at close dist=58 (<75) with vy<600 must NOT shoot into ceiling
+    # 1. Above chandelier anchor (y=289 <= 329 - 30) at close dist=58 (<65) with vy<600 must NOT shoot into ceiling
     ch_below = Chandelier(bbox=BBox(426, 206, 580, 329), anchor_x=503.0, anchor_y=329.0, dist_px=58.0)
     d_above = pol.step(
         TrackedState(
@@ -1022,7 +1025,7 @@ def test_policy_rejects_above_anchor_close_grapple_and_allows_below_anchor() -> 
     )
     assert d_above.desired_space_down is False
 
-    # 2. Once Ade drops below anchor (y=360 > 329 - 25) at reachable dist=230, grapple fires cleanly
+    # 2. Once Ade drops below anchor (y=360 > 329 - 30) at reachable dist=230, grapple fires cleanly
     ch_reach = Chandelier(bbox=BBox(605, 252, 745, 329), anchor_x=675.0, anchor_y=329.0, dist_px=230.0)
     d_below = pol.step(
         TrackedState(
@@ -1036,3 +1039,33 @@ def test_policy_rejects_above_anchor_close_grapple_and_allows_below_anchor() -> 
         )
     )
     assert d_below.state == "GRAPPLING" and d_below.reason == "grapple_chandelier"
+
+
+def test_policy_scoring_priority_high_chandelier_and_speed_scaled_vital_pickups() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    pol = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+
+    # 1. Jump for chandelier over flat ground when high blueprint (cy < 365) or >=4 high gold coins (cy < 320) ahead
+    ch_app = Chandelier(bbox=BBox(700, 210, 800, 290), anchor_x=750.0, anchor_y=290.0, dist_px=305.0)
+    high_bp = Collectible(kind="blueprint", bbox=BBox(680, 290, 704, 316))
+    d_bp = pol.step(_ts(1.00, _perc(chandeliers=(ch_app,), collectibles=(high_bp,)), vx=600.0))
+    assert d_bp.state == "JUMP_TAP" and d_bp.reason == "jump_for_chandelier"
+
+    pol.reset()
+    high_golds = tuple(Collectible(kind="gold_coin", bbox=BBox(620 + i * 38, 220, 650 + i * 38, 250)) for i in range(4))
+    d_golds = pol.step(_ts(2.00, _perc(chandeliers=(ch_app,), collectibles=high_golds), vx=600.0))
+    assert d_golds.state == "JUMP_TAP" and d_golds.reason == "jump_for_chandelier"
+
+    # 2. Speed-scaled vital pickup (chocolate/blueprint) triggers at 175px when vx=850 and 0.10s after landing
+    pol.reset()
+    pol._last_land_t = 2.90
+    choc = Collectible(kind="chocolate", bbox=BBox(600, 440, 640, 480))  # cx=620 -> dx=175
+    cliff_far = CliffSegment(655, 800)  # dx=210 (> 190 vital clear, < 240 shield clear)
+    d_choc = pol.step(_ts(3.00, _perc(cliffs=(cliff_far,), next_cliff_dist_px=210.0, collectibles=(choc,)), vx=850.0))
+    assert d_choc.state == "JUMP_TAP" and d_choc.reason == "jump_pickup"
+
+    # Non-vital shield still waits for post_land_ok (0.22s) and 240px cliff clearance
+    pol.reset()
+    pol._last_land_t = 2.90
+    shield = Collectible(kind="shield", bbox=BBox(600, 440, 640, 480))
+    assert pol.step(_ts(3.00, _perc(cliffs=(cliff_far,), next_cliff_dist_px=210.0, collectibles=(shield,)), vx=850.0)).desired_space_down is False

@@ -264,9 +264,21 @@ def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
     if coin_point is None and len(unanchored) >= 2:
         coin_point = _extract_digits(unanchored[1])
     if score_candidates:
-        if distance_m is not None and coin_point is not None:
-            est = distance_m * 100 + coin_point * 20
-            total_score = min(score_candidates, key=lambda v: abs(v - est))
+        if distance_m is not None:
+            est = (
+                distance_m * 100 + coin_point * 20
+                if coin_point is not None
+                else distance_m * 130
+            )
+            plausible = [v for v in score_candidates if v >= distance_m * 95]
+            pool = plausible if plausible else score_candidates
+            total_score = min(pool, key=lambda v: abs(v - est))
+            # Stylized yellow leading '4' is occasionally misread as '9' (e.g. 429755 -> 929755)
+            s_val = str(total_score)
+            if total_score > est * 1.6 and len(s_val) >= 5 and s_val.startswith("9"):
+                alt = int("4" + s_val[1:])
+                if abs(alt - est) <= est * 0.25:
+                    total_score = alt
         else:
             total_score = score_candidates[0]
     elif total_score is None and len(unanchored) >= 3:
