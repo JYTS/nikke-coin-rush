@@ -71,12 +71,13 @@ class WorldConfig:
     hand_dy_px: float = 25.0
     claw_max_dx_px: float = 320.0
     claw_min_y: float = 205.0
-    swing_target_y: float = 315.0
-    swing_pull_accel: float = 3600.0
-    swing_max_climb_vy: float = -820.0
+    swing_target_y: float = 355.0
+    swing_pull_accel: float = 2100.0
+    swing_max_climb_vy: float = -520.0
     swing_max_attach_s: float = 0.62
     swing_detach_rel_x: float = -105.0
-    swing_launch_vy_px_s: float = -760.0
+    swing_launch_vy_px_s: float = -520.0
+    ceiling_y: float = 215.0
     pit_death_y: float = 575.0
     damage_hp: float = 0.103
     chocolate_heal_hp: float = 0.08
@@ -254,6 +255,10 @@ class SimWorld:
                 wcfg.max_fall_vy_px_s,
             )
 
+        if self.player_y < wcfg.ceiling_y:
+            self.player_y = wcfg.ceiling_y
+            self.player_vy = max(0.0, self.player_vy)
+
         # 4. Ground landing & cliff death
         if not self.on_ground and self.player_vy >= 0.0 and self._has_ground_at(self.world_x):
             if self.player_y >= floor_y:
@@ -296,6 +301,8 @@ class SimWorld:
                         self.grapple_phase = "ATTACHED"
                         self.attached_ch = ch
                         self.attach_elapsed_s = 0.0
+                        # Taut rope arrests high downward speed upon chandelier catch
+                        self.player_vy = min(self.player_vy, 250.0)
                         break
                 if self.grapple_phase == "EXTENDING" and (
                     dx_claw > wcfg.claw_max_dx_px or self.claw_screen_y < wcfg.claw_min_y

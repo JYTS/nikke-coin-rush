@@ -353,3 +353,38 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.Monkey
         )
         == 0
     )
+
+
+def test_sim_physics_ceiling_arrest_and_scenarios_scaling() -> None:
+    # 1. Chandelier catch arrests fast downward velocity (<= 250 px/s) and clamps above ceiling_y=215
+    track = make_cliff_chandelier_scenario(cliff_x1=350.0, cliff_w=300.0, ch_offset_from_cliff_x1=120.0)
+    wcfg = WorldConfig(ceiling_y=215.0)
+    world = SimWorld(track.cliffs, track.obstacles, track.chandeliers, world_cfg=wcfg)
+    world.world_x = 320.0
+    world.player_y = 330.0
+    world.player_vy = 850.0
+    world.on_ground = False
+
+    was_attached = False
+    for _ in range(40):
+        world.step(0.025, True)
+        if world.grapple_phase == "ATTACHED" and not was_attached:
+            was_attached = True
+            assert world.player_vy <= 250.0 + 1e-6
+        assert world.player_y >= wcfg.ceiling_y - 1e-6
+    assert was_attached is True
+
+    # 2. generate_scenario increases spacing at high distance and emits chandelier-free narrow pits
+    gen = generate_scenario(seed=7, length_px=125_000.0)
+    events_x = sorted(
+        [c.world_x1 for c in gen.cliffs]
+        + [o.world_x1 for o in gen.obstacles]
+    )
+    early_gaps = [b - a for a, b in zip(events_x, events_x[1:]) if b < 15_000.0]
+    late_gaps = [b - a for a, b in zip(events_x, events_x[1:]) if a > 85_000.0]
+    assert early_gaps and late_gaps
+    assert (sum(late_gaps) / len(late_gaps)) > (sum(early_gaps) / len(early_gaps))
+    narrow_pits = [c for c in gen.cliffs if (c.world_x2 - c.world_x1) < 180.0]
+    assert narrow_pits
+    for c in narrow_pits:
+        assert not any(ch.world_x1 <= c.world_x2 + 20.0 and ch.world_x2 >= c.world_x1 - 20.0 for ch in gen.chandeliers)

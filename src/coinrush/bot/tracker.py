@@ -159,14 +159,15 @@ class PerceptionTracker:
         bridged_vy: float | None = None
         if raw_y is not None:
             clamped_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), float(raw_y)))
+            dt_jump = (t - self._last_feet_t) if self._last_feet_t is not None else -1.0
+            dy_jump = (clamped_y - self._last_feet_y) if self._last_feet_y is not None else 0.0
+            max_phys_dy = max(68.0, (cfg.max_fall_vy_px_s + 200.0) * max(0.0, dt_jump) + 32.0)
             if (
                 not self._was_grounded
                 and not self._outlier_rejected_prev
                 and self._last_feet_y is not None
-                and self._last_feet_t is not None
-                and 0.0 < (t - self._last_feet_t) <= 0.06
-                and (clamped_y - self._last_feet_y) > 95.0
-                and self._vy_ema < 600.0
+                and 0.0 < dt_jump <= 0.06
+                and ((dy_jump > 95.0 and self._vy_ema < 600.0) or dy_jump > max_phys_dy)
                 and clamped_y >= float(vcfg.floor_surface_y - 25)
             ):
                 is_outlier = True
@@ -202,10 +203,11 @@ class PerceptionTracker:
         self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
 
+        land_y_min = cfg.grounded_y_min if self._was_grounded else max(cfg.grounded_y_min, 542.0)
         raw_grounded = bool(
             perception.has_ground_under_player
             and eff_feet_y is not None
-            and eff_feet_y >= cfg.grounded_y_min
+            and eff_feet_y >= land_y_min
         )
         if raw_grounded:
             self._ground_streak += 1
@@ -225,16 +227,22 @@ class PerceptionTracker:
             self._last_raw_airborne_t = None
             vy_px_s = 0.0
         elif raw_y is not None and not is_outlier:
+            # Prefer bbox.cy over bottom feet_y so somersault leg curl does not spike vertical speed
+            vy_sample_y = (
+                float(perception.player.bbox.cy)
+                if perception.player.bbox is not None
+                else eff_feet_y
+            )
             if (
                 self._last_raw_airborne_y is not None
                 and self._last_raw_airborne_t is not None
                 and 0.008 <= (t - self._last_raw_airborne_t) <= 0.15
             ):
-                vy_raw = (eff_feet_y - self._last_raw_airborne_y) / (t - self._last_raw_airborne_t)
+                vy_raw = (vy_sample_y - self._last_raw_airborne_y) / (t - self._last_raw_airborne_t)
                 vy_raw = max(-1500.0, min(1500.0, vy_raw))
-                self._vy_ema = vy_raw if self._vy_ema == 0.0 else (0.55 * vy_raw + 0.45 * self._vy_ema)
+                self._vy_ema = vy_raw if self._vy_ema == 0.0 else (0.78 * vy_raw + 0.22 * self._vy_ema)
                 self._vy_ema = max(-1500.0, min(1500.0, self._vy_ema))
-            self._last_raw_airborne_y = eff_feet_y
+            self._last_raw_airborne_y = vy_sample_y
             self._last_raw_airborne_t = t
             vy_px_s = self._vy_ema
         elif bridged_vy is not None:

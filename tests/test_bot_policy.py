@@ -676,17 +676,198 @@ def test_tracker_airborne_ballistic_dropout_vs_grounded_flat_hold() -> None:
     assert ts_m2.eff_feet_y == pytest.approx(390.88, abs=0.5)
     assert ts_m2.vy_px_s == pytest.approx(772.0, abs=1.0)
 
-    # 3. Two bridged frames landing on ground set grounded=True with vy_px_s == 0.0
+    # 3. Two bridged frames landing past 535.0 set grounded=True with vy_px_s == 0.0
     tracker.reset()
-    tracker.update(3.00, _perc(feet_y=450.0, has_ground=True))
-    tracker.update(3.04, _perc(feet_y=486.0, has_ground=True))  # vy = 900
-    ts_l1 = tracker.update(3.08, _perc(feet_y=None, detected=False, has_ground=True))  # pred > 495 -> streak 1
+    tracker.update(3.00, _perc(feet_y=460.0, has_ground=True))
+    tracker.update(3.04, _perc(feet_y=500.0, has_ground=True))  # vy = 1000
+    ts_l1 = tracker.update(3.08, _perc(feet_y=None, detected=False, has_ground=True))  # pred > 535 -> streak 1
     assert ts_l1.grounded is False
     ts_l2 = tracker.update(3.12, _perc(feet_y=None, detected=False, has_ground=True))  # streak 2 -> grounded=True
     assert ts_l2.grounded is True
     assert ts_l2.vy_px_s == pytest.approx(0.0)
-    assert ts_l2.eff_feet_y is not None and ts_l2.eff_feet_y >= cfg.grounded_y_min
+    assert ts_l2.eff_feet_y is not None and ts_l2.eff_feet_y >= 535.0
     ts_l3 = tracker.update(3.15, _perc(feet_y=None, detected=False, has_ground=True))  # 3rd occluded frame stays grounded
     assert ts_l3.grounded is True
     assert ts_l3.vy_px_s == pytest.approx(0.0)
     assert ts_l3.eff_feet_y == pytest.approx(ts_l2.eff_feet_y)
+
+
+def test_tracker_cy_vy_stability_hysteresis_and_phys_spike_cap() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    vcfg = VisionConfig()
+    tracker = PerceptionTracker(cfg, vcfg)
+
+    def _custom_perc(y1: int, y2: int, *, has_ground: bool = True) -> FramePerception:
+        return FramePerception(
+            state=GameState.PLAYING,
+            hp_ratio=0.8,
+            player=PlayerState(
+                detected=True,
+                bbox=BBox(425, y1, 465, y2),
+                feet_y=float(y2),
+                on_ground=False,
+                shielded=False,
+            ),
+            has_ground_under_player=has_ground,
+            cliffs=(),
+            next_cliff_dist_px=None,
+            obstacles=(),
+            chandeliers=(),
+            collectibles=(),
+            infer_ms=1.0,
+            is_rush=False,
+            is_transition=False,
+        )
+
+    # First airborne sample establishes cy=410; bottom leg curl (-15px) keeps cy=410 -> vy stays 0
+    tracker.update(1.00, _custom_perc(370, 450))
+    ts_curl = tracker.update(1.03, _custom_perc(385, 435))
+    assert ts_curl.vy_px_s == pytest.approx(0.0)
+
+    # Falling step pushes vy_ema >= 600; next unphysical jump straight to floor is capped by max_phys_dy
+    ts_fall = tracker.update(1.07, _custom_perc(408, 464))  # cy=436 -> vy_raw = 650
+    assert ts_fall.vy_px_s == pytest.approx(650.0)
+    ts_spike = tracker.update(1.095, _custom_perc(500, 555))  # dt=0.025, dy=91 > max_phys_dy=70.75
+    assert ts_spike.eff_feet_y is not None and ts_spike.eff_feet_y < 520.0
+
+    # Landing hysteresis: airborne does not latch grounded at y=530 (<542), but stays grounded once >=542
+    tr2 = PerceptionTracker(cfg, vcfg)
+    assert tr2.update(2.00, _perc(feet_y=450.0, has_ground=True)).grounded is False
+    assert tr2.update(2.03, _perc(feet_y=530.0, has_ground=True)).grounded is False
+    assert tr2.update(2.06, _perc(feet_y=530.0, has_ground=True)).grounded is False
+    assert tr2.update(2.09, _perc(feet_y=530.0, has_ground=True)).grounded is False
+    assert tr2.update(2.12, _perc(feet_y=552.0, has_ground=True)).grounded is False
+    assert tr2.update(2.15, _perc(feet_y=552.0, has_ground=True)).grounded is True
+    assert tr2.update(2.18, _perc(feet_y=530.0, has_ground=True)).grounded is True
+
+
+def test_policy_grapple_release_gates_and_urgent_cliff_edge() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+
+    # Jump into airborne state and latch grapple on cliff chandelier
+    ch_in_range = Chandelier(bbox=BBox(625, 220, 725, 290), anchor_x=675.0, anchor_y=290.0, dist_px=230.0)
+    assert policy.step(_ts(1.00, _perc(cliffs=(CliffSegment(480, 740),), next_cliff_dist_px=35.0, chandeliers=(ch_in_range,)))).state == "JUMP_TAP"
+    assert policy.step(_ts(1.10, _perc(feet_y=470.0, has_ground=False, cliffs=(CliffSegment(480, 740),), chandeliers=(ch_in_range,)), grounded=False)).state == "AIRBORNE"
+    d_gr = policy.step(_ts(1.17, _perc(feet_y=415.0, has_ground=False, cliffs=(CliffSegment(480, 740),), chandeliers=(ch_in_range,)), grounded=False))
+    assert d_gr.state == "GRAPPLING"
+
+    # 1. Near cliff edge while grounded below 560 keeps grappling; at feet_y=560 aborts to IDLE
+    d_hold = policy.step(
+        TrackedState(
+            t=1.25,
+            perception=_perc(feet_y=550.0, has_ground=True, cliffs=(CliffSegment(460, 560),), chandeliers=(ch_in_range,)),
+            vx_px_s=600.0,
+            eff_feet_y=550.0,
+            vy_px_s=0.0,
+            grounded=True,
+            valid_chandeliers=(ch_in_range,),
+        )
+    )
+    assert d_hold.state == "GRAPPLING"
+
+    d_abort = policy.step(
+        TrackedState(
+            t=1.28,
+            perception=_perc(feet_y=560.0, has_ground=True, cliffs=(CliffSegment(460, 560),), chandeliers=(ch_in_range,)),
+            vx_px_s=600.0,
+            eff_feet_y=560.0,
+            vy_px_s=0.0,
+            grounded=True,
+            valid_chandeliers=(ch_in_range,),
+        )
+    )
+    assert d_abort.state == "IDLE" and d_abort.reason == "grapple_release"
+
+    # 2. hit_passed_safe releases >=0.14s once chandelier is passed (-45px) over safe ground
+    p2 = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    ch_pass = Chandelier(bbox=BBox(625, 220, 725, 290), anchor_x=675.0, anchor_y=290.0, dist_px=230.0)
+    p2.step(_ts(2.00, _perc(cliffs=(CliffSegment(480, 740),), next_cliff_dist_px=35.0, chandeliers=(ch_pass,))))
+    p2.step(_ts(2.10, _perc(feet_y=450.0, has_ground=False, chandeliers=(ch_pass,)), grounded=False))
+    assert p2.step(_ts(2.17, _perc(feet_y=410.0, has_ground=False, cliffs=(CliffSegment(480, 740),), chandeliers=(ch_pass,)), grounded=False)).state == "GRAPPLING"
+    ch_behind = Chandelier(bbox=BBox(350, 220, 450, 290), anchor_x=400.0, anchor_y=290.0, dist_px=-45.0)
+    d_passed = p2.step(_ts(2.33, _perc(feet_y=390.0, has_ground=True, chandeliers=(ch_behind,)), grounded=False))
+    assert d_passed.state == "AIRBORNE" and d_passed.reason == "grapple_release"
+
+    # 3. hit_post_apex_fall releases even when another chandelier is underneath (+80px)
+    p3 = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    p3.step(_ts(3.00, _perc(cliffs=(CliffSegment(480, 740),), next_cliff_dist_px=35.0, chandeliers=(ch_in_range,))))
+    p3.step(_ts(3.10, _perc(feet_y=450.0, has_ground=False, chandeliers=(ch_in_range,)), grounded=False))
+    assert p3.step(_ts(3.17, _perc(feet_y=410.0, has_ground=False, cliffs=(CliffSegment(480, 740),), chandeliers=(ch_in_range,)), grounded=False)).state == "GRAPPLING"
+    ch_under = Chandelier(bbox=BBox(475, 220, 575, 290), anchor_x=525.0, anchor_y=290.0, dist_px=80.0)
+    d_apex = p3.step(
+        TrackedState(
+            t=3.45,
+            perception=_perc(feet_y=340.0, has_ground=False, cliffs=(CliffSegment(480, 740),), chandeliers=(ch_under,)),
+            vx_px_s=600.0,
+            eff_feet_y=340.0,
+            vy_px_s=380.0,
+            grounded=False,
+            valid_chandeliers=(ch_under,),
+        )
+    )
+    assert d_apex.state == "AIRBORNE" and d_apex.reason == "grapple_release"
+
+    # 4. urgent_cliff_edge jumps immediately from AIRBORNE when touching cliff edge at feet_y>=560
+    p4 = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    p4._state = "AIRBORNE"  # simulate single-frame landing before 2-frame grounded confirmation
+    d_urgent = p4.step(
+        _ts(
+            4.00,
+            _perc(feet_y=560.0, detected=True, has_ground=True, cliffs=(CliffSegment(460, 620),), next_cliff_dist_px=15.0),
+            grounded=False,
+        )
+    )
+    assert d_urgent.state == "JUMP_TAP" and d_urgent.reason == "jump_cliff"
+
+
+def test_policy_high_alt_emergency_and_blind_cap() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    # High-and-wrong chandelier outside ray cone; verify in_window_emergency altitude + 325px cap
+    ch_high_unreachable = Chandelier(bbox=BBox(605, 110, 705, 175), anchor_x=655.0, anchor_y=175.0, dist_px=210.0)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    policy._state = "AIRBORNE"
+    policy._jump_release_t = 0.50
+
+    # At eff_feet_y=370 with vy=700, predicted y (370 + 0.12*700 + lag) stays below 510 -> no blind emergency whiff
+    d_high = policy.step(
+        TrackedState(
+            t=1.00,
+            perception=_perc(feet_y=370.0, has_ground=False, cliffs=(CliffSegment(400, 760),), chandeliers=(ch_high_unreachable,)),
+            vx_px_s=650.0,
+            eff_feet_y=370.0,
+            vy_px_s=700.0,
+            grounded=False,
+            valid_chandeliers=(ch_high_unreachable,),
+        )
+    )
+    assert d_high.desired_space_down is False
+
+    # Low falling emergency (500 + 0.12*700 >= 510): capped at emergency_hi=325px, succeeds at 310px
+    ch_too_far = Chandelier(bbox=BBox(730, 110, 830, 175), anchor_x=780.0, anchor_y=175.0, dist_px=335.0)
+    d_far = policy.step(
+        TrackedState(
+            t=1.03,
+            perception=_perc(feet_y=500.0, has_ground=False, cliffs=(CliffSegment(400, 860),), chandeliers=(ch_too_far,)),
+            vx_px_s=900.0,
+            eff_feet_y=500.0,
+            vy_px_s=700.0,
+            grounded=False,
+            valid_chandeliers=(ch_too_far,),
+        )
+    )
+    assert d_far.desired_space_down is False
+
+    ch_in_cap = Chandelier(bbox=BBox(705, 110, 805, 175), anchor_x=755.0, anchor_y=175.0, dist_px=310.0)
+    d_ok = policy.step(
+        TrackedState(
+            t=1.06,
+            perception=_perc(feet_y=500.0, has_ground=False, cliffs=(CliffSegment(400, 860),), chandeliers=(ch_in_cap,)),
+            vx_px_s=900.0,
+            eff_feet_y=500.0,
+            vy_px_s=700.0,
+            grounded=False,
+            valid_chandeliers=(ch_in_cap,),
+        )
+    )
+    assert d_ok.state == "GRAPPLING" and d_ok.reason == "grapple_chandelier"
