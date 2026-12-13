@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import count
 
 from coinrush.sim.physics import SimChandelier, SimCliff, SimCollectible, SimObstacle
 
@@ -166,3 +167,52 @@ def generate_scenario(seed: int, length_px: float = 125_000.0) -> ScenarioTrack:
         collectibles=tuple(collectibles),
         length_px=length_px,
     )
+
+
+def generate_scoring_scenario(seed: int, length_px: float = 125_000.0) -> ScenarioTrack:
+    """Add seeded scoring opportunities without consuming the terrain RNG."""
+    track = generate_scenario(seed, length_px)
+    rng = random.Random(f"scoring-normal:{seed}")
+    collectibles = list(track.collectibles)
+    ids = count(max((c.cid for c in collectibles), default=0) + 1)
+
+    def add(kind: str, x: float, y: float) -> None:
+        collectibles.append(SimCollectible(next(ids), kind, x, x + 18.0, y, y + 18.0))
+
+    x = 230.0
+    while x + 145.0 < length_px:
+        for i in range(4):
+            add("silver_coin", x + 38.0 * i, 520.0)
+        high_y = rng.choice((290.0, 420.0, 440.0))
+        for i in range(4):
+            add("gold_coin", x + 42.0 * i, high_y)
+        x += rng.uniform(440.0, 610.0)
+
+    x = 420.0
+    while x + 18.0 < length_px:
+        kind = rng.choice(("blueprint", "blueprint", "chocolate"))
+        y = rng.choice((410.0, 435.0, 435.0, 520.0))
+        add(kind, x, y)
+        x += rng.uniform(850.0, 1_450.0)
+
+    return replace(track, collectibles=tuple(collectibles))
+
+
+def generate_rush_scenario(seed: int, round_number: int, length_px: float) -> ScenarioTrack:
+    """Build a flat bonus track with separate ground, jump and chandelier routes."""
+    rng = random.Random(f"scoring-rush:{seed}:{round_number}")
+    collectibles: list[SimCollectible] = []
+    chandeliers: list[SimChandelier] = []
+    x = 170.0
+    while x < length_px:
+        mid_y = rng.choice((400.0, 435.0, 460.0))
+        for i in range(10):
+            px = x + 40.0 * i
+            if px + 16.0 >= length_px:
+                break
+            for kind, y in (("silver_coin", 520.0), ("gold_coin", mid_y), ("gold_coin", 300.0)):
+                collectibles.append(SimCollectible(len(collectibles) + 1, kind, px, px + 16.0, y, y + 16.0))
+        if rng.random() < 0.7 and x + 334.0 < length_px:
+            chandeliers.append(SimChandelier(len(chandeliers) + 1, x + 188.0, x + 334.0))
+        x += rng.uniform(500.0, 660.0)
+    return ScenarioTrack(f"rush_{seed}_{round_number}", (), (), tuple(chandeliers), tuple(collectibles), length_px)

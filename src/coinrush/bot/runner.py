@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import logging
 from pathlib import Path
 import random
@@ -14,6 +14,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
+from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.config import BotConfig
 from coinrush.bot.flight_log import (
     FlightRecorder,
@@ -22,6 +23,7 @@ from coinrush.bot.flight_log import (
     classify_death,
     save_run_artifacts,
 )
+from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
@@ -79,6 +81,8 @@ class BotRunner:
         bot_cfg: BotConfig | None = None,
         debug_window: bool = False,
         ocr_backend: OcrBackend | None = None,
+        *,
+        auto_start_target: WindowInfo | None = None,
     ) -> None:
         self._capture = capture_source
         self._window_provider = window_provider
@@ -92,20 +96,52 @@ class BotRunner:
         self._active_hwnd_box = active_hwnd_box
         self._debug_window = debug_window
         self._ocr_backend: OcrBackend = ocr_backend if ocr_backend is not None else WinRtOcrBackend()
+        self._auto_start_target = auto_start_target
 
     def _reset_control(self) -> None:
         self._ctrl.release_all()
         self._tracker.reset()
         self._policy.reset()
 
+    def _find_window(self) -> WindowInfo | None:
+        window = self._window_provider.find_window()
+        target = self._auto_start_target
+        if window is not None and target is not None:
+            # The bounded batch can send input only to the window checked by the CLI.
+            if (window.hwnd, window.pid) != (target.hwnd, target.pid):
+                return None
+        return window
+
+    def _click_restart(self, window: WindowInfo, rng: random.Random) -> bool:
+        rect = window.client_rect_screen
+        jitter = self._bot_cfg.enable_human_jitter
+        dx = rng.uniform(-18.0, 18.0) if jitter else 0.0
+        dy = rng.uniform(-6.0, 6.0) if jitter else 0.0
+        cx, cy = norm_to_client(
+            715.0 + dx,
+            633.0 + dy,
+            rect.width,
+            rect.height,
+            self._cfg.capture.out_w,
+            self._cfg.capture.out_h,
+        )
+        return self._ctrl.click_screen(
+            rect.left + int(round(cx)), rect.top + int(round(cy)), hold_s=0.055,
+        )
+
     def run(self) -> int:
-        """Run the main control loop until stop hotkey or Ctrl+C."""
+        """Run the main control loop, optionally with a bounded auto-start batch."""
         bcfg = self._bot_cfg
         vcfg = self._cfg.vision
         period = 1.0 / bcfg.target_fps
         win_name = "coinrush bot debug"
         save_enabled = bcfg.save_run_logs or bcfg.save_death_clip
         out_root = Path(self._cfg.recording.dir)
+        batch = (
+            AutoStartBatch(bcfg.max_runs, time.perf_counter())
+            if self._auto_start_target is not None
+            else None
+        )
 
         if self._debug_window:
             cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
@@ -121,6 +157,7 @@ class BotRunner:
 
         # Batch auto-restart state
         completed_runs = 0
+        pause_count = 0
         settlement_ready_t: float | None = None
         last_restart_click_t = -1e9
         restart_rng = random.Random()
@@ -130,6 +167,8 @@ class BotRunner:
         run_start_t: float | None = None
         run_start_observed: bool | None = None
         next_start_observed: bool | None = None
+        last_countdown_t: float | None = None
+        restart_transition = False
         last_frame_playing = False
         last_playing_t: float | None = None
         run_jumps = 0
@@ -138,6 +177,7 @@ class BotRunner:
         run_frames = 0
         run_grab_ms = 0.0
         run_infer_ms = 0.0
+        run_timing = RunTiming(bcfg.target_fps) if save_enabled else None
         prev_state = "IDLE"
         game_over_pending_frames = 0
         pending_settlement = False
@@ -161,7 +201,7 @@ class BotRunner:
 
         def _reset_run_stats() -> None:
             nonlocal in_run, run_start_t, run_start_observed, last_playing_t, run_jumps, run_grapples
-            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state
+            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state, run_timing
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
             nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
             nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
@@ -176,6 +216,8 @@ class BotRunner:
             run_frames = 0
             run_grab_ms = 0.0
             run_infer_ms = 0.0
+            if run_timing is not None:
+                run_timing = RunTiming(bcfg.target_fps)
             prev_state = "IDLE"
             game_over_pending_frames = 0
             pending_settlement = False
@@ -259,6 +301,17 @@ class BotRunner:
 
         def _submit_pending_run() -> None:
             nonlocal completed_runs
+            if not save_enabled:
+                avg_g = run_grab_ms / max(1, run_frames)
+                avg_i = run_infer_ms / max(1, run_frames)
+                print(
+                    f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
+                    f"受伤={run_damage_hits} 空钩={run_grapple_whiffs} 进RUSH={run_rush_entries} "
+                    f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
+                )
+                completed_runs += 1
+                _reset_run_stats()
+                return
             entries = flight_recorder.snapshot()
             if pending_events:
                 clip_tail = entries[-event_clip_len:]
@@ -293,6 +346,8 @@ class BotRunner:
                 "avg_infer_ms": run_infer_ms / max(1, run_frames),
                 "config_snapshot": {"bot": asdict(bcfg), "vision": asdict(vcfg)},
             }
+            if run_timing is not None:
+                stats["frame_timing"] = run_timing.summary()
             if run_frames > 0 or s_canvas is not None:
                 completed_runs += 1
             _reset_run_stats()
@@ -300,9 +355,16 @@ class BotRunner:
                 executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap)
 
         def _interrupt_observation() -> None:
-            nonlocal next_start_observed
+            nonlocal next_start_observed, run_start_observed, last_countdown_t, restart_transition
             terminal_guard.interrupt()
             self._reset_control()
+            last_countdown_t = None
+            restart_transition = False
+            if batch is not None:
+                batch.interrupt(time.perf_counter())
+                if batch.playing and in_run:
+                    run_start_observed = False
+                    return
             if pending_settlement:
                 _submit_pending_run()
                 next_start_observed = None
@@ -317,6 +379,16 @@ class BotRunner:
             with windows_timer_resolution_1ms():
                 while not self._hk.stop_event.is_set():
                     tick_t0 = time.perf_counter()
+
+                    if batch is not None:
+                        reason = batch.stop_reason(tick_t0)
+                        if reason is not None:
+                            print(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
+                            break
+                        current_pause_count = self._hk.pause_count
+                        if current_pause_count != pause_count:
+                            pause_count = current_pause_count
+                            _interrupt_observation()
 
                     if not self._hk.is_active:
                         settlement_ready_t = None
@@ -333,11 +405,12 @@ class BotRunner:
 
                     if not was_active:
                         was_active = True
-                        print("[运行中] 自动操作已启动（按 F8 暂停，F9 急停）。")
+                        if batch is None:
+                            print("[运行中] 自动操作已启动（按 F8 暂停，F9 急停）。")
 
                     # Throttle window enumeration; fast-check foreground every tick
                     if cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
-                        cached_win = self._window_provider.find_window()
+                        cached_win = self._find_window()
                         last_win_query = tick_t0
                         self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
 
@@ -349,7 +422,7 @@ class BotRunner:
                         or not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         settlement_ready_t = None
-                        if self._ctrl.pressed_keys or in_run or pending_settlement or next_start_observed is True:
+                        if batch is not None or self._ctrl.pressed_keys or in_run or pending_settlement or next_start_observed is True:
                             _interrupt_observation()
                         else:
                             terminal_guard.interrupt()
@@ -375,15 +448,92 @@ class BotRunner:
                         continue
 
                     now_t = time.perf_counter()
-                    perc = terminal_guard.update(now_t, self._detector.analyze(canvas))
+                    perc = self._detector.analyze(canvas)
                     if self._hk.stop_event.is_set() or not self._hk.is_active:
+                        if run_timing is not None:
+                            run_timing.intervals.break_sequence()
                         continue
 
+                    if perc.state == GameState.COUNTDOWN:
+                        # A seen pause/load/terminal transition and a second nearby countdown
+                        # frame are required to replace an already observed round.
+                        confirmed_restart = (
+                            (restart_transition or pending_settlement)
+                            and last_countdown_t is not None
+                            and now_t - last_countdown_t <= 0.25
+                        )
+                        last_countdown_t = now_t
+                        if (in_run or (batch is not None and batch.playing)) and not confirmed_restart:
+                            perc = replace(perc, state=GameState.UNKNOWN)
+                    else:
+                        last_countdown_t = None
+                        if perc.state in (GameState.LOADING, GameState.PAUSED):
+                            restart_transition = True
+                        elif perc.state == GameState.PLAYING and not perc.is_transition:
+                            restart_transition = False
+                    perc = terminal_guard.update(now_t, perc)
+
+                    if perc.state == GameState.PAUSED:
+                        self._reset_control()
+                        if batch is not None:
+                            batch.interrupt(now_t)
+                            if batch.playing and in_run:
+                                run_start_observed = False
+                        # An earlier frame of the opening pause card may have looked like results.
+                        pending_settlement = False
+                        last_settlement_canvas = None
+                        next_start_observed = None
+
+                    batch_ready = False
+                    if batch is not None:
+                        if batch.stop_reason(time.perf_counter()) is not None or self._hk.pause_count != pause_count:
+                            continue
+                        if not self._window_provider.is_foreground(cached_win.hwnd):
+                            _interrupt_observation()
+                            cached_win = None
+                            self._active_hwnd_box[0] = 0
+                            continue
+                        batch_ready = (
+                            perc.state == GameState.SETTLEMENT and not perc.is_transition
+                            and is_settlement_ready(canvas, vcfg)
+                        )
+                        was_playing = batch.playing
+                        if not batch.observe(now_t, perc, batch_ready):
+                            self._ctrl.release_all()
+                            if batch.can_click(now_t, batch_ready, bcfg.restart_delay_s):
+                                fresh_win = self._find_window()
+                                if (
+                                    fresh_win is None
+                                    or fresh_win.minimized
+                                    or fresh_win.client_rect_screen != cached_win.client_rect_screen
+                                    or not self._window_provider.is_foreground(fresh_win.hwnd)
+                                ):
+                                    _interrupt_observation()
+                                    cached_win = None
+                                    self._active_hwnd_box[0] = 0
+                                else:
+                                    click_t = time.perf_counter()
+                                    if (
+                                        self._hk.is_active
+                                        and not self._hk.stop_event.is_set()
+                                        and self._hk.pause_count == pause_count
+                                        and batch.stop_reason(click_t) is None
+                                    ):
+                                        sent = self._click_restart(fresh_win, restart_rng)
+                                        batch.record_click(click_t, sent)
+                                        if sent:
+                                            print(f"[自动启动] 已点击重新开始，等待第 {batch.completed_runs + 1} 局开局。")
+                            self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
+                            continue
+                        if batch.playing and not was_playing:
+                            next_start_observed = True
+
                     last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
+                    if run_timing is not None and not last_frame_playing:
+                        run_timing.intervals.break_sequence()
 
                     # Finalize previous run before recording confirmed gameplay on early restart.
                     if pending_settlement and not perc.is_transition and perc.state in (
-                        GameState.LOADING,
                         GameState.COUNTDOWN,
                         GameState.PLAYING,
                     ):
@@ -396,6 +546,11 @@ class BotRunner:
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
 
+                    # Time the tracking, policy and dispatch path only for actual SPACE input samples.
+                    decision_t0 = (
+                        time.perf_counter() if run_timing is not None and last_frame_playing else None
+                    )
+                    input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
                     dec: ActionDecision = self._policy.step(ts)
 
@@ -408,8 +563,13 @@ class BotRunner:
                             _interrupt_observation()
                             self._hk.stop_event.wait(0.05)
                             continue
+                        input_sent = True
                     elif not dec.desired_space_down and is_down:
-                        self._ctrl.up("space")
+                        input_sent = self._ctrl.up("space")
+
+                    if run_timing is not None and decision_t0 is not None:
+                        input_ms = (time.perf_counter() - decision_t0) * 1000.0 if input_sent else None
+                        run_timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
 
@@ -421,6 +581,8 @@ class BotRunner:
                             in_run = True
                             run_start_t = now_t
                             run_start_observed = next_start_observed
+                            if run_start_observed and (not perc.player.detected or (perc.hp_ratio or 0.0) < 0.80):
+                                run_start_observed = False
                             next_start_observed = None
                         last_playing_t = now_t
                         run_frames += 1
@@ -591,24 +753,14 @@ class BotRunner:
                                     grab_ms=grab_ms,
                                 )
                             )
-                    elif perc.state == GameState.SETTLEMENT and in_run:
-                        if not save_enabled:
-                            avg_g = run_grab_ms / max(1, run_frames)
-                            avg_i = run_infer_ms / max(1, run_frames)
-                            print(
-                                f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
-                                f"受伤={run_damage_hits} 空钩={run_grapple_whiffs} 进RUSH={run_rush_entries} "
-                                f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
-                            )
-                            completed_runs += 1
-                            _reset_run_stats()
-                        else:
-                            if not pending_settlement:
-                                pending_settlement = True
-                                pending_settlement_t0 = now_t
+                    elif perc.state == GameState.SETTLEMENT and in_run and (batch is None or batch_ready):
+                        if not pending_settlement:
+                            pending_settlement = True
+                            pending_settlement_t0 = now_t
+                        if save_enabled:
                             last_settlement_canvas = canvas.copy()
-                            if is_settlement_ready(canvas, vcfg):
-                                _submit_pending_run()
+                        if batch_ready or is_settlement_ready(canvas, vcfg):
+                            _submit_pending_run()
 
                     if pending_settlement and (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
                         _submit_pending_run()
@@ -618,7 +770,8 @@ class BotRunner:
 
                     # Batch max-runs completion gate (works across ready, timeout, early-restart, --no-save-runs)
                     if (
-                        bcfg.auto_restart
+                        batch is None
+                        and bcfg.auto_restart
                         and bcfg.max_runs > 0
                         and completed_runs >= bcfg.max_runs
                         and not pending_settlement
@@ -629,7 +782,8 @@ class BotRunner:
 
                     # Safe auto-restart click on ready SETTLEMENT screen
                     if (
-                        bcfg.auto_restart
+                        batch is None
+                        and bcfg.auto_restart
                         and self._hk.is_active
                         and not self._hk.stop_event.is_set()
                         and perc.state == GameState.SETTLEMENT
@@ -642,7 +796,7 @@ class BotRunner:
                                 (now_t - settlement_ready_t) >= bcfg.restart_delay_s
                                 and (now_t - last_restart_click_t) >= bcfg.restart_retry_s
                             ):
-                                fresh_win = self._window_provider.find_window()
+                                fresh_win = self._find_window()
                                 cached_win = fresh_win
                                 last_win_query = now_t
                                 self._active_hwnd_box[0] = fresh_win.hwnd if fresh_win is not None else 0
@@ -653,21 +807,9 @@ class BotRunner:
                                     and fresh_win.client_rect_screen.width > 0
                                     and fresh_win.client_rect_screen.height > 0
                                     and self._window_provider.is_foreground(fresh_win.hwnd)
+                                    and self._click_restart(fresh_win, restart_rng)
                                 ):
-                                    dx = restart_rng.uniform(-18.0, 18.0) if bcfg.enable_human_jitter else 0.0
-                                    dy = restart_rng.uniform(-6.0, 6.0) if bcfg.enable_human_jitter else 0.0
-                                    cx, cy = norm_to_client(
-                                        715.0 + dx,
-                                        633.0 + dy,
-                                        fresh_win.client_rect_screen.width,
-                                        fresh_win.client_rect_screen.height,
-                                        self._cfg.capture.out_w,
-                                        self._cfg.capture.out_h,
-                                    )
-                                    sx = fresh_win.client_rect_screen.left + int(round(cx))
-                                    sy = fresh_win.client_rect_screen.top + int(round(cy))
-                                    if self._ctrl.click_screen(sx, sy, hold_s=0.055):
-                                        print(f"[自动重开] 点击重新开始 (已完成第 {completed_runs} 局)")
+                                    print(f"[自动重开] 点击重新开始 (已完成第 {completed_runs} 局)")
 
                     if self._debug_window:
                         vis = draw_perception_overlay(canvas, perc, vcfg)

@@ -12,6 +12,7 @@ import tomllib
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 from typing import Sequence
 
 import cv2
@@ -36,6 +37,7 @@ from coinrush.recorder import (
 )
 from coinrush.replay import run_replay
 from coinrush.sim import NoiseProfile, SimSuiteReport, WorldConfig, evaluate_policy_suite, tune_bot_config
+from coinrush.sim.scoring import ScoringSuiteReport, evaluate_scoring_suite
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
@@ -346,13 +348,18 @@ def cmd_run(
     no_save_runs: bool = False,
     auto_restart: bool = False,
     max_runs: int | None = None,
+    *,
+    auto_start: bool = False,
 ) -> int:
-    """Run live non-blocking auto-play bot with F8 start/pause and F9 stop."""
+    """Run a live session started manually or from a confirmed settlement page."""
     if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
         print(
             "[错误] 自动跑图要求 capture.out_w=1280 且 capture.out_h=720。",
             file=sys.stderr,
         )
+        return 2
+    if auto_start and max_runs not in (None, 1, 2):
+        print("[错误] --auto-start 只允许 --max-runs 1 或 2。", file=sys.stderr)
         return 2
     if max_runs is not None and max_runs < 0:
         print("[错误] --max-runs 不能为负数。", file=sys.stderr)
@@ -374,23 +381,38 @@ def cmd_run(
         bot_cfg = replace(bot_cfg, enable_human_jitter=False)
     if no_save_runs:
         bot_cfg = replace(bot_cfg, save_run_logs=False, save_death_clip=False, save_event_clips=False)
-    if auto_restart:
+    if auto_start:
+        bot_cfg = replace(bot_cfg, auto_restart=True, max_runs=1 if max_runs is None else max_runs)
+    elif auto_restart:
         bot_cfg = replace(bot_cfg, auto_restart=True)
-    if max_runs is not None:
+    if not auto_start and max_runs is not None:
         bot_cfg = replace(bot_cfg, max_runs=max_runs)
 
     toggle_name = cfg.hotkeys.toggle.upper()
     stop_name = cfg.hotkeys.stop.upper()
     print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
-    if bot_cfg.auto_restart:
-        limit_s = f"{bot_cfg.max_runs} 局" if bot_cfg.max_runs > 0 else "不限局数"
-        print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，F8 暂停，F9 急停）。")
-    print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
+    if auto_start:
+        print(
+            f"[自动启动] 请切回《MADE IN RUSH》结算页，等待自动开局，最多 {bot_cfg.max_runs} 局。"
+            f"按 {toggle_name} 暂停或继续，按 {stop_name} 或 Ctrl+C 急停退出。"
+        )
+    else:
+        if bot_cfg.auto_restart:
+            limit_s = f"{bot_cfg.max_runs} 局" if bot_cfg.max_runs > 0 else "不限局数"
+            print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，{toggle_name} 暂停，{stop_name} 急停）。")
+        print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
 
     active_hwnd_box = [target.hwnd]
+    hk = HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop, initially_active=auto_start)
+
+    def can_send_input() -> bool:
+        if auto_start and (not hk.is_active or hk.stop_event.is_set()):
+            return False
+        return active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0]
+
     ctrl = KeyController(
         backend=SendInputKeyBackend(),
-        is_foreground=lambda: active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0],
+        is_foreground=can_send_input,
         humanizer=Humanizer(cfg.humanizer),
         mouse_backend=SendInputMouseBackend(),
     )
@@ -399,7 +421,7 @@ def cmd_run(
     policy = BotPolicy(bot_cfg, ref_player_x=cfg.vision.ref_player_x)
     win_provider = Win32WindowProvider(cfg.window, backend)
 
-    with HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop) as hk:
+    with hk:
         runner = BotRunner(
             capture_source=Capture(),
             window_provider=win_provider,
@@ -412,6 +434,7 @@ def cmd_run(
             active_hwnd_box=active_hwnd_box,
             bot_cfg=bot_cfg,
             debug_window=debug_window,
+            auto_start_target=target if auto_start else None,
         )
         return runner.run()
 
@@ -433,20 +456,20 @@ def cmd_sim_eval(
     fps: float,
     noisy: bool,
     no_jitter: bool,
+    scoring: bool = False,
 ) -> int:
     """Run closed-loop 2D simulation evaluation over procedural tracks."""
     if episodes <= 0 or not math.isfinite(fps) or fps <= 0:
         print("[错误] --episodes 和 --fps 必须为有限正数。", file=sys.stderr)
         return 2
     bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
-    rep = evaluate_policy_suite(
-        bot_cfg=bot_cfg,
-        vision_cfg=cfg.vision,
-        episodes=episodes,
-        seed=seed,
-        noise_cfg=NoiseProfile(enabled=noisy),
-        world_cfg=WorldConfig(sim_fps=fps),
-    )
+    noise_cfg = NoiseProfile(enabled=noisy)
+    world_cfg = WorldConfig(sim_fps=fps)
+    if scoring:
+        scores = evaluate_scoring_suite(bot_cfg, cfg.vision, episodes, seed, noise_cfg, world_cfg)
+        rep = scores.survival
+    else:
+        rep = evaluate_policy_suite(bot_cfg, cfg.vision, episodes, seed, noise_cfg, world_cfg)
     print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
     print(f"  {_format_sim_outcomes(rep)}")
     print(
@@ -454,7 +477,39 @@ def cmd_sim_eval(
         f"均时长={rep.avg_duration_s:.2f}s 均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
     )
     print(f"  终局分布: {rep.death_causes}")
+    if scoring:
+        _print_scoring_report(scores, seed)
     return 0
+
+
+def _print_scoring_report(report: ScoringSuiteReport, seed: int) -> None:
+    results = report.results
+    rounds = [rush for result in results for rush in result.rush_rounds]
+    gold = sum(r.gold_coins for r in results)
+    silver = sum(r.silver_coins for r in results)
+    rush_points = sum(r.coin_points for r in rounds)
+    total_points = 2 * gold + silver
+    hp_restored = sum(r.healed_hp for r in results)
+    print(f"=== 收益仿真（种子 {seed}～{seed + len(results) - 1}，分数为离线估算） ===")
+    print(
+        f"  估算总分中位数={median(r.estimated_score for r in results):g} | "
+        f"金币点中位数={median(r.coin_points for r in results):g} | "
+        f"提前失败={len(results) - report.survival.survival_count}/{len(results)}"
+    )
+    print(
+        f"  金={gold} 银={silver} | 金币点 普通={total_points - rush_points} RUSH={rush_points} | "
+        f"巧克力={sum(r.chocolate_count for r in results)} 有效回血={hp_restored:.1%}（跨局合计） | "
+        f"蓝图={sum(r.blueprint_count for r in results)} RUSH={len(rounds)}（完成 {sum(r.completed for r in rounds)}）"
+    )
+    for result in results:
+        for i, rush in enumerate(result.rush_rounds, 1):
+            status = "完成" if rush.completed else "截断"
+            print(
+                f"  种子 {result.survival.seed} 第 {i} 轮 RUSH（{status}） "
+                f"{rush.start_s:.2f}～{rush.end_s:.2f}s | 距离 +{rush.distance_m}m | "
+                f"金 +{rush.gold_coins} 银 +{rush.silver_coins} | 金币点 +{rush.coin_points} | "
+                f"估算分 +{rush.estimated_score_delta}"
+            )
 
 
 def cmd_sim_tune(
@@ -514,8 +569,9 @@ def cmd_run_report(
     recheck_ocr: bool = False,
     json_output: bool = False,
     show_review: bool = False,
+    show_timing: bool = False,
 ) -> int:
-    """Print run quality, score statistics, and the optional review queue."""
+    """Print run quality, score statistics, and optional timing and review details."""
     for option, count in (("--last", last_n), ("--first", first_n)):
         if count is not None and count <= 0:
             print(f"[错误] {option} 必须大于 0。", file=sys.stderr)
@@ -565,6 +621,34 @@ def cmd_run_report(
             f"空钩 {summary['total_grapple_whiffs']} 次（{summary['grapple_whiff_runs']} 局） | "
             f"进 RUSH {summary['total_rush_entries']} 次（{summary['rush_runs']} 局）"
         )
+    if show_timing:
+        for record in summary["records"]:
+            run_id = record["run_dir"] or record["timestamp"]
+            timing = record["frame_timing"]
+            if timing is None:
+                print(f"  帧耗时 {run_id} | 无有效样本")
+                continue
+            source = "终局片段" if timing["source"] == "terminal_trace" else "运行期观测"
+            fps = timing["effective_fps"]
+            fps_s = f"{fps:.1f}" if fps is not None else "-"
+            slow = timing["slow_frame_count"]
+            threshold = timing["slow_frame_threshold_ms"]
+            slow_s = f"{slow} 帧（间隔 > {threshold:.1f} ms）" if slow is not None else "-"
+            print(f"  帧耗时 {run_id}（{source}）| 有效 FPS {fps_s} | 慢帧 {slow_s}")
+            metrics = []
+            for label, key in (
+                ("帧间隔", "frame_interval_ms"), ("抓图", "grab_ms"),
+                ("识别", "infer_ms"), ("决策至输入", "decision_to_input_ms"),
+            ):
+                metric = timing[key]
+                if metric is None:
+                    metrics.append(f"{label} -")
+                    continue
+                count = metric["count"]
+                sample_count = metric["sample_count"]
+                samples = f"{count} 样本" if count == sample_count else f"抽样 {sample_count}/{count}"
+                metrics.append(f"{label} {metric['p50_ms']:.1f}/{metric['p95_ms']:.1f} ms（{samples}）")
+            print(f"    P50/P95 | {' | '.join(metrics)}")
     if show_review:
         for record in summary["records"]:
             selected = record["selected"]
@@ -693,8 +777,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--debug-window", action="store_true", help="显示实时识别与决策调试窗口（会略微降低帧率）")
     run_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
     run_p.add_argument("--no-save-runs", action="store_true", help="关闭结算自动 OCR 汇总与复盘包保存")
+    run_p.add_argument("--auto-start", action="store_true", help="识别前台结算页后直接开局，默认一局，无需按 F8")
     run_p.add_argument("--auto-restart", action="store_true", help="结算页自动点击“重新开始”连跑多局")
-    run_p.add_argument("--max-runs", type=int, default=None, help="配合 --auto-restart 使用，跑满 N 局后自动停止（0=不限）")
+    run_p.add_argument("--max-runs", type=int, default=None, help="--auto-start 仅接受 1 或 2，--auto-restart 接受 0（不限）或正整数")
 
     rep_p = sub.add_parser("run-report", help="离线汇总完整局、可信成绩与结算复核")
     report_window = rep_p.add_mutually_exclusive_group()
@@ -702,6 +787,7 @@ def build_parser() -> argparse.ArgumentParser:
     report_window.add_argument("--first", type=int, help="仅统计最早 N 局，复现历史批次")
     rep_p.add_argument("--recordings-dir", type=Path, help="读取指定录制目录，默认使用配置")
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
+    rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
@@ -719,6 +805,7 @@ def build_parser() -> argparse.ArgumentParser:
     se_p.add_argument("--fps", type=float, default=40.0, help="仿真帧率（默认 40）")
     se_p.add_argument("--noisy", action="store_true", help="开启翻滚/遮挡/帧率抖动噪声模型")
     se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
+    se_p.add_argument("--scoring", action="store_true", help="加入道具和 Coin Rush，输出离线收益估算")
 
     st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
     st_p.add_argument("--trials", type=int, default=24, help="候选参数采样数量（默认 24）")
@@ -766,16 +853,18 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             args.no_save_runs,
             args.auto_restart,
             args.max_runs,
+            auto_start=args.auto_start,
         )
     if args.command == "run-report":
         return cmd_run_report(
             cfg, args.last, first_n=args.first, recordings_dir=args.recordings_dir,
             recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
+            show_timing=args.timing,
         )
     if args.command == "fault-eval":
         return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)
     if args.command == "sim-eval":
-        return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter)
+        return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter, args.scoring)
     if args.command == "sim-tune":
         return cmd_sim_tune(
             cfg,
