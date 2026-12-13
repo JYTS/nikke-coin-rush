@@ -560,6 +560,53 @@ def cmd_sim_tune(
     return 0
 
 
+def _print_pickup_evidence(run_id: str, evidence: dict) -> None:
+    items, rush = evidence["items"], evidence["rush"]
+    if items is None:
+        print(f"  拾取 {run_id} | 无逐帧拾取记录")
+    else:
+        print(f"  拾取 {run_id} | 可见 / 估计可达 / 尝试 / 可能 / 确认 / 漏取 / 未知")
+        fields = ("visible", "reachable_estimate", "attempted", "possible", "confirmed", "missed", "unknown")
+        for kind, label in (("chocolate", "巧克力"), ("blueprint", "蓝图")):
+            counts = items[kind]
+            values = " / ".join(str(counts[key]) for key in fields)
+            reasons = "、".join(f"{key}×{value}" for key, value in counts["uncollected_reasons"].items())
+            print(f"    {label} {values}" + (f" | {reasons}" if reasons else ""))
+        if evidence["omitted_tracks"] or evidence["dropped_detections"]:
+            print(f"    达到记录上限 | 省略轨迹 {evidence['omitted_tracks']}，丢弃检测 {evidence['dropped_detections']}")
+
+    observed = rush["observed_entry_count"]
+    if observed is None and rush.get("reported_entry_count") is not None:
+        count = f"历史汇总 {rush['reported_entry_count']} 次"
+    else:
+        count = f"观测到 {observed} 次进场" if observed is not None else "进场次数未知"
+        if rush.get("reported_entry_count") not in (None, observed):
+            count += f"，历史汇总 {rush['reported_entry_count']} 次"
+    if rush["omitted_rounds"]:
+        count += f"，省略 {rush['omitted_rounds']} 段明细"
+    print(f"    RUSH {count}")
+
+    def time_label(t: float | None) -> str:
+        return "未知" if t is None else f"{t:.3f}s"
+
+    for round_ in rush["rounds"]:
+        start, end = time_label(round_["start_s"]), time_label(round_["end_s"])
+        delta = round_["delta"]
+        if delta is None:
+            points = f"金币点未知（{round_['unknown_reason']}）"
+        else:
+            points = f"金币点 +{delta['coin_point']}（金 +{delta['gold']}，银 +{delta['silver']}）"
+        print(f"      {start} → {end} | {points}")
+
+
+def _print_pickup_report(summary: dict) -> None:
+    for record in summary["records"]:
+        _print_pickup_evidence(record["run_dir"] or record["timestamp"], record["pickup_evidence"])
+    for observation in summary["unfinished_pickup_observations"]:
+        label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
+        _print_pickup_evidence(label, observation["pickup_evidence"])
+
+
 def cmd_run_report(
     cfg: AppConfig,
     last_n: int | None = None,
@@ -570,6 +617,7 @@ def cmd_run_report(
     json_output: bool = False,
     show_review: bool = False,
     show_timing: bool = False,
+    show_pickups: bool = False,
 ) -> int:
     """Print run quality, score statistics, and optional timing and review details."""
     for option, count in (("--last", last_n), ("--first", first_n)):
@@ -577,12 +625,16 @@ def cmd_run_report(
             print(f"[错误] {option} 必须大于 0。", file=sys.stderr)
             return 2
     root = recordings_dir if recordings_dir is not None else Path(cfg.recording.dir)
-    summary = summarize_runs(root, last_n=last_n, first_n=first_n, recheck_ocr=recheck_ocr)
+    summary = summarize_runs(
+        root, last_n=last_n, first_n=first_n, recheck_ocr=recheck_ocr, include_pickups=show_pickups,
+    )
     if json_output:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     if not summary["count"]:
         print(f"暂无跑局记录（{root / 'runs.csv'}）")
+        if show_pickups:
+            _print_pickup_report(summary)
         return 0
 
     def value(key: str, spec: str = "g") -> str:
@@ -649,6 +701,8 @@ def cmd_run_report(
                 samples = f"{count} 样本" if count == sample_count else f"抽样 {sample_count}/{count}"
                 metrics.append(f"{label} {metric['p50_ms']:.1f}/{metric['p95_ms']:.1f} ms（{samples}）")
             print(f"    P50/P95 | {' | '.join(metrics)}")
+    if show_pickups:
+        _print_pickup_report(summary)
     if show_review:
         for record in summary["records"]:
             selected = record["selected"]
@@ -788,6 +842,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recordings-dir", type=Path, help="读取指定录制目录，默认使用配置")
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
+    rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
@@ -859,7 +914,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_run_report(
             cfg, args.last, first_n=args.first, recordings_dir=args.recordings_dir,
             recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
-            show_timing=args.timing,
+            show_timing=args.timing, show_pickups=args.pickups,
         )
     if args.command == "fault-eval":
         return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)

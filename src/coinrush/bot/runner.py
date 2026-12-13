@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 import logging
 from pathlib import Path
 import random
+from threading import BoundedSemaphore
 import time
 from typing import Protocol
 
@@ -21,9 +22,11 @@ from coinrush.bot.flight_log import (
     RecordedEvent,
     TraceEntry,
     classify_death,
+    save_pickup_observation,
     save_run_artifacts,
 )
 from coinrush.bot.frame_timing import RunTiming
+from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
@@ -178,6 +181,8 @@ class BotRunner:
         run_grab_ms = 0.0
         run_infer_ms = 0.0
         run_timing = RunTiming(bcfg.target_fps) if save_enabled else None
+        run_pickups = PickupStats(bcfg, vcfg.ref_player_x) if save_enabled else None
+        pickup_ocr_slots = BoundedSemaphore(2)
         prev_state = "IDLE"
         game_over_pending_frames = 0
         pending_settlement = False
@@ -201,7 +206,7 @@ class BotRunner:
 
         def _reset_run_stats() -> None:
             nonlocal in_run, run_start_t, run_start_observed, last_playing_t, run_jumps, run_grapples
-            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state, run_timing
+            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state, run_timing, run_pickups
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
             nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
             nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
@@ -218,6 +223,7 @@ class BotRunner:
             run_infer_ms = 0.0
             if run_timing is not None:
                 run_timing = RunTiming(bcfg.target_fps)
+                run_pickups = PickupStats(bcfg, vcfg.ref_player_x)
             prev_state = "IDLE"
             game_over_pending_frames = 0
             pending_settlement = False
@@ -254,13 +260,49 @@ class BotRunner:
                     }
                 )
 
+        def _reserve_pickup_ocr(pickups: PickupStats) -> bool:
+            reserved = pickups.rush.needs_ocr and pickup_ocr_slots.acquire(blocking=False)
+            if not reserved:
+                pickups.rush.discard_images()
+            return reserved
+
+        def _pickup_summary(pickups: PickupStats, reserved: bool) -> dict:
+            try:
+                read_rows = getattr(self._ocr_backend, "recognize_png_with_rows", None) if reserved else None
+                return pickups.summary(read_rows)
+            finally:
+                if reserved:
+                    pickup_ocr_slots.release()
+
+        def _submit_unsettled_pickups(reason: str) -> None:
+            if run_pickups is None or not in_run:
+                return
+            run_pickups.interrupt(reason)
+            if not run_pickups.has_evidence:
+                return
+
+            def save_partial(pickups: PickupStats, reserved: bool) -> None:
+                try:
+                    save_pickup_observation(out_root, reason, _pickup_summary(pickups, reserved))
+                except Exception:
+                    logger.exception("后台保存中断的道具观察失败")
+
+            executor.submit(save_partial, run_pickups, _reserve_pickup_ocr(run_pickups))
+
         def _finalize_worker(
             entries: list[TraceEntry],
             s_canvas: np.ndarray | None,
             stats: dict,
             events: list[RecordedEvent],
+            pickups: PickupStats | None,
+            reserved: bool,
         ) -> None:
             try:
+                if pickups is not None:
+                    try:
+                        stats["pickup_evidence"] = _pickup_summary(pickups, reserved)
+                    except Exception:
+                        logger.exception("后台汇总道具观察失败")
                 settlement = (
                     read_settlement(s_canvas, backend=self._ocr_backend)
                     if s_canvas is not None
@@ -350,14 +392,25 @@ class BotRunner:
                 stats["frame_timing"] = run_timing.summary()
             if run_frames > 0 or s_canvas is not None:
                 completed_runs += 1
+            pickups = run_pickups
+            if pickups is not None:
+                pickups.interrupt("settlement")
             _reset_run_stats()
             if entries or s_canvas is not None:
-                executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap)
+                reserved = _reserve_pickup_ocr(pickups) if pickups is not None else False
+                executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap, pickups, reserved)
 
-        def _interrupt_observation() -> None:
+        def _break_observation(reason: str) -> None:
+            if run_timing is not None:
+                run_timing.intervals.break_sequence()
+            if run_pickups is not None:
+                run_pickups.interrupt(reason)
+
+        def _interrupt_observation(reason: str) -> None:
             nonlocal next_start_observed, run_start_observed, last_countdown_t, restart_transition
             terminal_guard.interrupt()
             self._reset_control()
+            _break_observation(reason)
             last_countdown_t = None
             restart_transition = False
             if batch is not None:
@@ -371,6 +424,7 @@ class BotRunner:
             else:
                 if in_run:
                     next_start_observed = False if last_frame_playing else None
+                    _submit_unsettled_pickups(reason)
                 elif next_start_observed is True:
                     next_start_observed = None
                 _reset_run_stats()
@@ -388,12 +442,12 @@ class BotRunner:
                         current_pause_count = self._hk.pause_count
                         if current_pause_count != pause_count:
                             pause_count = current_pause_count
-                            _interrupt_observation()
+                            _interrupt_observation("paused")
 
                     if not self._hk.is_active:
                         settlement_ready_t = None
                         if was_active or self._ctrl.pressed_keys or pending_settlement:
-                            _interrupt_observation()
+                            _interrupt_observation("paused")
                             if was_active:
                                 print("[暂停] 已暂停并释放按键（按 F8 继续，F9 退出）。")
                         else:
@@ -423,7 +477,7 @@ class BotRunner:
                     ):
                         settlement_ready_t = None
                         if batch is not None or self._ctrl.pressed_keys or in_run or pending_settlement or next_start_observed is True:
-                            _interrupt_observation()
+                            _interrupt_observation("focus_lost")
                         else:
                             terminal_guard.interrupt()
                             self._ctrl.release_all()
@@ -443,15 +497,14 @@ class BotRunner:
                     grab_ms = (time.perf_counter() - g0) * 1000.0
                     if canvas is None:
                         settlement_ready_t = None
-                        _interrupt_observation()
+                        _interrupt_observation("capture_failed")
                         self._hk.stop_event.wait(0.05)
                         continue
 
                     now_t = time.perf_counter()
                     perc = self._detector.analyze(canvas)
                     if self._hk.stop_event.is_set() or not self._hk.is_active:
-                        if run_timing is not None:
-                            run_timing.intervals.break_sequence()
+                        _break_observation("stopped" if self._hk.stop_event.is_set() else "paused")
                         continue
 
                     if perc.state == GameState.COUNTDOWN:
@@ -475,6 +528,7 @@ class BotRunner:
 
                     if perc.state == GameState.PAUSED:
                         self._reset_control()
+                        _break_observation("paused")
                         if batch is not None:
                             batch.interrupt(now_t)
                             if batch.playing and in_run:
@@ -489,7 +543,7 @@ class BotRunner:
                         if batch.stop_reason(time.perf_counter()) is not None or self._hk.pause_count != pause_count:
                             continue
                         if not self._window_provider.is_foreground(cached_win.hwnd):
-                            _interrupt_observation()
+                            _interrupt_observation("focus_lost")
                             cached_win = None
                             self._active_hwnd_box[0] = 0
                             continue
@@ -508,7 +562,7 @@ class BotRunner:
                                     or fresh_win.client_rect_screen != cached_win.client_rect_screen
                                     or not self._window_provider.is_foreground(fresh_win.hwnd)
                                 ):
-                                    _interrupt_observation()
+                                    _interrupt_observation("focus_lost")
                                     cached_win = None
                                     self._active_hwnd_box[0] = 0
                                 else:
@@ -541,6 +595,8 @@ class BotRunner:
 
                     if perc.state == GameState.COUNTDOWN:
                         if in_run:
+                            self._ctrl.release_all()
+                            _submit_unsettled_pickups("new_countdown")
                             _reset_run_stats()
                         next_start_observed = True
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
@@ -560,7 +616,7 @@ class BotRunner:
                     elif dec.desired_space_down and not is_down:
                         if not self._ctrl.down("space"):
                             settlement_ready_t = None
-                            _interrupt_observation()
+                            _interrupt_observation("input_failed")
                             self._hk.stop_event.wait(0.05)
                             continue
                         input_sent = True
@@ -572,6 +628,8 @@ class BotRunner:
                         run_timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
+                    if in_run and run_pickups is not None and perc.state != GameState.PLAYING:
+                        run_pickups.interrupt(perc.state.value)
 
                     if perc.state == GameState.PLAYING and (in_run or not perc.is_transition):
                         settlement_ready_t = None
@@ -613,7 +671,9 @@ class BotRunner:
                                 )
                             )
 
-                        run_elapsed = now_t - (run_start_t or now_t)
+                        run_elapsed = now_t - (run_start_t if run_start_t is not None else now_t)
+                        if run_pickups is not None:
+                            run_pickups.observe(run_elapsed, ts, dec.reason, input_sent and actual_down, canvas)
 
                         # Event 1: Mid-run damage hit (0.25s rolling max + 2 consecutive frames + post-RUSH settling)
                         if perc.is_rush or perc.is_transition:
@@ -839,6 +899,8 @@ class BotRunner:
             self._ctrl.release_all()
             if pending_settlement:
                 _submit_pending_run()
+            else:
+                _submit_unsettled_pickups("stopped")
             executor.shutdown(wait=True)
             self._capture.close_thread()
             if self._debug_window:
