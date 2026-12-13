@@ -307,7 +307,7 @@ class BotPolicy:
                         + eff_hi_jitter
                     )
                     ray_lo = (
-                        min(lo_ch, 15.0 + eff_lo_jitter)
+                        min(lo_ch, max(35.0, 35.0 + eff_lo_jitter))
                         if (ts.eff_feet_y < 430.0 or not p.has_ground_under_player)
                         else lo_ch
                     )
@@ -319,13 +319,17 @@ class BotPolicy:
                         eff_vy >= 300.0
                         and (ts.t - self._jump_release_t) >= 0.14
                     )
-                    emergency_hi = min(hi_ch, 325.0 + eff_hi_jitter)
+                    # Cap far grabs near ceiling to prevent claw hitting upper border before chandelier arrives
+                    high_cap = 335.0 if ts.eff_feet_y < 355.0 else (385.0 if ts.eff_feet_y < 378.0 else math.inf)
+                    eff_ray_hi = min(ray_hi, high_cap)
+                    eff_air_hi = min(hi_ch, high_cap)
+                    emergency_hi = min(eff_air_hi, 325.0 + eff_hi_jitter)
                     has_target_ch = any(
                         (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
                         or (
                             (
-                                ray_lo <= ch.dist_px <= hi_ch
-                                or (allow_ray_extend and hi_ch < ch.dist_px <= ray_hi)
+                                ray_lo <= ch.dist_px <= eff_air_hi
+                                or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
                             )
                             and _ray_intercepts_chandelier(
                                 ts.eff_feet_y,

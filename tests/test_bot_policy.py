@@ -914,3 +914,40 @@ def test_tracker_unground_at_520_captures_liftoff_vy_and_ray_extend_300() -> Non
         )
     )
     assert d_fall.state == "GRAPPLING" and d_fall.reason == "grapple_chandelier"
+
+
+def test_tracker_rush_grounded_and_self_chandelier_ceiling_guards() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # 1. In RUSH mode, continuous neon floor keeps feet ~525px; grounded MUST latch with grounded_y_min=495
+    assert tracker.update(0.97, _perc(feet_y=400.0, has_ground=True, is_rush=True)).grounded is False
+    assert tracker.update(1.00, _perc(feet_y=525.0, has_ground=True, is_rush=True)).grounded is False
+    ts_rush = tracker.update(1.03, _perc(feet_y=525.0, has_ground=True, is_rush=True))
+    assert ts_rush.grounded is True
+
+    # 2. Repeated narrow self-bleed chandeliers over high Ade (<395) are rejected even across frames
+    tracker.reset()
+    self_ch1 = Chandelier(bbox=BBox(415, 240, 495, 315), anchor_x=455.0, anchor_y=315.0, dist_px=10.0)
+    self_ch2 = Chandelier(bbox=BBox(409, 240, 497, 315), anchor_x=453.0, anchor_y=315.0, dist_px=8.0)
+    tracker.update(2.00, _perc(feet_y=330.0, has_ground=False, chandeliers=(self_ch1,)))
+    ts_bleed = tracker.update(2.025, _perc(feet_y=347.0, has_ground=False, chandeliers=(self_ch2,)))
+    assert ts_bleed.valid_chandeliers == ()
+
+    # 3. ray_lo stays >= 35.0 even with negative jitter, and high ceiling caps block 345..402px ceiling whiffs
+    jit_cfg = BotConfig(enable_human_jitter=True, dist_jitter_px=8.0)
+    pol = BotPolicy(jit_cfg, ref_player_x=445, rng=random.Random(0))
+    pol._state = "AIRBORNE"
+    pol._latched_dist_jitter_px = -8.0
+    ch_over_head = Chandelier(bbox=BBox(390, 230, 536, 310), anchor_x=463.0, anchor_y=310.0, dist_px=18.0)
+    assert pol.step(
+        TrackedState(3.00, _perc(feet_y=370.0, has_ground=False, cliffs=(CliffSegment(380, 820),), chandeliers=(ch_over_head,)), 700.0, 370.0, 500.0, False, (ch_over_head,))
+    ).desired_space_down is False
+
+    det_pol = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    det_pol._state = "AIRBORNE"
+    det_pol._jump_release_t = 0.50
+    ch_ceil = Chandelier(bbox=BBox(717, 252, 863, 325), anchor_x=790.0, anchor_y=325.0, dist_px=345.0)
+    assert det_pol.step(
+        TrackedState(3.00, _perc(feet_y=343.0, has_ground=False, cliffs=(CliffSegment(400, 860),), chandeliers=(ch_ceil,)), 840.0, 343.0, 1200.0, False, (ch_ceil,))
+    ).desired_space_down is False

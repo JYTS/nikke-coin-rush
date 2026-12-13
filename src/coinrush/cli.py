@@ -16,6 +16,7 @@ from typing import Sequence
 import cv2
 
 from coinrush.bot.eval import evaluate_bot_session
+from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
 from coinrush.bot.flight_log import summarize_runs
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
@@ -531,6 +532,47 @@ def cmd_run_report(cfg: AppConfig, last_n: int | None = None) -> int:
     return 0
 
 
+def cmd_fault_eval(
+    cfg: AppConfig,
+    run_dirs: list[str],
+    last_n: int | None = None,
+    seed: int = 42,
+    no_jitter: bool = False,
+) -> int:
+    """Replay recorded fault events, death tails, and RUSH clips as a regression suite."""
+    if last_n is not None and last_n <= 0:
+        print("[错误] --last 必须大于 0。", file=sys.stderr)
+        return 2
+    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    if run_dirs:
+        dirs = [Path(d) for d in run_dirs]
+        missing = [d for d in dirs if not d.is_dir()]
+        if missing:
+            print(f"[错误] 找不到跑局目录: {missing[0]}", file=sys.stderr)
+            return 2
+    else:
+        dirs = discover_run_dirs(Path(cfg.recording.dir) / "runs", last_n=last_n)
+    if not dirs:
+        print(f"暂无历史黑匣子跑局目录：{Path(cfg.recording.dir) / 'runs'}")
+        return 0
+
+    report = evaluate_fault_bank(dirs, bot_cfg, cfg.vision, seed=seed)
+    print(f"=== 历史实机黑匣子错题集回归 (扫描跑局={report.runs_scanned} | 样本数={report.total_cases}) ===")
+    print(
+        f"  自检假吊灯出爪={report.total_self_chandelier_grapples} | "
+        f"光效假悬崖={report.total_false_interior_cliffs} | "
+        f"悬崖漏跳={report.total_missed_cliff_jumps} | "
+        f"RUSH原地跑={report.total_rush_stuck}"
+    )
+    if report.failed_cases:
+        print("  [回归失败样本]")
+        for c in report.failed_cases:
+            print(f"    - {c.case_id} ({c.kind}, {c.frames}f): {c.note}")
+        return 1
+    print("  全部历史实机错题样本回归通过。")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -576,6 +618,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     rep_p = sub.add_parser("run-report", help="汇总 runs.csv 与事件黑匣子失误统计")
     rep_p.add_argument("--last", type=int, default=None, help="仅统计最近 N 局")
+
+    fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
+    fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
+    fe_p.add_argument("--last", type=int, default=None, help="默认扫描全部，指定时仅评估最近 N 局")
+    fe_p.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")
+    fe_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
 
     se_p = sub.add_parser("sim-eval", help="在 2D 闭环物理模拟器中批量评估当前策略")
     se_p.add_argument("--episodes", type=int, default=30, help="仿真局数（默认 30）")
@@ -633,6 +681,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         )
     if args.command == "run-report":
         return cmd_run_report(cfg, args.last)
+    if args.command == "fault-eval":
+        return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter)
     if args.command == "sim-eval":
         return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter)
     if args.command == "sim-tune":
