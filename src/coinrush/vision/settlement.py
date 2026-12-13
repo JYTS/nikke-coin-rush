@@ -6,6 +6,7 @@ import base64
 import logging
 import re
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol, Sequence
 
@@ -70,7 +71,13 @@ try {
         $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-        foreach ($line in $res.Lines) { Write-Output $line.Text }
+        foreach ($line in $res.Lines) {
+            $ys = @($line.Words | ForEach-Object { $_.BoundingRect.Y + $_.BoundingRect.Height / 2 })
+            if ($ys.Count -gt 0) {
+                $y = [int]($ys[0])
+                Write-Output ("{0}`t{1}" -f $y, $line.Text)
+            }
+        }
     } finally {
         $ras.Dispose()
     }
@@ -86,6 +93,9 @@ class SettlementResult:
     coin_point: int | None
     total_score: int | None
     raw_lines: tuple[str, ...] = ()
+    raw_values: tuple[int | None, int | None, int | None] | None = None
+    confidence: str = "unverified"
+    review_reasons: tuple[str, ...] = ()
 
 
 class OcrBackend(Protocol):
@@ -99,6 +109,9 @@ class WinRtOcrBackend:
         self._timeout_s = timeout_s
 
     def recognize_png(self, png_bytes: bytes) -> list[str]:
+        return [line for _, line in self.recognize_png_with_rows(png_bytes)]
+
+    def recognize_png_with_rows(self, png_bytes: bytes) -> list[tuple[int, str]]:
         b64 = base64.b64encode(png_bytes).decode("ascii")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -119,7 +132,12 @@ class WinRtOcrBackend:
         if proc.returncode != 0:
             logger.warning("WinRT OCR 返回非零状态 %d: %s", proc.returncode, proc.stderr.strip())
             return []
-        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        lines = []
+        for output in proc.stdout.splitlines():
+            y, sep, line = output.partition("\t")
+            if sep and y.isdecimal() and line.strip():
+                lines.append((int(y), line.strip()))
+        return lines
 
 
 def _validate_frame(frame_bgr: np.ndarray) -> None:
@@ -204,8 +222,7 @@ def _clean_yellow_score(
     return cv2.copyMakeBorder(line, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
 
 
-def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
-    """Crop, binarize, and stack DISTANCE / COIN POINT / 3-view TOTAL SCORE ROIs."""
+def _ocr_rows(frame_bgr: np.ndarray) -> tuple[np.ndarray, ...]:
     _validate_frame(frame_bgr)
     c_dist = _clean_white_on_black(frame_bgr[395:424, 710:770])
     c_coin = _clean_white_on_black(frame_bgr[428:458, 710:790])
@@ -213,7 +230,15 @@ def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
     s1 = _clean_yellow_score(roi_s, fx=2.4, fy=3.2, shear=0.0, dilate_k=0)
     s2 = _clean_yellow_score(roi_s, fx=3.0, fy=3.0, shear=-0.22, dilate_k=2)
     s3 = _clean_yellow_score(roi_s, fx=2.4, fy=3.2, shear=-0.16, dilate_k=0)
-    rows = (c_dist, c_coin, s1, s2, s3)
+    return c_dist, c_coin, s1, s2, s3
+
+
+def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
+    """Crop, binarize, and stack DISTANCE / COIN POINT / 3-view TOTAL SCORE ROIs."""
+    return _stack_rows(_ocr_rows(frame_bgr))
+
+
+def _stack_rows(rows: tuple[np.ndarray, ...]) -> np.ndarray:
     max_w = max(r.shape[1] for r in rows)
 
     def _pad_w(img: np.ndarray) -> np.ndarray:
@@ -224,83 +249,141 @@ def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
     return np.vstack([_pad_w(r) for r in rows])
 
 
-def _extract_digits(tail: str) -> int | None:
-    # Truncate unit suffix before mapping confusable letters
-    cut = re.split(r"[米mM]", tail, maxsplit=1)[0]
-    mapped = cut.translate(_CONFUSABLE_DIGITS)
-    digits = re.sub(r"\D", "", mapped)
-    return int(digits) if digits else None
+_FIELD_LABEL = re.compile(
+    r"^(DIST(?:ANCE)?|COIN(?:\s+POINT)?|(?:TOTAL\s+)?SCORE)\b\s*[:=]?\s*",
+    re.IGNORECASE,
+)
+_DISTANCE_UNIT = re.compile(r"[米mM][^0-9]*$")
+_FIELDS = ("distance_m", "coin_point", "total_score")
+
+
+def _extract_digits(tail: str, *, distance_units: bool = False) -> int | None:
+    if distance_units:
+        tail = _DISTANCE_UNIT.sub("", tail)
+    cut = tail.strip().rstrip("*").strip()
+    mapped = "".join(cut.translate(_CONFUSABLE_DIGITS).split())
+    if not re.fullmatch(r"[0-9]{1,10}|[0-9]{1,3}(?:,[0-9]{3}){1,2}", mapped):
+        return None
+    return int(mapped.replace(",", ""))
+
+
+def _assess_values(
+    values: tuple[list[int], list[int], list[int]],
+    lines: Sequence[str],
+    review_reasons: list[str],
+) -> SettlementResult:
+    distances, coins, scores = values
+    raw = tuple(field[0] if field else None for field in values)
+    distance, coin, score = raw
+    for field, candidates in zip(_FIELDS, values):
+        if not candidates:
+            review_reasons.append(f"missing_{field}")
+    if len(set(distances)) > 1 or len(set(coins)) > 1:
+        review_reasons.append("conflicting_distance_or_coin")
+    if distance is not None and coin is not None and scores:
+        # Approximation observed in saved runs. Use it as a plausibility check,
+        # never as a substitute for the number on the settlement screen.
+        estimate = 100 * distance + 20 * coin
+        tolerance = max(300, 0.12 * estimate)
+        plausible = Counter(s for s in scores if abs(s - estimate) <= tolerance)
+        if plausible:
+            score = min(plausible, key=lambda s: (-plausible[s], abs(s - estimate)))
+            if len(plausible) > 1 and list(plausible.values()).count(plausible[score]) > 1:
+                review_reasons.append("conflicting_score_candidates")
+        else:
+            review_reasons.append("implausible_total_score")
+            repairs = {
+                int("4" + str(s)[1:]) for s in scores if s >= 90_000 and str(s).startswith("9")
+            }
+            near = [s for s in repairs if abs(s - estimate) <= max(300, 0.06 * estimate)]
+            if len(near) == 1:
+                score = near[0]
+                review_reasons.append("inferred_score_correction")
+    elif len(set(scores)) > 1:
+        review_reasons.append("conflicting_score_candidates")
+
+    return SettlementResult(
+        distance, coin, score, tuple(lines), raw,
+        "consistent" if not review_reasons else ("review" if any(values) else "missing"),
+        tuple(review_reasons),
+    )
+
+
+def assess_stored_values(
+    distance_m: int | None, coin_point: int | None, total_score: int | None,
+) -> SettlementResult:
+    """Preserve historical numbers when the original field evidence is unavailable."""
+    values = (distance_m, coin_point, total_score)
+    fields = tuple([value] if value is not None and value >= 0 else [] for value in values)
+    return _assess_values(fields, (), ["missing_ocr_evidence"])
 
 
 def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
-    """Parse anchored or positional OCR lines into distance_m, coin_point, and total_score."""
-    distance_m: int | None = None
-    coin_point: int | None = None
-    total_score: int | None = None
-    score_candidates: list[int] = []
-    unanchored: list[str] = []
+    """Parse legacy OCR text; an isolated unlabeled number has no field identity."""
+    distances: list[int] = []
+    coins: list[int] = []
+    scores: list[int] = []
+    unanchored: list[tuple[int, int, bool]] = []
+    score_rows: list[int] = []
+    for idx, raw in enumerate(lines):
+        line = raw.strip()
+        label = _FIELD_LABEL.match(line)
+        if label:
+            key = label[1].upper()
+            value = _extract_digits(line[label.end():], distance_units=key.startswith("DIST"))
+            field = distances if key.startswith("DIST") else coins if key.startswith("COIN") else scores
+            if field is scores:
+                score_rows.append(idx)
+            if value is not None:
+                field.append(value)
+        elif (value := _extract_digits(line, distance_units=True)) is not None:
+            unanchored.append((idx, value, bool(_DISTANCE_UNIT.search(line))))
 
-    for raw in lines:
-        s = raw.strip()
-        if not s:
-            continue
-        m = re.match(r"^(DIST|COIN|SCORE)\b(.*)$", s, flags=re.IGNORECASE)
-        if m:
-            key = m.group(1).upper()
-            val = _extract_digits(m.group(2))
-            if key == "DIST" and distance_m is None:
-                distance_m = val
-            elif key == "COIN" and coin_point is None:
-                coin_point = val
-            elif key == "SCORE" and val is not None:
-                score_candidates.append(val)
-        else:
-            head = re.split(r"[米mM]", s, maxsplit=1)[0]
-            if any(ch.isdigit() for ch in head):
-                unanchored.append(s)
-
-    if distance_m is None and len(unanchored) >= 1:
-        distance_m = _extract_digits(unanchored[0])
-    if coin_point is None and len(unanchored) >= 2:
-        coin_point = _extract_digits(unanchored[1])
-    if score_candidates:
-        if distance_m is not None:
-            est = (
-                distance_m * 100 + coin_point * 20
-                if coin_point is not None
-                else distance_m * 130
-            )
-            plausible = [v for v in score_candidates if v >= distance_m * 95]
-            pool = plausible if plausible else score_candidates
-            total_score = min(pool, key=lambda v: abs(v - est))
-            # Stylized yellow leading '4' is occasionally misread as '9' (e.g. 429755 -> 929755)
-            s_val = str(total_score)
-            if total_score > est * 1.6 and len(s_val) >= 5 and s_val.startswith("9"):
-                alt = int("4" + s_val[1:])
-                if abs(alt - est) <= est * 0.25:
-                    total_score = alt
-        else:
-            total_score = score_candidates[0]
-    elif total_score is None and len(unanchored) >= 3:
-        total_score = _extract_digits(unanchored[2])
-
-    return SettlementResult(
-        distance_m=distance_m,
-        coin_point=coin_point,
-        total_score=total_score,
-        raw_lines=tuple(lines),
-    )
+    issues: list[str] = []
+    if len(unanchored) == 2 and score_rows and unanchored[-1][0] < score_rows[0] and not distances and not coins:
+        distances.append(unanchored[0][1])
+        coins.append(unanchored[1][1])
+        if unanchored[1][2]:
+            issues.append("ambiguous_field_rows")
+    elif len(unanchored) == 3 and not (distances or coins or score_rows):
+        distances.append(unanchored[0][1])
+        coins.append(unanchored[1][1])
+        scores.append(unanchored[2][1])
+        if any(row[2] for row in unanchored[1:]):
+            issues.append("ambiguous_field_rows")
+    else:
+        distances.extend(value for _, value, has_unit in unanchored if has_unit)
+        if any(not has_unit for _, _, has_unit in unanchored):
+            issues.append("ambiguous_field_rows")
+    return _assess_values((distances, coins, scores), lines, issues)
 
 
 def read_settlement(
     frame_bgr: np.ndarray,
     backend: OcrBackend | None = None,
 ) -> SettlementResult:
-    """Read settlement values from a 1280x720 BGR frame using ``backend``."""
-    strip = build_ocr_strip(frame_bgr)
-    ok, buf = cv2.imencode(".png", strip)
+    """Read settlement values from a 1280x720 BGR frame using the OCR row coordinates."""
+    rows = _ocr_rows(frame_bgr)
+    ok, buf = cv2.imencode(".png", _stack_rows(rows))
     if not ok:
-        return SettlementResult(distance_m=None, coin_point=None, total_score=None, raw_lines=())
+        return parse_ocr_lines(())
     ocr = backend if backend is not None else WinRtOcrBackend()
-    lines = ocr.recognize_png(buf.tobytes())
-    return parse_ocr_lines(lines)
+    if not isinstance(ocr, WinRtOcrBackend):
+        return parse_ocr_lines(ocr.recognize_png(buf.tobytes()))
+
+    positioned = ocr.recognize_png_with_rows(buf.tobytes())
+    cuts = np.cumsum([row.shape[0] for row in rows])
+    by_row: list[list[int]] = [[] for _ in rows]
+    for y, line in positioned:
+        idx = int(np.searchsorted(cuts, y, side="right"))
+        label = _FIELD_LABEL.match(line)
+        value = _extract_digits(line[label.end():] if label else line, distance_units=idx == 0)
+        if idx < len(rows) and value is not None and value not in by_row[idx]:
+            by_row[idx].append(value)
+    issues = ["conflicting_ocr_row"] if any(len(row) > 1 for row in by_row) else []
+    distances, coins, *scores = by_row
+    return _assess_values(
+        (distances, coins, [value for row in scores for value in row]),
+        [line for _, line in positioned],
+        issues,
+    )

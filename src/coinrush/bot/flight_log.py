@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
+import math
+import subprocess
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
+from statistics import median
 from typing import Sequence
 
 import cv2
@@ -18,10 +23,22 @@ from coinrush import __version__
 from coinrush.bot.policy import ActionDecision, _overlaps_rel
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.settlement import SettlementResult
+from coinrush.vision.settlement import (
+    SettlementResult,
+    assess_stored_values,
+    parse_ocr_lines,
+    read_settlement,
+)
 from coinrush.vision.types import FramePerception, GameState
 
 logger = logging.getLogger(__name__)
+
+_SCORE_FIELDS = ("distance_m", "coin_point", "total_score")
+_CLIFF_CAUSES = {"fell_in_cliff", "fell_in_cliff_after_grapple"}
+_KNOWN_CAUSES = _CLIFF_CAUSES | {
+    "hp_drained", "hit_laser_hp_zero", "hit_table_hp_zero", "hit_obstacle_hp_zero",
+}
+_MIN_RUN_S = 10.0
 
 
 @dataclass
@@ -214,6 +231,82 @@ def _write_clip_bundle(
             )
 
 
+@lru_cache(maxsize=1)
+def _code_version() -> dict:
+    """Identify the checkout and the source contents, including local edits."""
+    package = Path(__file__).resolve().parents[1]
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(package), "rev-parse", "--verify", "HEAD"],
+            capture_output=True, text=True, timeout=2, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        commit = result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+
+    source = hashlib.sha256()
+    try:
+        for file in sorted(package.rglob("*.py")):
+            source.update(file.relative_to(package).as_posix().encode("utf-8") + b"\\0")
+            source.update(hashlib.sha256(file.read_bytes()).digest())
+        fingerprint = source.hexdigest()
+    except OSError:
+        fingerprint = None
+    return {"app_version": __version__, "git_commit": commit, "source_sha256": fingerprint}
+
+
+def _settlement_data(settlement: SettlementResult) -> dict:
+    values = {field: getattr(settlement, field) for field in _SCORE_FIELDS}
+    raw = settlement.raw_values if settlement.raw_values is not None else tuple(values.values())
+    return {
+        **values,
+        "raw_values": dict(zip(_SCORE_FIELDS, raw)),
+        "raw_lines": list(settlement.raw_lines),
+        "confidence": settlement.confidence,
+        "review_reasons": list(settlement.review_reasons),
+    }
+
+
+def _completion(stats: dict, settlement: SettlementResult) -> dict:
+    issues: list[str] = []
+    duration = _nonnegative_number(stats.get("duration_s"))
+    frames = _opt_int(stats.get("frames"))
+    start = stats.get("start_observed")
+    distance = settlement.distance_m
+    if duration is None or frames is None:
+        issues.append("missing_timing")
+    if frames is not None and frames < 2:
+        issues.append("insufficient_frames")
+    if duration is not None and duration < _MIN_RUN_S:
+        issues.append("short_run")
+    # Typical historical runs average 13–22 m/s; this deliberately wider bound
+    # only flags disproportionate runs where a start may have been missed.
+    if start is False or (
+        duration is not None and distance is not None and distance > duration * 50 + 100
+    ):
+        issues.append("suspected_midrun_takeover")
+    if start is not True and (
+        distance is None or any(
+            issue in settlement.review_reasons for issue in
+            ("ambiguous_field_rows", "conflicting_distance_or_coin", "conflicting_ocr_row",
+             "missing_ocr_evidence")
+        )
+    ):
+        issues.append("missing_start_evidence")
+    status = "review" if issues else "observed" if start is True else "inferred"
+    return {"status": status, "review_reasons": issues}
+
+
+def _csv_only_meta(out_root: Path, timestamp: str) -> Path:
+    key = hashlib.sha256(timestamp.encode("utf-8")).hexdigest()
+    return out_root / "run-details" / f"{key}.json"
+
+
+def _write_meta(path: Path, meta: dict) -> None:
+    path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def save_run_artifacts(
     out_root: Path,
     entries: Sequence[TraceEntry],
@@ -229,6 +322,28 @@ def save_run_artifacts(
     """Save replayable pre-death clip, event clips, and/or append a row to ``runs.csv``."""
     out_root = Path(out_root)
     run_dir: Path | None = None
+    if not (save_clip or save_csv):
+        return None
+
+    config_snapshot = run_stats.get("config_snapshot")
+    config_fingerprint = None
+    if isinstance(config_snapshot, dict):
+        canonical = json.dumps(
+            config_snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        )
+        config_fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    meta = {
+        "app_version": __version__,
+        "out_size": [1280, 720],
+        "normalized": True,
+        "death_cause": death_cause,
+        "settlement": _settlement_data(settlement),
+        "completion": _completion(run_stats, settlement),
+        "code_version": _code_version(),
+        "config_sha256": config_fingerprint,
+        "run_stats": run_stats,
+        "events": [],
+    }
 
     if save_clip:
         run_dir = _create_unique_run_dir(out_root / "runs")
@@ -265,27 +380,22 @@ def save_run_artifacts(
             if ok_s:
                 (run_dir / "settlement.png").write_bytes(buf_s.tobytes())
 
-        meta = {
-            "app_version": __version__,
-            "out_size": [1280, 720],
-            "normalized": True,
-            "death_cause": death_cause,
-            "settlement": {
-                "distance_m": settlement.distance_m,
-                "coin_point": settlement.coin_point,
-                "total_score": settlement.total_score,
-                "raw_lines": list(settlement.raw_lines),
-            },
-            "run_stats": run_stats,
-            "events": event_summaries,
-        }
-        (run_dir / "meta.json").write_text(
-            json.dumps(meta, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        meta["events"] = event_summaries
+        _write_meta(run_dir / "meta.json", meta)
 
     if save_csv:
         out_root.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).isoformat()
+        if run_dir is None:
+            # Keep the legacy CSV layout even for installations without clips.
+            (out_root / "run-details").mkdir(exist_ok=True)
+            while True:
+                try:
+                    with _csv_only_meta(out_root, timestamp).open("x", encoding="utf-8") as detail:
+                        json.dump(meta, detail, ensure_ascii=False, indent=2)
+                    break
+                except FileExistsError:
+                    timestamp = datetime.now(timezone.utc).isoformat()
         csv_path = out_root / "runs.csv"
         need_header = not csv_path.exists() or csv_path.stat().st_size == 0
         with csv_path.open("a", encoding="utf-8", newline="") as fp:
@@ -316,11 +426,11 @@ def save_run_artifacts(
                     rel_dir = str(run_dir)
             writer.writerow(
                 [
-                    datetime.now(timezone.utc).isoformat(),
+                    timestamp,
                     rel_dir,
                     "" if settlement.distance_m is None else settlement.distance_m,
                     "" if settlement.coin_point is None else settlement.coin_point,
-                    "" if settlement.total_score is None else settlement.total_score,
+                    settlement.total_score if settlement.confidence == "consistent" else "",
                     death_cause,
                     f"{float(run_stats.get('duration_s', 0.0)):.2f}",
                     int(run_stats.get("frames", 0)),
@@ -335,84 +445,192 @@ def save_run_artifacts(
     return run_dir
 
 
-def _opt_int(val: str | None) -> int | None:
-    if val is None:
-        return None
-    s = val.strip()
-    if not s:
-        return None
+def _opt_int(value: object) -> int | None:
     try:
-        return int(s)
+        parsed = int(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else -1
     except ValueError:
         return None
+    return parsed if parsed >= 0 else None
 
 
-def summarize_runs(out_root: Path, last_n: int | None = None) -> dict:
-    """Aggregate ``runs.csv`` and per-run ``meta.json`` telemetry for batch diagnostics."""
+def _nonnegative_number(value: object) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def _read_meta(path: Path | None) -> dict:
+    if path is None:
+        return {}
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _review_row(out_root: Path, row: dict, recheck_ocr: bool) -> dict:
+    directory = (row.get("run_dir") or "").strip()
+    timestamp = (row.get("timestamp") or "").strip()
+    run_dir = out_root / directory if directory else None
+    meta = _read_meta(run_dir / "meta.json" if run_dir else _csv_only_meta(out_root, timestamp))
+    saved = meta.get("settlement")
+    saved = saved if isinstance(saved, dict) else {}
+    stats = meta.get("run_stats")
+    stats = stats.copy() if isinstance(stats, dict) else {}
+    for key in ("duration_s", "frames"):
+        if stats.get(key) is None:
+            stats[key] = row.get(key)
+
+    raw_lines = saved.get("raw_lines")
+    lines = tuple(line for line in raw_lines if isinstance(line, str)) if isinstance(raw_lines, list) else ()
+    csv_raw = {field: row.get(field) for field in _SCORE_FIELDS}
+    csv_values = {field: _opt_int(value) for field, value in csv_raw.items()}
+    saved_values = tuple(_opt_int(saved.get(field)) for field in _SCORE_FIELDS)
+    raw_values = saved.get("raw_values")
+    confidence = saved.get("confidence")
+    saved_reasons = saved.get("review_reasons")
+    has_quality = (
+        isinstance(raw_values, dict)
+        and isinstance(saved_reasons, list)
+        and confidence in ("consistent", "review", "missing")
+        and (confidence != "consistent" or all(value is not None for value in saved_values))
+    )
+    if has_quality:
+        recorded = SettlementResult(
+            *saved_values, lines, tuple(_opt_int(raw_values.get(field)) for field in _SCORE_FIELDS),
+            confidence, tuple(reason for reason in saved_reasons if isinstance(reason, str)),
+        )
+        source = "recorded_ocr"
+    elif lines:
+        recorded = parse_ocr_lines(lines)
+        source = "historical_ocr_text"
+    else:
+        values = tuple(
+            value if value is not None else csv_values[field]
+            for field, value in zip(_SCORE_FIELDS, saved_values)
+        )
+        recorded = assess_stored_values(*values)
+        source = "historical_values"
+
+    selected = recorded
+    recheck = None
+    recheck_status = "not_requested"
+    if recheck_ocr:
+        recheck_status = "missing_image"
+        if run_dir is not None and (image_path := run_dir / "settlement.png").is_file():
+            try:
+                image = cv2.imdecode(np.frombuffer(image_path.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+                recheck = read_settlement(image)
+            except (OSError, ValueError, cv2.error):
+                recheck_status = "invalid_image"
+            else:
+                recheck_status = "no_values" if recheck.confidence == "missing" else "read"
+                if recheck_status == "read":
+                    selected, source = recheck, "settlement_image"
+
+    completion = _completion(stats, selected)
+    return {
+        "timestamp": timestamp,
+        "run_dir": directory,
+        "duration_s": _nonnegative_number(stats.get("duration_s")),
+        "frames": _opt_int(stats.get("frames")),
+        "death_cause": (row.get("death_cause") or meta.get("death_cause") or "unknown").strip() or "unknown",
+        "csv_raw": csv_raw,
+        "csv_values": csv_values,
+        "stored_values": dict(zip(_SCORE_FIELDS, saved_values)),
+        "recorded": _settlement_data(recorded),
+        "selected": _settlement_data(selected),
+        "selected_source": source,
+        "recheck_status": recheck_status,
+        "image_ocr": _settlement_data(recheck) if recheck is not None else None,
+        "completion": completion,
+        "code_version": meta.get("code_version") or {"app_version": meta.get("app_version")},
+        "config_sha256": meta.get("config_sha256"),
+        "damage_hits": _opt_int(stats.get("damage_hits")),
+        "grapple_whiffs": _opt_int(stats.get("grapple_whiffs")),
+        "rush_entries": _opt_int(stats.get("rush_entries")),
+    }
+
+
+def _mean(values: list[int]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def summarize_runs(
+    out_root: Path,
+    last_n: int | None = None,
+    *,
+    first_n: int | None = None,
+    recheck_ocr: bool = False,
+) -> dict:
+    """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
     out_root = Path(out_root)
     csv_path = out_root / "runs.csv"
     if not csv_path.is_file():
-        return {"count": 0}
+        return {"count": 0, "records": []}
 
-    with csv_path.open("r", encoding="utf-8", newline="") as fp:
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
         rows = list(csv.DictReader(fp))
-    if not rows:
-        return {"count": 0}
-
     if last_n is not None and last_n > 0:
         rows = rows[-last_n:]
+    if first_n is not None:
+        rows = rows[:first_n]
+    if not rows:
+        return {"count": 0, "records": []}
 
-    dists = [v for r in rows if (v := _opt_int(r.get("distance_m"))) is not None]
-    coins = [v for r in rows if (v := _opt_int(r.get("coin_point"))) is not None]
-    scores = [v for r in rows if (v := _opt_int(r.get("total_score"))) is not None]
+    records = [_review_row(out_root, row, recheck_ocr) for row in rows]
+    complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
+    ranked = [r["selected"] for r in complete if r["selected"]["confidence"] == "consistent"]
+    dists = [r["distance_m"] for r in ranked]
+    coins = [r["coin_point"] for r in ranked]
+    scores = [r["total_score"] for r in ranked]
 
     death_causes: dict[str, int] = {}
-    for r in rows:
-        cause = (r.get("death_cause") or "unknown").strip() or "unknown"
+    for record in complete:
+        cause = record["death_cause"]
         death_causes[cause] = death_causes.get(cause, 0) + 1
-
-    event_runs = 0
-    total_dmg = 0
-    total_whiffs = 0
-    total_rush = 0
-    for r in rows:
-        rel_dir = (r.get("run_dir") or "").strip()
-        if not rel_dir:
-            continue
-        meta_path = out_root / rel_dir / "meta.json"
-        if not meta_path.is_file():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        rstats = meta.get("run_stats")
-        if isinstance(rstats, dict) and "damage_hits" in rstats:
-            event_runs += 1
-            total_dmg += int(rstats.get("damage_hits", 0) or 0)
-            total_whiffs += int(rstats.get("grapple_whiffs", 0) or 0)
-            total_rush += int(rstats.get("rush_entries", 0) or 0)
-
-    count = len(rows)
+    death_count = sum(death_causes.get(cause, 0) for cause in _KNOWN_CAUSES)
     hp_drained = death_causes.get("hp_drained", 0)
+    cliffs = sum(death_causes.get(cause, 0) for cause in _CLIFF_CAUSES)
+    damage_hits = [r["damage_hits"] for r in complete if r["damage_hits"] is not None]
+    whiffs = [r["grapple_whiffs"] for r in complete if r["grapple_whiffs"] is not None]
+    rush = [r["rush_entries"] for r in complete if r["rush_entries"] is not None]
+    zero_hits = damage_hits.count(0)
     return {
-        "count": count,
+        "count": len(records),
+        "complete_count": len(complete),
+        "observed_starts_count": sum(r["completion"]["status"] == "observed" for r in complete),
+        "score_review_count": sum(r["selected"]["confidence"] != "consistent" for r in records),
+        "short_count": sum("short_run" in r["completion"]["review_reasons"] for r in records),
+        "takeover_count": sum("suspected_midrun_takeover" in r["completion"]["review_reasons"] for r in records),
         "dists_count": len(dists),
-        "avg_distance_m": (sum(dists) / len(dists)) if dists else None,
-        "max_distance_m": max(dists) if dists else None,
-        "min_distance_m": min(dists) if dists else None,
-        "avg_coin_point": (sum(coins) / len(coins)) if coins else None,
+        "avg_distance_m": _mean(dists),
+        "max_distance_m": max(dists, default=None),
+        "min_distance_m": min(dists, default=None),
+        "avg_coin_point": _mean(coins),
         "scores_count": len(scores),
-        "avg_total_score": (sum(scores) / len(scores)) if scores else None,
-        "max_total_score": max(scores) if scores else None,
+        "avg_total_score": _mean(scores),
+        "median_total_score": median(scores) if scores else None,
+        "max_total_score": max(scores, default=None),
+        "death_count": death_count,
         "hp_drained_count": hp_drained,
-        "hp_drained_rate": hp_drained / count,
+        "hp_drained_rate": hp_drained / death_count if death_count else None,
+        "cliff_count": cliffs,
+        "cliff_rate": cliffs / death_count if death_count else None,
         "death_causes": death_causes,
-        "event_runs": event_runs,
-        "total_damage_hits": total_dmg,
-        "avg_damage_hits": (total_dmg / event_runs) if event_runs else None,
-        "total_grapple_whiffs": total_whiffs,
-        "avg_grapple_whiffs": (total_whiffs / event_runs) if event_runs else None,
-        "total_rush_entries": total_rush,
-        "avg_rush_entries": (total_rush / event_runs) if event_runs else None,
+        "event_runs": len(damage_hits),
+        "zero_hit_count": zero_hits,
+        "zero_hit_rate": zero_hits / len(damage_hits) if damage_hits else None,
+        "total_damage_hits": sum(damage_hits),
+        "avg_damage_hits": _mean(damage_hits),
+        "grapple_whiff_runs": len(whiffs),
+        "total_grapple_whiffs": sum(whiffs),
+        "avg_grapple_whiffs": _mean(whiffs),
+        "rush_runs": len(rush),
+        "total_rush_entries": sum(rush),
+        "avg_rush_entries": _mean(rush),
+        "records": records,
     }
