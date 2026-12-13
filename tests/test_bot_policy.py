@@ -387,18 +387,41 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     assert d_over.desired_space_down is False
     assert d_over.state == "AIRBORNE"
 
-    # 2. Fall-velocity grapple lead: high-altitude (y=390) rejects 290px at slow vy=100,
-    #    and catches 290px during fast-fall vy=1300
-    ch_far = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
+    # 2. 2D 45-degree grapple ray model:
+    #    - High-altitude slow fall (y=340, vy=0, dist=255) rejects to prevent early LEFT whiff
+    #    - Mid-air falling into ray (y=375, vy=650, dist=255) catches cleanly
+    #    - High-speed early catch (vx=852, y=380, vy=706, dist=353) fires BEFORE deep fall
+    ch_2d = Chandelier(bbox=BBox(650, 252, 796, 325), anchor_x=723.0, anchor_y=325.0, dist_px=255.0)
     d_high = policy.step(
-        TrackedState(1.28, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 100.0, False, (ch_far,))
+        TrackedState(1.28, _perc(feet_y=340.0, obstacles=(laser,), chandeliers=(ch_2d,)), 700.0, 340.0, 0.0, False, (ch_2d,))
     )
     assert d_high.desired_space_down is False
+    d_fall = policy.step(
+        TrackedState(1.31, _perc(feet_y=375.0, obstacles=(laser,), chandeliers=(ch_2d,)), 700.0, 375.0, 650.0, False, (ch_2d,))
+    )
+    assert d_fall.desired_space_down is True
+    assert d_fall.reason == "grapple_chandelier"
+
+    policy.reset()
+    policy.step(_ts(1.50, _perc(obstacles=(laser,)), vx=852.0))
+    policy.step(_ts(1.60, _perc(feet_y=450.0, obstacles=(laser,)), vx=852.0, grounded=False))
+    ch_fast = Chandelier(bbox=BBox(725, 252, 871, 325), anchor_x=798.0, anchor_y=325.0, dist_px=353.0)
     d_fast = policy.step(
-        TrackedState(1.31, _perc(feet_y=390.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 390.0, 1300.0, False, (ch_far,))
+        TrackedState(1.68, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
     )
     assert d_fast.desired_space_down is True
     assert d_fast.reason == "grapple_chandelier"
+
+    # High-altitude open cliff (y=330, vy=0, has_ground=False) must NOT bypass 2D ray via emergency fallback
+    policy.reset()
+    policy.step(_ts(1.80, _perc(next_cliff_dist_px=60.0), vx=700.0))
+    policy.step(_ts(1.90, _perc(feet_y=400.0, has_ground=False), vx=700.0, grounded=False))
+    cliff_high = CliffSegment(x1=360, x2=900)
+    ch_early = Chandelier(bbox=BBox(635, 252, 781, 325), anchor_x=708.0, anchor_y=325.0, dist_px=240.0)
+    d_cliff_high = policy.step(
+        TrackedState(1.98, _perc(feet_y=330.0, has_ground=False, cliffs=(cliff_high,), chandeliers=(ch_early,)), 700.0, 330.0, 0.0, False, (ch_early,))
+    )
+    assert d_cliff_high.desired_space_down is False
 
     # 3. Blueprint triggers jump_pickup; >=2 elevated safe coins trigger jump_safe_coins
     policy.reset()
@@ -416,8 +439,9 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
 
     # Blocked if cliff/obstacle/chandelier is ahead or ground missing under player
     policy.reset()
+    ch_block = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
     assert policy.step(_ts(4.0, _perc(has_ground=False, collectibles=(c1, c2)), vx=600.0)).reason != "jump_safe_coins"
-    assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_far,)), vx=600.0)).reason != "jump_safe_coins"
+    assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_block,)), vx=600.0)).reason != "jump_safe_coins"
 
 
 def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
@@ -524,7 +548,7 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     policy.step(_ts(7.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
     policy.step(_ts(7.10, _perc(feet_y=360.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False))
     ch_high = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
-    d_gh = policy.step(_ts(7.18, _perc(feet_y=300.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_high,)), vx=840.0, grounded=False))
+    d_gh = policy.step(_ts(7.18, _perc(feet_y=375.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_high,)), vx=840.0, grounded=False))
     assert d_gh.state == "GRAPPLING"
     # At hold=0.28s (t=7.46), Ade reached ceiling and is now falling (y=310, vy=+650) -> early release!
     d_fall_rel = policy.step(

@@ -7,8 +7,8 @@ import random
 from dataclasses import dataclass
 
 from coinrush.bot.config import BotConfig
-from coinrush.bot.tracker import TrackedState
-from coinrush.vision.types import FramePerception, GameState
+from coinrush.bot.tracker import TrackedState, predict_ballistic_y
+from coinrush.vision.types import Chandelier, FramePerception, GameState
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -17,6 +17,46 @@ def _clamp(val: float, lo: float, hi: float) -> float:
 
 def _overlaps_rel(x1: int, x2: int, ref_x: int, lo: float, hi: float) -> bool:
     return x2 >= (ref_x + lo) and x1 <= (ref_x + hi)
+
+
+def _ray_intercepts_chandelier(
+    y0: float,
+    vy0: float,
+    vx: float,
+    ref_x: float,
+    ch: Chandelier,
+    cfg: BotConfig,
+    max_catch_y: float,
+) -> bool:
+    """Simulate the 45-degree claw trajectory and return True on safe chandelier intercept."""
+    x_hand = float(ref_x) + cfg.grapple_hand_dx_px
+    ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
+    ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
+    y_catch_lo = float(ch.bbox.y1) + 0.12 * ch_h
+    y_catch_hi = float(ch.bbox.y1) + 0.65 * ch_h
+    x_pad_l = 0.10 * ch_w
+    x_pad_r = 0.12 * ch_w
+    step_s = 0.005
+    t = cfg.grapple_input_lag_s + step_s
+    while t <= 0.170001:
+        y_feet, _ = predict_ballistic_y(
+            y0,
+            vy0,
+            t,
+            cfg.gravity_px_s2,
+            cfg.max_fall_vy_px_s,
+        )
+        if y_feet > max_catch_y:
+            return False
+        x_claw = x_hand + cfg.grapple_claw_vx_px_s * (t - cfg.grapple_input_lag_s)
+        y_claw = (y_feet - cfg.grapple_hand_dy_px) - (x_claw - x_hand)
+        if y_catch_lo <= y_claw <= y_catch_hi:
+            cx1 = float(ch.bbox.x1) - vx * t
+            cx2 = float(ch.bbox.x2) - vx * t
+            if (cx1 + x_pad_l) <= x_claw <= (cx2 - x_pad_r):
+                return True
+        t += step_s
+    return False
 
 
 @dataclass(frozen=True)
@@ -222,7 +262,35 @@ class BotPolicy:
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
                 lo_ch = cfg.grapple_min_dist_px + eff_lo_jitter
                 hi_ch = air_grapple_max + eff_hi_jitter
-                has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
+                if ts.eff_feet_y is None:
+                    has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
+                else:
+                    max_catch_y = (
+                        max(cfg.grapple_safe_catch_y, 560.0)
+                        if not p.has_ground_under_player
+                        else cfg.grapple_safe_catch_y
+                    )
+                    ray_hi = cfg.grapple_ray_max_dist_px + eff_hi_jitter
+                    low_cliff_emergency = (
+                        (not p.has_ground_under_player and ts.eff_feet_y >= 450.0)
+                        or (ts.vy_px_s > 900.0 and ts.eff_feet_y >= 380.0)
+                    )
+                    has_target_ch = any(
+                        (
+                            lo_ch <= ch.dist_px <= ray_hi
+                            and _ray_intercepts_chandelier(
+                                ts.eff_feet_y,
+                                ts.vy_px_s,
+                                ts.vx_px_s,
+                                self._ref_x,
+                                ch,
+                                cfg,
+                                max_catch_y,
+                            )
+                        )
+                        or (low_cliff_emergency and lo_ch <= ch.dist_px <= hi_ch)
+                        for ch in ts.valid_chandeliers
+                    )
                 if has_target_ch:
                     worth = (
                         p.is_rush

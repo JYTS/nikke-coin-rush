@@ -173,6 +173,15 @@ def test_bot_config_toml_load_and_validation(tmp_path: Path) -> None:
         ("gravity_px_s2", float("nan")),
         ("max_fall_vy_px_s", -100.0),
         ("max_fall_vy_px_s", float("nan")),
+        ("grapple_claw_vx_px_s", 0.0),
+        ("grapple_claw_vx_px_s", float("nan")),
+        ("grapple_input_lag_s", -0.01),
+        ("grapple_input_lag_s", 0.20),
+        ("grapple_hand_dx_px", -1.0),
+        ("grapple_hand_dy_px", -1.0),
+        ("grapple_ray_max_dist_px", 100.0),
+        ("grapple_safe_catch_y", 200.0),
+        ("grapple_safe_catch_y", 800.0),
     ]:
         bad_c10 = AppConfig()
         setattr(bad_c10.bot, field_name, bad_val)

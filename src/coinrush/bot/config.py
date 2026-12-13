@@ -35,6 +35,12 @@ class BotConfig:
     grapple_max_hold_s: float = 0.78
     grapple_travel_px: float = 370.0
     grapple_ceiling_y: float = 240.0
+    grapple_claw_vx_px_s: float = 1900.0
+    grapple_input_lag_s: float = 0.022
+    grapple_hand_dx_px: float = 20.0
+    grapple_hand_dy_px: float = 25.0
+    grapple_ray_max_dist_px: float = 375.0
+    grapple_safe_catch_y: float = 535.0
     tap_mean_ms: float = 95.0
     tap_sd_ms: float = 10.0
     tap_min_ms: float = 70.0
