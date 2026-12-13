@@ -406,13 +406,23 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     policy.step(_ts(1.50, _perc(obstacles=(laser,)), vx=852.0))
     policy.step(_ts(1.60, _perc(feet_y=450.0, obstacles=(laser,)), vx=852.0, grounded=False))
     ch_fast = Chandelier(bbox=BBox(725, 252, 871, 325), anchor_x=798.0, anchor_y=325.0, dist_px=353.0)
-    # 0.084s right after tap_release with noisy vy=-16 must NOT fire at dist=328 (ceiling overshoot)
+    # 1) 0.084s right after tap_release with noisy vy=-16 must NOT fire at dist=328 (worth=True via laser)
     ch_post_jump = Chandelier(bbox=BBox(700, 252, 846, 320), anchor_x=773.0, anchor_y=320.0, dist_px=328.0)
     d_post_jump = policy.step(
-        TrackedState(1.684, _perc(feet_y=476.7, has_ground=False, chandeliers=(ch_post_jump,)), 670.1, 476.7, -16.2, False, (ch_post_jump,))
+        TrackedState(1.684, _perc(feet_y=476.7, has_ground=False, obstacles=(laser,), chandeliers=(ch_post_jump,)), 670.1, 476.7, -16.2, False, (ch_post_jump,))
     )
     assert d_post_jump.desired_space_down is False
-    # After 0.14s post-jump ascent while genuinely falling (vy=706), ray_hi extension fires early at dist=353
+    # 2) Independent dt < 0.14 guard: even when vy=706 >= 450 and ray hits, dist=353 stays blocked before 0.14s
+    d_early_dt = policy.step(
+        TrackedState(1.684, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
+    )
+    assert d_early_dt.desired_space_down is False
+    # 3) Independent vy < 450 guard: even at dt=0.16 >= 0.14 when ray hits, vy=200 < 450 stays blocked at dist=328
+    d_slow_vy = policy.step(
+        TrackedState(1.76, _perc(feet_y=476.7, has_ground=False, obstacles=(laser,), chandeliers=(ch_post_jump,)), 670.1, 476.7, 200.0, False, (ch_post_jump,))
+    )
+    assert d_slow_vy.desired_space_down is False
+    # 4) Both dt >= 0.14 and vy >= 450 satisfied: ray_hi extension fires early at dist=353
     d_fast = policy.step(
         TrackedState(1.76, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
     )
