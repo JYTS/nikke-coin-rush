@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker, TrackedState
+from coinrush.bot.tracker import predict_ballistic_y
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
@@ -161,10 +162,12 @@ def test_tracker_vx_ema_dropout_bridge_and_false_chandelier_filter() -> None:
     assert ts2.vx_px_s == pytest.approx(630.0)  # 0.5*560 + 0.5*700
     assert ts2.grounded is False
 
-    # 1-frame player dropout bridged via zero-order hold (320.0), and false chandelier near high Ade filtered
+    # 1-frame airborne player dropout uses ballistic prediction rather than freezing,
+    # while false chandelier near high Ade is still filtered
     false_ch = Chandelier(bbox=BBox(420, 220, 490, 295), anchor_x=455.0, anchor_y=295.0, dist_px=10.0)
     ts3 = tracker.update(1.08, _perc(feet_y=None, detected=False, chandeliers=(false_ch,)))
-    assert ts3.eff_feet_y == pytest.approx(320.0)
+    assert ts3.eff_feet_y == pytest.approx(321.53)
+    assert ts3.vy_px_s == pytest.approx(102.0)
     assert ts3.valid_chandeliers == ()
 
 
@@ -185,8 +188,9 @@ def test_policy_cliff_edge_and_grapple_release_branches() -> None:
     )
     policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(3))
 
-    # Cliff jump trigger
-    d_cliff = policy.step(_ts(1.0, _perc(next_cliff_dist_px=80.0), vx=600.0))
+    # Cliff jump trigger (0.105 * 600 = 63; 90px at vx=760 does NOT trigger prematurely)
+    assert policy.step(_ts(0.95, _perc(next_cliff_dist_px=90.0), vx=760.0)).desired_space_down is False
+    d_cliff = policy.step(_ts(1.0, _perc(next_cliff_dist_px=60.0), vx=600.0))
     assert d_cliff.desired_space_down is True
     assert d_cliff.reason == "jump_cliff"
 
@@ -383,17 +387,41 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     assert d_over.desired_space_down is False
     assert d_over.state == "AIRBORNE"
 
-    # 2. Fall-velocity grapple lead: ch at 290px is rejected at vy=100, caught at vy=1300
-    ch_far = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
-    d_slow = policy.step(
-        TrackedState(1.28, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 100.0, False, (ch_far,))
+    # 2. 2D 45-degree grapple ray model:
+    #    - High-altitude slow fall (y=340, vy=0, dist=255) rejects to prevent early LEFT whiff
+    #    - Mid-air falling into ray (y=375, vy=650, dist=255) catches cleanly
+    #    - High-speed early catch (vx=852, y=380, vy=706, dist=353) fires BEFORE deep fall
+    ch_2d = Chandelier(bbox=BBox(650, 252, 796, 325), anchor_x=723.0, anchor_y=325.0, dist_px=255.0)
+    d_high = policy.step(
+        TrackedState(1.28, _perc(feet_y=340.0, obstacles=(laser,), chandeliers=(ch_2d,)), 700.0, 340.0, 0.0, False, (ch_2d,))
     )
-    assert d_slow.desired_space_down is False
+    assert d_high.desired_space_down is False
+    d_fall = policy.step(
+        TrackedState(1.31, _perc(feet_y=375.0, obstacles=(laser,), chandeliers=(ch_2d,)), 700.0, 375.0, 650.0, False, (ch_2d,))
+    )
+    assert d_fall.desired_space_down is True
+    assert d_fall.reason == "grapple_chandelier"
+
+    policy.reset()
+    policy.step(_ts(1.50, _perc(obstacles=(laser,)), vx=852.0))
+    policy.step(_ts(1.60, _perc(feet_y=450.0, obstacles=(laser,)), vx=852.0, grounded=False))
+    ch_fast = Chandelier(bbox=BBox(725, 252, 871, 325), anchor_x=798.0, anchor_y=325.0, dist_px=353.0)
     d_fast = policy.step(
-        TrackedState(1.31, _perc(feet_y=410.0, obstacles=(laser,), chandeliers=(ch_far,)), 700.0, 410.0, 1300.0, False, (ch_far,))
+        TrackedState(1.68, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
     )
     assert d_fast.desired_space_down is True
     assert d_fast.reason == "grapple_chandelier"
+
+    # High-altitude open cliff (y=330, vy=0, has_ground=False) must NOT bypass 2D ray via emergency fallback
+    policy.reset()
+    policy.step(_ts(1.80, _perc(next_cliff_dist_px=60.0), vx=700.0))
+    policy.step(_ts(1.90, _perc(feet_y=400.0, has_ground=False), vx=700.0, grounded=False))
+    cliff_high = CliffSegment(x1=360, x2=900)
+    ch_early = Chandelier(bbox=BBox(635, 252, 781, 325), anchor_x=708.0, anchor_y=325.0, dist_px=240.0)
+    d_cliff_high = policy.step(
+        TrackedState(1.98, _perc(feet_y=330.0, has_ground=False, cliffs=(cliff_high,), chandeliers=(ch_early,)), 700.0, 330.0, 0.0, False, (ch_early,))
+    )
+    assert d_cliff_high.desired_space_down is False
 
     # 3. Blueprint triggers jump_pickup; >=2 elevated safe coins trigger jump_safe_coins
     policy.reset()
@@ -411,5 +439,226 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
 
     # Blocked if cliff/obstacle/chandelier is ahead or ground missing under player
     policy.reset()
+    ch_block = Chandelier(bbox=BBox(685, 210, 785, 290), anchor_x=735.0, anchor_y=290.0, dist_px=290.0)
     assert policy.step(_ts(4.0, _perc(has_ground=False, collectibles=(c1, c2)), vx=600.0)).reason != "jump_safe_coins"
-    assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_far,)), vx=600.0)).reason != "jump_safe_coins"
+    assert policy.step(_ts(4.1, _perc(collectibles=(c1, c2), chandeliers=(ch_block,)), vx=600.0)).reason != "jump_safe_coins"
+
+
+def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(7))
+
+    # 1. hit_launched releases unconditionally over a cliff once launched (hold >= 0.48s, y < 290)
+    cliff = CliffSegment(x1=360, x2=900)
+    ch1 = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    policy.step(_ts(1.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
+    policy.step(_ts(1.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    d_g = policy.step(
+        _ts(1.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False)
+    )
+    assert d_g.state == "GRAPPLING"
+
+    # At hold=0.50s (t=1.68), Ade launched to y=275 over cliff -> hit_launched releases to AIRBORNE
+    d_launch = policy.step(
+        TrackedState(1.68, _perc(feet_y=275.0, has_ground=False, cliffs=(cliff,)), 600.0, 275.0, -900.0, False, ())
+    )
+    assert d_launch.desired_space_down is False
+    assert d_launch.state == "AIRBORNE"
+    assert d_launch.reason == "grapple_release"
+
+    # After 0.09s cooldown (t=1.78), fast-falling Ade can catch Chandelier #2 cleanly
+    ch2 = Chandelier(bbox=BBox(690, 210, 790, 290), anchor_x=740.0, anchor_y=290.0, dist_px=295.0)
+    d_regrab = policy.step(
+        TrackedState(1.78, _perc(feet_y=390.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch2,)), 600.0, 390.0, 1100.0, False, (ch2,))
+    )
+    assert d_regrab.desired_space_down is True
+    assert d_regrab.reason == "grapple_chandelier"
+
+    # 2. hit_ground_abort immediately transitions GRAPPLING -> IDLE on landing and blocks opportunistic jumps for 0.22s
+    policy.reset()
+    policy.step(_ts(2.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
+    policy.step(_ts(2.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    d_g2 = policy.step(_ts(2.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
+    assert d_g2.state == "GRAPPLING"
+    d_abort = policy.step(_ts(2.45, _perc(feet_y=558.0, has_ground=True), vx=600.0, grounded=True))
+    assert d_abort.desired_space_down is False
+    assert d_abort.state == "IDLE"
+    assert d_abort.reason == "grapple_release"
+
+    c1 = Collectible(kind="gold_coin", bbox=BBox(515, 420, 545, 450))
+    c2 = Collectible(kind="gold_coin", bbox=BBox(555, 420, 585, 450))
+    # At t=2.55 (0.10s < 0.22s after landing), safe-coin jump is blocked
+    d_wait = policy.step(_ts(2.55, _perc(collectibles=(c1, c2)), vx=600.0, grounded=True))
+    assert d_wait.desired_space_down is False
+    # Survival obstacle jump remains instant even within 0.22s
+    ob = Obstacle(kind="table", bbox=BBox(540, 530, 585, 560), dist_px=95.0)
+    d_surv = policy.step(_ts(2.56, _perc(obstacles=(ob,), collectibles=(c1, c2)), vx=600.0, grounded=True))
+    assert d_surv.desired_space_down is True
+    assert d_surv.reason == "jump_obstacle"
+
+    # 3. Unreachable ceiling collectibles (cy < 345) must not trigger jump_safe_coins or jump_pickup
+    policy.reset()
+    ceil1 = Collectible(kind="gold_coin", bbox=BBox(515, 220, 545, 250))
+    ceil2 = Collectible(kind="gold_coin", bbox=BBox(555, 250, 585, 280))
+    ceil_bp = Collectible(kind="blueprint", bbox=BBox(530, 260, 552, 285))
+    assert policy.step(_ts(3.00, _perc(collectibles=(ceil1, ceil2)), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(3.10, _perc(collectibles=(ceil_bp,)), vx=600.0)).desired_space_down is False
+
+    # 4. jump_rush_coins yields when chandelier is in [120, 500] and waits 0.22s after landing
+    policy.reset()
+    rush_coin = Collectible(kind="gold_coin", bbox=BBox(520, 410, 550, 440))
+    ch_rush = Chandelier(bbox=BBox(795, 210, 895, 290), anchor_x=845.0, anchor_y=290.0, dist_px=400.0)
+    assert policy.step(_ts(4.00, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush,), is_rush=True), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
+
+    # 5. hit_ground_abort over a laser stays AIRBORNE and does not fire JUMP_TAP on next tick
+    policy.reset()
+    laser = Obstacle(kind="laser", bbox=BBox(420, 540, 620, 550), dist_px=-25.0)
+    policy.step(_ts(5.00, _perc(next_cliff_dist_px=60.0), vx=600.0))
+    policy.step(_ts(5.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=600.0, grounded=False))
+    policy.step(_ts(5.18, _perc(feet_y=410.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch1,)), vx=600.0, grounded=False))
+    d_laser_abort = policy.step(_ts(5.45, _perc(feet_y=505.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
+    assert d_laser_abort.desired_space_down is False
+    assert d_laser_abort.state == "AIRBORNE"
+    d_next = policy.step(_ts(5.48, _perc(feet_y=515.0, has_ground=True, obstacles=(laser,)), vx=600.0, grounded=True))
+    assert d_next.desired_space_down is False
+    assert d_next.state == "AIRBORNE"
+
+    # 6. Open-cliff emergency grapple fires down to y=555 when has_ground=False, but rejects y=530 when has_ground=True
+    policy.reset()
+    ch_open = Chandelier(bbox=BBox(645, 210, 745, 290), anchor_x=695.0, anchor_y=290.0, dist_px=250.0)
+    bp_worth = Collectible(kind="blueprint", bbox=BBox(600, 390, 622, 415))
+    # Enter AIRBORNE first via a jump so Step 4 (Airborne grapple check) is evaluated cleanly
+    policy.step(_ts(5.80, _perc(next_cliff_dist_px=60.0), vx=700.0))
+    policy.step(_ts(5.90, _perc(feet_y=450.0, has_ground=True), vx=700.0, grounded=False))
+    assert (
+        policy.step(
+            TrackedState(6.00, _perc(feet_y=530.0, has_ground=True, collectibles=(bp_worth,), chandeliers=(ch_open,)), 700.0, 530.0, 600.0, False, (ch_open,))
+        ).desired_space_down
+        is False
+    )
+    d_open = policy.step(
+        TrackedState(6.03, _perc(feet_y=530.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_open,)), 700.0, 530.0, 600.0, False, (ch_open,))
+    )
+    assert d_open.desired_space_down is True
+    assert d_open.reason == "grapple_chandelier"
+
+    # 7. hit_post_apex_fall releases early when Ade is falling past apex after >= grapple_min_hold_s
+    policy.reset()
+    policy.step(_ts(7.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    policy.step(_ts(7.10, _perc(feet_y=360.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False))
+    ch_high = Chandelier(bbox=BBox(600, 210, 700, 290), anchor_x=650.0, anchor_y=290.0, dist_px=205.0)
+    d_gh = policy.step(_ts(7.18, _perc(feet_y=375.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_high,)), vx=840.0, grounded=False))
+    assert d_gh.state == "GRAPPLING"
+    # At hold=0.28s (t=7.46), Ade reached ceiling and is now falling (y=310, vy=+650) -> early release!
+    d_fall_rel = policy.step(
+        TrackedState(7.46, _perc(feet_y=310.0, has_ground=False, cliffs=(cliff,)), 840.0, 310.0, 650.0, False, ())
+    )
+    assert d_fall_rel.desired_space_down is False
+    assert d_fall_rel.state == "AIRBORNE"
+    assert d_fall_rel.reason == "grapple_release"
+
+    # 8. Negative dist jitter must not shrink air_grapple_max during fast-fall or open-cliff catches
+    class _MinRng(random.Random):
+        def uniform(self, a: float, b: float) -> float:
+            return a
+
+    jit_cfg = BotConfig(
+        enable_human_jitter=True,
+        dist_jitter_px=8.0,
+        grapple_vy_lead_s=0.11,
+        tap_mean_ms=95.0,
+        tap_min_ms=95.0,
+        tap_max_ms=95.0,
+        tap_sd_ms=0.0,
+    )
+    jit_policy = BotPolicy(jit_cfg, ref_player_x=445, rng=_MinRng(0))
+    jit_policy.step(_ts(8.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    d_tap_rel = jit_policy.step(_ts(8.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False))
+    assert d_tap_rel.reason == "tap_release"
+    # vy=1026 -> air_grapple_max = 250 + 626*0.11 = 318.86; with dj=-8, unguarded hi_ch=310.86 would miss 315!
+    ch_edge = Chandelier(bbox=BBox(710, 210, 810, 290), anchor_x=760.0, anchor_y=290.0, dist_px=315.0)
+    d_jit = jit_policy.step(
+        TrackedState(8.18, _perc(feet_y=470.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_edge,)), 840.0, 470.0, 1026.0, False, (ch_edge,))
+    )
+    assert d_jit.desired_space_down is True
+    assert d_jit.reason == "grapple_chandelier"
+
+    # Symmetric check: positive dist jitter (+8 -> unguarded lo_ch=173) must not shrink lo_ch below 165 over open cliff
+    class _MaxRng(random.Random):
+        def uniform(self, a: float, b: float) -> float:
+            return b
+
+    max_policy = BotPolicy(jit_cfg, ref_player_x=445, rng=_MaxRng(0))
+    max_policy.step(_ts(9.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    assert max_policy.step(_ts(9.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False)).reason == "tap_release"
+    ch_near = Chandelier(bbox=BBox(563, 210, 663, 290), anchor_x=613.0, anchor_y=290.0, dist_px=168.0)
+    d_near = max_policy.step(
+        TrackedState(9.18, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_near,)), 840.0, 450.0, 200.0, False, (ch_near,))
+    )
+    assert d_near.desired_space_down is True
+    assert d_near.reason == "grapple_chandelier"
+
+
+def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
+    cfg = BotConfig(default_vx_px_s=500.0, min_vx_px_s=420.0, vx_ema_alpha=0.5)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # Simulate 42 FPS (dt=0.024s) at true 514 px/s (1-tick=8px -> 333 px/s < 420, 2-tick=17px -> 708 px/s):
+    # Anchor accumulates until dt_vx >= 0.048s so 2-frame delta is ~25px / 0.048s ≈ 521 px/s (no inflation!)
+    ch0 = Chandelier(bbox=BBox(780, 210, 870, 290), anchor_x=825.0, anchor_y=290.0, dist_px=380.0)
+    ch1 = Chandelier(bbox=BBox(772, 210, 862, 290), anchor_x=817.0, anchor_y=290.0, dist_px=372.0)
+    ch2 = Chandelier(bbox=BBox(755, 210, 845, 290), anchor_x=800.0, anchor_y=290.0, dist_px=355.0)
+    ts0 = tracker.update(1.000, _perc(feet_y=560.0, chandeliers=(ch0,)))
+    ts1 = tracker.update(1.024, _perc(feet_y=560.0, chandeliers=(ch1,)))
+    assert ts1.vx_px_s == pytest.approx(500.0)  # sub-48ms frame does not update EMA
+    ts2 = tracker.update(1.048, _perc(feet_y=560.0, chandeliers=(ch2,)))
+    # implied = (780 - 755) / 0.048 = 520.833; EMA = 0.5*500 + 0.5*520.833 = 510.417
+    assert ts2.vx_px_s == pytest.approx(510.4167, abs=0.5)
+
+
+def test_tracker_airborne_ballistic_dropout_vs_grounded_flat_hold() -> None:
+    # Terminal velocity split-time integration and v0 > v_term safety clamp
+    y_term, vy_term = predict_ballistic_y(300.0, 1200.0, 0.10, 3400.0, 1350.0)
+    assert vy_term == pytest.approx(1350.0)
+    assert y_term < 300.0 + 1350.0 * 0.10
+    y_fast, vy_fast = predict_ballistic_y(300.0, 1500.0, 0.05, 3400.0, 1350.0)
+    assert vy_fast == pytest.approx(1350.0)
+    assert y_fast == pytest.approx(300.0 + 1350.0 * 0.05)
+
+    cfg = BotConfig(default_vx_px_s=700.0, gravity_px_s2=3400.0, max_fall_vy_px_s=1350.0)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # 1. Grounded occlusion keeps eff_feet_y flat at 560 and vy_px_s == 0.0
+    tracker.update(1.00, _perc(feet_y=560.0, has_ground=True))
+    ts_gmiss = tracker.update(1.05, _perc(feet_y=None, detected=False, has_ground=True))
+    assert ts_gmiss.eff_feet_y == pytest.approx(560.0)
+    assert ts_gmiss.vy_px_s == pytest.approx(0.0)
+
+    # 2. Airborne falling occlusion integrates monotonically across dropped frames
+    tracker.update(2.00, _perc(feet_y=320.0, has_ground=False))
+    ts_a1 = tracker.update(2.04, _perc(feet_y=340.0, has_ground=False))  # vy = 500
+    assert ts_a1.vy_px_s == pytest.approx(500.0)
+    ts_m1 = tracker.update(2.08, _perc(feet_y=None, detected=False, has_ground=False))
+    # dt_miss=0.04 from y=340, v0=500 -> y=340 + 20 + 2.72 = 362.72, vy=636
+    assert ts_m1.eff_feet_y == pytest.approx(362.72, abs=0.5)
+    assert ts_m1.vy_px_s == pytest.approx(636.0, abs=1.0)
+    ts_m2 = tracker.update(2.12, _perc(feet_y=None, detected=False, has_ground=False))
+    # Anchored from (2.04, 340.0), dt_miss=0.08 -> y=340 + 40 + 10.88 = 390.88, vy=772 (no compounding drift)
+    assert ts_m2.eff_feet_y == pytest.approx(390.88, abs=0.5)
+    assert ts_m2.vy_px_s == pytest.approx(772.0, abs=1.0)
+
+    # 3. Two bridged frames landing on ground set grounded=True with vy_px_s == 0.0
+    tracker.reset()
+    tracker.update(3.00, _perc(feet_y=450.0, has_ground=True))
+    tracker.update(3.04, _perc(feet_y=486.0, has_ground=True))  # vy = 900
+    ts_l1 = tracker.update(3.08, _perc(feet_y=None, detected=False, has_ground=True))  # pred > 495 -> streak 1
+    assert ts_l1.grounded is False
+    ts_l2 = tracker.update(3.12, _perc(feet_y=None, detected=False, has_ground=True))  # streak 2 -> grounded=True
+    assert ts_l2.grounded is True
+    assert ts_l2.vy_px_s == pytest.approx(0.0)
+    assert ts_l2.eff_feet_y is not None and ts_l2.eff_feet_y >= cfg.grounded_y_min
+    ts_l3 = tracker.update(3.15, _perc(feet_y=None, detected=False, has_ground=True))  # 3rd occluded frame stays grounded
+    assert ts_l3.grounded is True
+    assert ts_l3.vy_px_s == pytest.approx(0.0)
+    assert ts_l3.eff_feet_y == pytest.approx(ts_l2.eff_feet_y)

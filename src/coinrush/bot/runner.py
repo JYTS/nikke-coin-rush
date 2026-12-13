@@ -395,6 +395,8 @@ class BotRunner:
                         run_grab_ms += grab_ms
                         run_infer_ms += perc.infer_ms
                         run_max_vx = max(run_max_vx, ts.vx_px_s)
+                        was_grappling = prev_state == "GRAPPLING"
+                        prev_grapple_entered_t = grapple_entered_t
                         if dec.state == "JUMP_TAP" and prev_state != "JUMP_TAP":
                             run_jumps += 1
                         elif dec.state == "GRAPPLING" and prev_state != "GRAPPLING":
@@ -452,7 +454,8 @@ class BotRunner:
                                     hp_window.clear()
                                     dmg_consec = 0
 
-                        # Event 2: Grapple whiff (3 consecutive low frames >= 520 after hold >= 0.25s)
+                        # Event 2: Grapple whiff (3 consecutive low frames >= 520 after hold >= 0.25s,
+                        # or 2+ low frames ending in hit_ground_abort release)
                         if (
                             dec.state == "GRAPPLING"
                             and grapple_entered_t is not None
@@ -473,6 +476,28 @@ class BotRunner:
                                         "feet_y": round(ts.eff_feet_y, 1),
                                     },
                                 )
+                        elif (
+                            was_grappling
+                            and dec.reason == "grapple_release"
+                            and ts.grounded
+                            and prev_grapple_entered_t is not None
+                            and (now_t - prev_grapple_entered_t) >= 0.25
+                            and ts.eff_feet_y is not None
+                            and ts.eff_feet_y >= 520.0
+                            and whiff_consec >= 1
+                            and (now_t - last_whiff_event_t) >= 1.2
+                        ):
+                            run_grapple_whiffs += 1
+                            last_whiff_event_t = now_t
+                            whiff_consec = 0
+                            _enqueue_event(
+                                "grapple_whiff",
+                                run_elapsed,
+                                {
+                                    "hold_s": round(now_t - prev_grapple_entered_t, 3),
+                                    "feet_y": round(ts.eff_feet_y, 1),
+                                },
+                            )
                         else:
                             whiff_consec = 0
 

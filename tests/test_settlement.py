@@ -30,10 +30,23 @@ def test_is_settlement_ready_detects_orange_restart_button() -> None:
     cv2.rectangle(blank_card, (510, 618), (625, 656), (50, 50, 50), -1)
     assert is_settlement_ready(blank_card) is False
 
-    # Draw orange '重新开始', dark '返回', AND black DISTANCE/COIN POINT rows -> True
+    # Premature settlement card: DISTANCE/COIN POINT + orange halftone corner & card border (y>=645)
+    # without faded-in '返回' interior, dark TOTAL SCORE banner, or yellow score digits -> False
+    premature = np.full((720, 1280, 3), 240, dtype=np.uint8)
+    cv2.rectangle(premature, (500, 395), (780, 458), (15, 15, 15), -1)
+    cv2.rectangle(premature, (680, 635), (790, 668), (20, 140, 245), -1)  # orange corner dots
+    cv2.rectangle(premature, (480, 646), (800, 660), (15, 15, 15), -1)    # bottom card border
+    assert is_settlement_ready(premature) is False
+
+    # Partial fade: TOTAL SCORE dark banner present, yellow digits still 0 -> False
     cv2.rectangle(frame, (650, 610), (770, 655), (20, 140, 245), -1)
     cv2.rectangle(frame, (510, 618), (625, 656), (50, 50, 50), -1)
     cv2.rectangle(frame, (500, 395), (780, 458), (15, 15, 15), -1)
+    cv2.rectangle(frame, (500, 470), (780, 488), (20, 20, 20), -1)
+    assert is_settlement_ready(frame) is False
+
+    # Full settlement: add yellow TOTAL SCORE digits -> True
+    cv2.rectangle(frame, (580, 496), (690, 518), (30, 220, 245), -1)
     assert is_settlement_ready(frame) is True
 
 

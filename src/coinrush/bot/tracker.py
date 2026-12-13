@@ -21,6 +21,27 @@ class TrackedState:
     valid_chandeliers: tuple[Chandelier, ...]
 
 
+def predict_ballistic_y(
+    y0: float,
+    vy0: float,
+    dt: float,
+    gravity_px_s2: float,
+    max_fall_vy_px_s: float,
+) -> tuple[float, float]:
+    """Integrate 1D vertical free-fall over ``dt`` with terminal-velocity cap."""
+    if dt <= 0.0:
+        return float(y0), float(vy0)
+    v0 = min(float(vy0), float(max_fall_vy_px_s))
+    if gravity_px_s2 <= 0.0 or v0 >= max_fall_vy_px_s:
+        return float(y0) + v0 * dt, v0
+    t_term = (float(max_fall_vy_px_s) - v0) / float(gravity_px_s2)
+    if dt <= t_term:
+        y_pred = float(y0) + v0 * dt + 0.5 * float(gravity_px_s2) * dt * dt
+        return y_pred, v0 + float(gravity_px_s2) * dt
+    y_term = float(y0) + v0 * t_term + 0.5 * float(gravity_px_s2) * t_term * t_term
+    return y_term + float(max_fall_vy_px_s) * (dt - t_term), float(max_fall_vy_px_s)
+
+
 class PerceptionTracker:
     """Wraps stateless ``FramePerception`` outputs with per-run temporal tracking."""
 
@@ -41,10 +62,12 @@ class PerceptionTracker:
         if reset_vx:
             self._vx = self._bot_cfg.default_vx_px_s
         self._prev_t: float | None = None
-        self._prev_track_x1s: list[int] = []
+        self._vx_anchor_t: float | None = None
+        self._vx_anchor_x1s: list[int] = []
         self._prev_valid_ch_x1s: list[int] = []
         self._last_feet_y: float | None = None
         self._last_feet_t: float | None = None
+        self._last_eff_feet_y: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
         self._was_grounded = False
@@ -97,30 +120,43 @@ class PerceptionTracker:
             if self._INTERIOR_X1 < cl.x1 < self._INTERIOR_X2:
                 cur_track_x1s.append(cl.x1)
 
-        if 0.008 <= dt <= 0.15 and self._prev_track_x1s and cur_track_x1s:
-            implied: list[float] = []
-            max_match_err = max(45.0, 0.35 * self._vx * dt)
-            for cx in cur_track_x1s:
-                best_px = None
-                best_err = max_match_err
-                for px in self._prev_track_x1s:
-                    pred_x = px - self._vx * dt
-                    err = abs(cx - pred_x)
-                    if err <= best_err:
-                        best_err = err
-                        best_px = px
-                if best_px is not None:
-                    v = (best_px - cx) / dt
-                    if cfg.min_vx_px_s <= v <= cfg.max_vx_px_s:
-                        implied.append(v)
-            if implied:
-                med_vx = float(statistics.median(implied))
-                a = cfg.vx_ema_alpha
-                self._vx = (1.0 - a) * self._vx + a * med_vx
+        if cur_track_x1s:
+            if self._vx_anchor_t is None or not self._vx_anchor_x1s:
+                self._vx_anchor_t = t
+                self._vx_anchor_x1s = cur_track_x1s
+            else:
+                dt_vx = t - self._vx_anchor_t
+                if 0.048 <= dt_vx <= 0.18:
+                    implied: list[float] = []
+                    max_match_err = max(45.0, 0.35 * self._vx * dt_vx)
+                    for cx in cur_track_x1s:
+                        best_px = None
+                        best_err = max_match_err
+                        for px in self._vx_anchor_x1s:
+                            pred_x = px - self._vx * dt_vx
+                            err = abs(cx - pred_x)
+                            if err <= best_err:
+                                best_err = err
+                                best_px = px
+                        if best_px is not None:
+                            v = (best_px - cx) / dt_vx
+                            if cfg.min_vx_px_s <= v <= cfg.max_vx_px_s:
+                                implied.append(v)
+                    if implied:
+                        med_vx = float(statistics.median(implied))
+                        a = cfg.vx_ema_alpha
+                        self._vx = (1.0 - a) * self._vx + a * med_vx
+                    self._vx_anchor_t = t
+                    self._vx_anchor_x1s = cur_track_x1s
+                elif dt_vx > 0.18:
+                    self._vx_anchor_t = t
+                    self._vx_anchor_x1s = cur_track_x1s
 
-        # 2. Player dropout bridging + 1-frame downward glitch rejection + 2-frame grounded confirmation
+        # 2. Player dropout bridging (flat when grounded, ballistic when airborne)
+        #    + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
         is_outlier = False
+        bridged_vy: float | None = None
         if raw_y is not None:
             clamped_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), float(raw_y)))
             if (
@@ -134,7 +170,9 @@ class PerceptionTracker:
                 and clamped_y >= float(vcfg.floor_surface_y - 25)
             ):
                 is_outlier = True
-                eff_feet_y: float | None = self._last_feet_y
+                eff_feet_y: float | None = (
+                    self._last_eff_feet_y if self._last_eff_feet_y is not None else self._last_feet_y
+                )
             else:
                 eff_feet_y = clamped_y
                 self._last_feet_y = eff_feet_y
@@ -144,9 +182,24 @@ class PerceptionTracker:
             and self._last_feet_t is not None
             and 0.0 <= (t - self._last_feet_t) <= self._MAX_BRIDGE_S
         ):
-            eff_feet_y = self._last_feet_y
+            if self._was_grounded and perception.has_ground_under_player:
+                eff_feet_y = (
+                    self._last_eff_feet_y if self._last_eff_feet_y is not None else self._last_feet_y
+                )
+            else:
+                dt_miss = t - self._last_feet_t
+                pred_y, pred_vy = predict_ballistic_y(
+                    self._last_feet_y,
+                    self._vy_ema,
+                    dt_miss,
+                    cfg.gravity_px_s2,
+                    cfg.max_fall_vy_px_s,
+                )
+                eff_feet_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), pred_y))
+                bridged_vy = max(-1500.0, min(cfg.max_fall_vy_px_s, pred_vy))
         else:
             eff_feet_y = None
+        self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
 
         raw_grounded = bool(
@@ -170,6 +223,7 @@ class PerceptionTracker:
             self._vy_ema = 0.0
             self._last_raw_airborne_y = None
             self._last_raw_airborne_t = None
+            vy_px_s = 0.0
         elif raw_y is not None and not is_outlier:
             if (
                 self._last_raw_airborne_y is not None
@@ -182,7 +236,11 @@ class PerceptionTracker:
                 self._vy_ema = max(-1500.0, min(1500.0, self._vy_ema))
             self._last_raw_airborne_y = eff_feet_y
             self._last_raw_airborne_t = t
-        vy_px_s = self._vy_ema
+            vy_px_s = self._vy_ema
+        elif bridged_vy is not None:
+            vy_px_s = bridged_vy
+        else:
+            vy_px_s = self._vy_ema
 
         # 4. Filter false chandeliers near somersaulting Ade unless matched to prior valid track
         valid_chandeliers: list[Chandelier] = []
@@ -205,7 +263,6 @@ class PerceptionTracker:
             valid_chandeliers.append(ch)
 
         self._prev_t = t
-        self._prev_track_x1s = cur_track_x1s
         self._prev_valid_ch_x1s = [c.bbox.x1 for c in valid_chandeliers]
 
         return TrackedState(

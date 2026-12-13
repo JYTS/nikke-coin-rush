@@ -172,6 +172,8 @@ def validate_config(cfg: AppConfig) -> None:
         ("min_vx_px_s", b.min_vx_px_s),
         ("max_vx_px_s", b.max_vx_px_s),
         ("vx_ema_alpha", b.vx_ema_alpha),
+        ("gravity_px_s2", b.gravity_px_s2),
+        ("max_fall_vy_px_s", b.max_fall_vy_px_s),
         ("grounded_y_min", b.grounded_y_min),
         ("obs_jump_ttc_s", b.obs_jump_ttc_s),
         ("obs_jump_min_px", b.obs_jump_min_px),
@@ -193,6 +195,12 @@ def validate_config(cfg: AppConfig) -> None:
         ("grapple_max_hold_s", b.grapple_max_hold_s),
         ("grapple_travel_px", b.grapple_travel_px),
         ("grapple_ceiling_y", b.grapple_ceiling_y),
+        ("grapple_claw_vx_px_s", b.grapple_claw_vx_px_s),
+        ("grapple_input_lag_s", b.grapple_input_lag_s),
+        ("grapple_hand_dx_px", b.grapple_hand_dx_px),
+        ("grapple_hand_dy_px", b.grapple_hand_dy_px),
+        ("grapple_ray_max_dist_px", b.grapple_ray_max_dist_px),
+        ("grapple_safe_catch_y", b.grapple_safe_catch_y),
         ("tap_mean_ms", b.tap_mean_ms),
         ("tap_sd_ms", b.tap_sd_ms),
         ("tap_min_ms", b.tap_min_ms),
@@ -217,6 +225,8 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot.vx_ema_alpha must be in (0, 1]")
     if not (0.0 < b.min_vx_px_s <= b.default_vx_px_s <= b.max_vx_px_s):
         raise ValueError("bot vx bounds must satisfy 0 < min <= default <= max")
+    if b.gravity_px_s2 <= 0 or b.max_fall_vy_px_s <= 0:
+        raise ValueError("bot.gravity_px_s2 and max_fall_vy_px_s must be > 0")
     if not (0.0 <= b.grounded_y_min <= h_lim):
         raise ValueError("bot.grounded_y_min out of bounds")
     if b.obs_jump_ttc_s <= 0 or b.cliff_jump_ttc_s <= 0 or b.grapple_travel_px <= 0:
@@ -234,6 +244,16 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot jump px min must be <= max")
     if b.grapple_min_dist_px > b.grapple_max_dist_px or b.grapple_min_player_y > b.grapple_max_player_y:
         raise ValueError("bot grapple bounds min must be <= max")
+    if b.grapple_claw_vx_px_s <= 0:
+        raise ValueError("bot.grapple_claw_vx_px_s must be > 0")
+    if not (0.0 <= b.grapple_input_lag_s < 0.16):
+        raise ValueError("bot.grapple_input_lag_s must be in [0, 0.16)")
+    if b.grapple_hand_dx_px < 0 or b.grapple_hand_dy_px < 0:
+        raise ValueError("bot.grapple_hand_dx_px and grapple_hand_dy_px must be >= 0")
+    if b.grapple_ray_max_dist_px < b.grapple_min_dist_px:
+        raise ValueError("bot.grapple_ray_max_dist_px must be >= grapple_min_dist_px")
+    if not (b.grapple_min_player_y <= b.grapple_safe_catch_y <= h_lim):
+        raise ValueError("bot.grapple_safe_catch_y out of bounds")
     if not (0.0 <= b.grapple_min_hold_s <= b.grapple_max_hold_s):
         raise ValueError("bot grapple hold bounds invalid")
     if not (0.0 <= b.tap_min_ms <= b.tap_mean_ms <= b.tap_max_ms) or b.tap_sd_ms < 0:
@@ -352,6 +372,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         min_vx_px_s=float(bot_raw.get("min_vx_px_s", bd.min_vx_px_s)),
         max_vx_px_s=float(bot_raw.get("max_vx_px_s", bd.max_vx_px_s)),
         vx_ema_alpha=float(bot_raw.get("vx_ema_alpha", bd.vx_ema_alpha)),
+        gravity_px_s2=float(bot_raw.get("gravity_px_s2", bd.gravity_px_s2)),
+        max_fall_vy_px_s=float(bot_raw.get("max_fall_vy_px_s", bd.max_fall_vy_px_s)),
         grounded_y_min=float(bot_raw.get("grounded_y_min", bd.grounded_y_min)),
         obs_jump_ttc_s=float(bot_raw.get("obs_jump_ttc_s", bd.obs_jump_ttc_s)),
         obs_jump_min_px=float(bot_raw.get("obs_jump_min_px", bd.obs_jump_min_px)),
@@ -373,6 +395,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         grapple_max_hold_s=float(bot_raw.get("grapple_max_hold_s", bd.grapple_max_hold_s)),
         grapple_travel_px=float(bot_raw.get("grapple_travel_px", bd.grapple_travel_px)),
         grapple_ceiling_y=float(bot_raw.get("grapple_ceiling_y", bd.grapple_ceiling_y)),
+        grapple_claw_vx_px_s=float(bot_raw.get("grapple_claw_vx_px_s", bd.grapple_claw_vx_px_s)),
+        grapple_input_lag_s=float(bot_raw.get("grapple_input_lag_s", bd.grapple_input_lag_s)),
+        grapple_hand_dx_px=float(bot_raw.get("grapple_hand_dx_px", bd.grapple_hand_dx_px)),
+        grapple_hand_dy_px=float(bot_raw.get("grapple_hand_dy_px", bd.grapple_hand_dy_px)),
+        grapple_ray_max_dist_px=float(bot_raw.get("grapple_ray_max_dist_px", bd.grapple_ray_max_dist_px)),
+        grapple_safe_catch_y=float(bot_raw.get("grapple_safe_catch_y", bd.grapple_safe_catch_y)),
         tap_mean_ms=float(bot_raw.get("tap_mean_ms", bd.tap_mean_ms)),
         tap_sd_ms=float(bot_raw.get("tap_sd_ms", bd.tap_sd_ms)),
         tap_min_ms=float(bot_raw.get("tap_min_ms", bd.tap_min_ms)),

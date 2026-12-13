@@ -515,19 +515,28 @@ class VisionDetector:
                 continue
             items.append(Collectible(kind="blueprint", bbox=bbox))
 
-        if cfg.enable_provisional_pickups:
-            # Chocolate (provisional compact green glow)
-            choc = cv2.inRange(roi, (50, 160, 150), (78, 255, 255))
-            c_cnts, _ = cv2.findContours(choc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Chocolate pickup (calibrated neon-green glow + red wrapper core above laser band y < 525)
+        choc_h = max(0, min(525, y2) - y1)
+        if choc_h > 0:
+            choc_roi = pf_hsv[y1 : y1 + choc_h, pad : pad + pw]
+            choc_green = cv2.inRange(choc_roi, (52, 110, 110), (86, 255, 255))
+            choc_red1 = cv2.inRange(choc_roi, (0, 140, 100), (12, 255, 255))
+            choc_red2 = cv2.inRange(choc_roi, (168, 140, 100), (180, 255, 255))
+            choc_red = cv2.bitwise_or(choc_red1, choc_red2)
+            choc_closed = cv2.morphologyEx(choc_green, cv2.MORPH_CLOSE, _KERNEL_9X9)
+            c_cnts, _ = cv2.findContours(choc_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in c_cnts:
                 x, y, w, h = cv2.boundingRect(cnt)
-                if 20 <= w <= 55 and 20 <= h <= 55 and _border_dark_frac(v_plane, x, y, w, h) >= 0.12:
-                    items.append(
-                        Collectible(
-                            kind="chocolate",
-                            bbox=BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h),
-                        )
-                    )
+                if not (22 <= w <= 56 and 22 <= h <= 56):
+                    continue
+                if (
+                    int(cv2.countNonZero(choc_green[y : y + h, x : x + w])) >= 85
+                    and int(cv2.countNonZero(choc_red[y : y + h, x : x + w])) >= 50
+                ):
+                    bbox = BBox(x_start + x, y1 + y, x_start + x + w, y1 + y + h)
+                    if any(_overlaps(bbox, mb) for mb in magnet_boxes):
+                        continue
+                    items.append(Collectible(kind="chocolate", bbox=bbox))
 
         items.sort(key=lambda c: c.bbox.x1)
         return tuple(items)
