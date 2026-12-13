@@ -108,6 +108,14 @@ def test_parse_ocr_lines_unanchored_positional_and_winrt_error_paths(
     res_mv = parse_ocr_lines(["402", "451", "SCORE ", "SCORE 98915", "SCORE H8Y15"])
     assert (res_mv.distance_m, res_mv.coin_point, res_mv.total_score) == (402, 451, 48415)
 
+    # Leading stylized '4' misread as '9' across all SCORE views (429755 -> 929755) auto-corrects via est
+    res_94 = parse_ocr_lines(["3191", "5371", "SCORE 929755", "SCORE 929755"])
+    assert res_94.total_score == 429755
+
+    # Missing coin_point still rejects implausibly small SCORE (< dist*95) and picks plausible candidate
+    res_nc = parse_ocr_lines(["1012", "SCORE )362'-15", "SCORE 136295"])
+    assert res_nc.total_score == 136295
+
     # Fallback to first valid SCORE candidate when distance/coin are missing
     res_fb = parse_ocr_lines(["SCORE 12345", "SCORE 67890"])
     assert res_fb.total_score == 12345
