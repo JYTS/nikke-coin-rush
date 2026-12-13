@@ -203,7 +203,7 @@ class PerceptionTracker:
         self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
 
-        land_y_min = cfg.grounded_y_min if self._was_grounded else max(cfg.grounded_y_min, 542.0)
+        land_y_min = max(cfg.grounded_y_min, 520.0) if self._was_grounded else max(cfg.grounded_y_min, 542.0)
         raw_grounded = bool(
             perception.has_ground_under_player
             and eff_feet_y is not None
