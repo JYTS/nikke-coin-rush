@@ -223,11 +223,11 @@ def test_policy_cliff_edge_and_grapple_release_branches() -> None:
     assert d_early.state == "GRAPPLING"
     # At t=4.69 (0.47s >= 0.45s) with high coin ahead -> still GRAPPLING
     high_coin = Collectible(kind="gold_coin", bbox=BBox(520, 300, 550, 330))
-    d_coin = policy.step(_ts(4.65, _perc(feet_y=220.0, has_ground=True, collectibles=(high_coin,)), vx=600.0, grounded=False))
+    d_coin = policy.step(_ts(4.69, _perc(feet_y=220.0, has_ground=True, collectibles=(high_coin,)), vx=600.0, grounded=False))
     assert d_coin.desired_space_down is True
     assert d_coin.state == "GRAPPLING"
     # Once high coin is collected -> ceiling guard releases!
-    d_ceil = policy.step(_ts(4.67, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
+    d_ceil = policy.step(_ts(4.71, _perc(feet_y=220.0, has_ground=True), vx=600.0, grounded=False))
     assert d_ceil.desired_space_down is False
     assert d_ceil.reason == "grapple_release"
 
