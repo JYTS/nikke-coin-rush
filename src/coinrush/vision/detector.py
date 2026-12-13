@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 
 import cv2
@@ -56,6 +57,47 @@ def _border_dark_frac(v_plane: np.ndarray, x: int, y: int, w: int, h: int, pad: 
     if ring.size == 0:
         return 0.0
     return float((ring <= 35).mean())
+
+
+class TerminalStateGuard:
+    """Require a visible player on consecutive gameplay frames after possible death."""
+
+    _RECOVERY_FRAMES = 3
+    _MAX_RECOVERY_GAP_S = 0.15
+
+    def __init__(self) -> None:
+        self._awaiting_recovery = False
+        self._recovery_frames = 0
+        self._last_recovery_t: float | None = None
+
+    def interrupt(self) -> None:
+        """Discard a partial confirmation when continuous observation is lost."""
+        self._recovery_frames = 0
+        self._last_recovery_t = None
+
+    def update(self, t: float, perception: FramePerception) -> FramePerception:
+        state = perception.state
+        if state in (GameState.GAME_OVER_PENDING, GameState.SETTLEMENT):
+            self._awaiting_recovery = True
+            self.interrupt()
+        elif state == GameState.COUNTDOWN:
+            self._awaiting_recovery = False
+            self.interrupt()
+        elif self._awaiting_recovery:
+            if state != GameState.PLAYING:
+                self.interrupt()
+            else:
+                if perception.player.detected and not perception.is_transition:
+                    if self._last_recovery_t is not None and (t - self._last_recovery_t) > self._MAX_RECOVERY_GAP_S:
+                        self.interrupt()
+                    self._recovery_frames += 1
+                    self._last_recovery_t = t
+                else:
+                    self.interrupt()
+                if self._recovery_frames < self._RECOVERY_FRAMES:
+                    return replace(perception, state=GameState.GAME_OVER_PENDING)
+                self._awaiting_recovery = False
+        return perception
 
 
 class VisionDetector:
@@ -113,6 +155,11 @@ class VisionDetector:
             if (white_frac > cfg.settlement_white_frac and banner_dark >= 0.45) or (
                 white_frac >= max(0.45, cfg.settlement_white_frac)
             ):
+                # An achromatic flash also brightens the margins outside the card.
+                wide_roi = pf_hsv[150:620]
+                wide_white = (wide_roi[:, :, 1] <= 40) & (wide_roi[:, :, 2] >= 215)
+                if sx1 >= 16 and pf_w - sx2 >= 16 and float(wide_white.mean()) >= 0.90:
+                    return self._short_circuit(GameState.PLAYING, None, t0, is_transition=True)
                 return self._short_circuit(GameState.SETTLEMENT, None, t0)
 
         # 4. Top HUD presence check (yellow distance banner OR orange pause button)
@@ -189,7 +236,9 @@ class VisionDetector:
         )
 
     @staticmethod
-    def _short_circuit(state: GameState, hp_ratio: float | None, t0: float) -> FramePerception:
+    def _short_circuit(
+        state: GameState, hp_ratio: float | None, t0: float, *, is_transition: bool = False
+    ) -> FramePerception:
         return FramePerception(
             state=state,
             hp_ratio=hp_ratio,
@@ -201,6 +250,7 @@ class VisionDetector:
             chandeliers=(),
             collectibles=(),
             infer_ms=(time.perf_counter() - t0) * 1000.0,
+            is_transition=is_transition,
         )
 
     @staticmethod

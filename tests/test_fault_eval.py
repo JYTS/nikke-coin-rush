@@ -165,3 +165,116 @@ def test_fault_eval_skips_corrupt_frames_and_catches_late_missed_cliff(tmp_path:
     )
     assert report.passed is False
     assert report.total_missed_cliff_jumps == 1
+
+
+def test_fault_eval_late_press_cannot_hide_a_missed_cliff(tmp_path: Path, monkeypatch) -> None:
+    from coinrush.bot import fault_eval
+    from coinrush.bot.policy import ActionDecision
+
+    run_dir = tmp_path / "run-20261214-004004"
+    run_dir.mkdir()
+    (run_dir / "meta.json").write_text('{"death_cause": "fell_in_cliff"}', encoding="utf-8")
+    for idx, edge in enumerate((480, 432)):
+        f = _blank_frame()
+        _draw_hud(f)
+        _draw_floor(f, [(372, edge)])
+        _draw_player(f, cx=445, cy=528, with_eyes=True, shield=False)
+        _write_jpg(run_dir / "frames" / f"{idx:06d}.jpg", f)
+    _write_trace(run_dir / "bot_trace.csv", [0.0, 0.03])
+
+    def late_cliff_jump(self, ts):
+        if ts.t > 0.0:
+            return ActionDecision(True, "JUMP_TAP", "jump_cliff")
+        return ActionDecision(False, "IDLE", "hold_none")
+
+    monkeypatch.setattr(fault_eval.BotPolicy, "step", late_cliff_jump)
+    report = evaluate_fault_bank([run_dir], BotConfig(), VisionConfig())
+    assert report.total_missed_cliff_jumps == 1
+    assert not report.passed
+
+
+def test_fault_eval_terminal_oracle_detects_input_when_guard_is_bypassed(tmp_path: Path, monkeypatch) -> None:
+    from coinrush.bot import fault_eval
+
+    run_dir = tmp_path / "run-20261214-010904"
+    empty_hp = _blank_frame()
+    _draw_hud(empty_hp, hp_frac=0.0)
+    false_playing = _blank_frame()
+    _draw_hud(false_playing, hp_frac=0.3)
+    for idx, frame in enumerate((empty_hp, empty_hp, false_playing)):
+        _write_jpg(run_dir / "frames" / f"{idx:06d}.jpg", frame)
+    with (run_dir / "bot_trace.csv").open("w", encoding="utf-8", newline="") as f_csv:
+        w = csv.writer(f_csv)
+        w.writerow(["idx", "t", "game_state", "eff_y", "has_ground", "space_down"])
+        w.writerow([0, 0.0, "game_over_pending", "", 0, 0])
+        w.writerow([1, 0.03, "game_over_pending", "", 0, 0])
+        w.writerow([2, 1.50, "playing", "", 0, 1])
+
+    cfg = BotConfig(enable_human_jitter=False)
+    report = evaluate_fault_bank([run_dir], cfg, VisionConfig())
+    assert report.passed
+    assert report.total_terminal_frames == 3
+    assert report.total_terminal_input_frames == 0
+    assert report.total_legacy_terminal_input_frames == 1
+
+    monkeypatch.setattr(fault_eval.TerminalStateGuard, "update", lambda self, t, p: p)
+    report = evaluate_fault_bank([run_dir], cfg, VisionConfig())
+    assert not report.passed
+    assert report.total_terminal_input_frames == 1
+
+
+def test_fault_eval_cutoff_and_reports_empty_and_missing_data(tmp_path: Path, capsys) -> None:
+    from coinrush.bot.fault_eval import discover_run_dirs
+    from coinrush.config import AppConfig
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "run-20261214-010904"
+    ev_dir = run_dir / "events" / "00-rush_entry"
+    (ev_dir / "frames").mkdir(parents=True)
+    (ev_dir / "frames" / "000001.jpg").write_bytes(b"corrupt")
+    _write_trace(ev_dir / "bot_trace.csv", [0.0, 0.03, 0.06])
+    (runs_root / "run-20261214-010905").mkdir()
+    assert discover_run_dirs(runs_root, through="20261214-010904") == [run_dir]
+    report = evaluate_fault_bank([run_dir], BotConfig(), VisionConfig())
+    assert not report.passed
+    assert [c.case_id for c in report.skipped_cases] == [f"{run_dir.name}/00-rush_entry"]
+    assert report.total_valid_frames == 0
+    assert report.total_skipped_frames == 3
+    assert cli.cmd_fault_eval(cfg, [], through="20261214-010904") == 2
+    output = capsys.readouterr().out
+    assert "缺失或损坏帧=3" in output
+    assert "rush_entry" in output
+    assert cli.cmd_fault_eval(cfg, [], through="20261214-010903") == 2
+    assert "有效样本=0/0" in capsys.readouterr().out
+    assert cli.cmd_fault_eval(cfg, [], through="20261214-10600") == 2
+
+    _write_jpg(ev_dir / "frames" / "000002.jpg", _blank_frame())
+    report = evaluate_fault_bank([run_dir], BotConfig(), VisionConfig())
+    assert report.passed
+    assert not report.skipped_cases
+    assert report.total_valid_frames == 1
+    assert report.total_skipped_frames == 2
+
+
+def test_fault_eval_keeps_low_hp_playable_despite_legacy_pending_label(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-20261212-192240"
+    frame = _blank_frame()
+    _draw_hud(frame, hp_frac=0.0)
+    vcfg = VisionConfig()
+    cv2.rectangle(frame, (vcfg.hp_x1, vcfg.hp_y1), (vcfg.hp_x1 + 115, vcfg.hp_y2), (20, 110, 245), -1)
+    _draw_floor(frame, [(372, 480)])
+    _draw_player(frame, cx=445, cy=528, with_eyes=True, shield=False)
+    for idx in range(2):
+        _write_jpg(run_dir / "frames" / f"{idx:06d}.jpg", frame)
+    with (run_dir / "bot_trace.csv").open("w", encoding="utf-8", newline="") as f_csv:
+        w = csv.writer(f_csv)
+        w.writerow(["idx", "t", "game_state"])
+        w.writerow([0, 0.0, "game_over_pending"])
+        w.writerow([1, 0.03, "game_over_pending"])
+
+    report = evaluate_fault_bank([run_dir], BotConfig(enable_human_jitter=False), vcfg)
+    assert report.passed
+    assert report.total_valid_frames == 2
+    assert report.total_terminal_frames == 0

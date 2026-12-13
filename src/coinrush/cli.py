@@ -538,12 +538,27 @@ def cmd_fault_eval(
     last_n: int | None = None,
     seed: int = 42,
     no_jitter: bool = False,
+    through: str | None = None,
 ) -> int:
     """Replay recorded fault events, death tails, and RUSH clips as a regression suite."""
     if last_n is not None and last_n <= 0:
         print("[错误] --last 必须大于 0。", file=sys.stderr)
         return 2
+    if through is not None:
+        try:
+            date_format = "%Y%m%d-%H%M%S"
+            valid_through = datetime.strptime(through, date_format).strftime(date_format) == through
+        except ValueError:
+            valid_through = False
+        if not valid_through:
+            print("[错误] --through 格式必须为 YYYYMMDD-HHMMSS。", file=sys.stderr)
+            return 2
+        if run_dirs:
+            print("[错误] --through 用于按日期筛选默认目录，请省略位置参数。", file=sys.stderr)
+            return 2
+
     bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    runs_root = Path(cfg.recording.dir) / "runs"
     if run_dirs:
         dirs = [Path(d) for d in run_dirs]
         missing = [d for d in dirs if not d.is_dir()]
@@ -551,13 +566,16 @@ def cmd_fault_eval(
             print(f"[错误] 找不到跑局目录: {missing[0]}", file=sys.stderr)
             return 2
     else:
-        dirs = discover_run_dirs(Path(cfg.recording.dir) / "runs", last_n=last_n)
-    if not dirs:
-        print(f"暂无历史黑匣子跑局目录：{Path(cfg.recording.dir) / 'runs'}")
-        return 0
+        dirs = discover_run_dirs(runs_root, last_n=last_n, through=through)
 
     report = evaluate_fault_bank(dirs, bot_cfg, cfg.vision, seed=seed)
-    print(f"=== 历史实机黑匣子错题集回归 (扫描跑局={report.runs_scanned} | 样本数={report.total_cases}) ===")
+    selected = f" | 截至={through}" if through is not None else ""
+    print(f"=== 历史实机黑匣子错题集回归 (扫描跑局={report.runs_scanned}{selected}) ===")
+    skipped = len(report.skipped_cases)
+    print(
+        f"  有效样本={report.total_cases - skipped}/{report.total_cases} | 跳过样本={skipped} | "
+        f"有效帧={report.total_valid_frames} | 缺失或损坏帧={report.total_skipped_frames}"
+    )
     print(
         f"  自检假吊灯出爪={report.total_self_chandelier_grapples} | "
         f"光效假悬崖={report.total_false_interior_cliffs} | "
@@ -565,12 +583,25 @@ def cmd_fault_eval(
         f"空中误起跳={report.total_midair_jump_taps} | "
         f"RUSH原地跑={report.total_rush_stuck}"
     )
+    print(
+        f"  待结算与结算帧={report.total_terminal_frames} | "
+        f"结算有输入帧={report.total_terminal_input_frames} "
+        f"(原轨迹={report.total_legacy_terminal_input_frames})"
+    )
+    skipped_data = [c for c in report.cases if not c.valid_frames or c.skipped_frames]
+    if skipped_data:
+        print("  [缺失或损坏样本数据]")
+        for c in skipped_data:
+            print(f"    - {c.case_id} ({c.valid_frames}/{c.frames}f): {c.note}")
+    if not report.total_valid_frames:
+        print(f"  样本集为空或全部不可用，回归未执行。默认扫描目录：{runs_root}")
+        return 2
     if report.failed_cases:
         print("  [回归失败样本]")
         for c in report.failed_cases:
-            print(f"    - {c.case_id} ({c.kind}, {c.frames}f): {c.note}")
+            print(f"    - {c.case_id} ({c.kind}, {c.valid_frames}/{c.frames}f): {c.note}")
         return 1
-    print("  全部历史实机错题样本回归通过。")
+    print("  已评估的历史实机错题样本全部通过。")
     return 0
 
 
@@ -623,6 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
     fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
     fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
     fe_p.add_argument("--last", type=int, default=None, help="默认扫描全部，指定时仅评估最近 N 局")
+    fe_p.add_argument("--through", help="纳入截至指定时刻的跑局（YYYYMMDD-HHMMSS，含该时刻）")
     fe_p.add_argument("--seed", type=int, default=42, help="随机种子（默认 42）")
     fe_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
 
@@ -683,7 +715,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "run-report":
         return cmd_run_report(cfg, args.last)
     if args.command == "fault-eval":
-        return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter)
+        return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)
     if args.command == "sim-eval":
         return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter)
     if args.command == "sim-tune":

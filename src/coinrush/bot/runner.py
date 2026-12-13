@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import logging
 from pathlib import Path
 import random
@@ -29,7 +30,7 @@ from coinrush.dpi import windows_timer_resolution_1ms
 from coinrush.hotkeys import HotkeyListener
 from coinrush.input import KeyController
 from coinrush.recorder import WindowProvider
-from coinrush.vision.detector import VisionDetector
+from coinrush.vision.detector import TerminalStateGuard, VisionDetector
 from coinrush.vision.overlay import draw_perception_overlay
 from coinrush.vision.settlement import (
     OcrBackend,
@@ -112,6 +113,7 @@ class BotRunner:
         cached_win: WindowInfo | None = None
         last_win_query = -1e9
         was_active = False
+        terminal_guard = TerminalStateGuard()
 
         flight_recorder = FlightRecorder(int(round(bcfg.clip_seconds * bcfg.target_fps)))
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coinrush-runlog")
@@ -126,6 +128,9 @@ class BotRunner:
         # Per-run stats & mid-run event blackbox state
         in_run = False
         run_start_t: float | None = None
+        run_start_observed: bool | None = None
+        next_start_observed: bool | None = None
+        last_frame_playing = False
         last_playing_t: float | None = None
         run_jumps = 0
         run_grapples = 0
@@ -155,7 +160,7 @@ class BotRunner:
         run_events: list[RecordedEvent] = []
 
         def _reset_run_stats() -> None:
-            nonlocal in_run, run_start_t, last_playing_t, run_jumps, run_grapples
+            nonlocal in_run, run_start_t, run_start_observed, last_playing_t, run_jumps, run_grapples
             nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
             nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
@@ -163,6 +168,7 @@ class BotRunner:
             nonlocal whiff_consec, was_in_rush, grapple_entered_t
             in_run = False
             run_start_t = None
+            run_start_observed = None
             last_playing_t = None
             run_jumps = 0
             run_grapples = 0
@@ -218,7 +224,10 @@ class BotRunner:
                     if s_canvas is not None
                     else SettlementResult(None, None, None, ())
                 )
-                death_cause = classify_death(entries, ref_player_x=vcfg.ref_player_x)
+                death_cause = classify_death(
+                    [entry for entry in entries if not entry.perception.is_transition],
+                    ref_player_x=vcfg.ref_player_x,
+                )
                 run_dir: Path | None = None
                 if save_enabled:
                     run_dir = save_run_artifacts(
@@ -272,6 +281,7 @@ class BotRunner:
             )
             stats = {
                 "duration_s": dur_s,
+                "start_observed": run_start_observed,
                 "frames": run_frames,
                 "jumps": run_jumps,
                 "grapples": run_grapples,
@@ -281,12 +291,27 @@ class BotRunner:
                 "max_vx": run_max_vx,
                 "avg_grab_ms": run_grab_ms / max(1, run_frames),
                 "avg_infer_ms": run_infer_ms / max(1, run_frames),
+                "config_snapshot": {"bot": asdict(bcfg), "vision": asdict(vcfg)},
             }
             if run_frames > 0 or s_canvas is not None:
                 completed_runs += 1
             _reset_run_stats()
             if entries or s_canvas is not None:
                 executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap)
+
+        def _interrupt_observation() -> None:
+            nonlocal next_start_observed
+            terminal_guard.interrupt()
+            self._reset_control()
+            if pending_settlement:
+                _submit_pending_run()
+                next_start_observed = None
+            else:
+                if in_run:
+                    next_start_observed = False if last_frame_playing else None
+                elif next_start_observed is True:
+                    next_start_observed = None
+                _reset_run_stats()
 
         try:
             with windows_timer_resolution_1ms():
@@ -296,13 +321,12 @@ class BotRunner:
                     if not self._hk.is_active:
                         settlement_ready_t = None
                         if was_active or self._ctrl.pressed_keys or pending_settlement:
-                            self._reset_control()
-                            if pending_settlement:
-                                _submit_pending_run()
-                            else:
-                                _reset_run_stats()
+                            _interrupt_observation()
                             if was_active:
                                 print("[暂停] 已暂停并释放按键（按 F8 继续，F9 退出）。")
+                        else:
+                            terminal_guard.interrupt()
+                            self._ctrl.release_all()
                         was_active = False
                         self._hk.stop_event.wait(0.05)
                         continue
@@ -325,12 +349,11 @@ class BotRunner:
                         or not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         settlement_ready_t = None
-                        if self._ctrl.pressed_keys or in_run or pending_settlement:
-                            self._reset_control()
-                            if pending_settlement:
-                                _submit_pending_run()
-                            else:
-                                _reset_run_stats()
+                        if self._ctrl.pressed_keys or in_run or pending_settlement or next_start_observed is True:
+                            _interrupt_observation()
+                        else:
+                            terminal_guard.interrupt()
+                            self._ctrl.release_all()
                         cached_win = None
                         self._active_hwnd_box[0] = 0
                         self._hk.stop_event.wait(0.05)
@@ -347,37 +370,42 @@ class BotRunner:
                     grab_ms = (time.perf_counter() - g0) * 1000.0
                     if canvas is None:
                         settlement_ready_t = None
-                        self._reset_control()
-                        if pending_settlement:
-                            _submit_pending_run()
-                        else:
-                            _reset_run_stats()
+                        _interrupt_observation()
                         self._hk.stop_event.wait(0.05)
                         continue
 
                     now_t = time.perf_counter()
-                    perc = self._detector.analyze(canvas)
+                    perc = terminal_guard.update(now_t, self._detector.analyze(canvas))
+                    if self._hk.stop_event.is_set() or not self._hk.is_active:
+                        continue
 
-                    # Finalize previous run BEFORE recording a new run on early restart
-                    if pending_settlement and perc.state in (
+                    last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
+
+                    # Finalize previous run before recording confirmed gameplay on early restart.
+                    if pending_settlement and not perc.is_transition and perc.state in (
                         GameState.LOADING,
                         GameState.COUNTDOWN,
                         GameState.PLAYING,
                     ):
                         _submit_pending_run()
 
+                    if perc.state == GameState.COUNTDOWN:
+                        if in_run:
+                            _reset_run_stats()
+                        next_start_observed = True
+                    elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
+                        next_start_observed = None
+
                     ts: TrackedState = self._tracker.update(now_t, perc)
                     dec: ActionDecision = self._policy.step(ts)
 
                     is_down = "space" in self._ctrl.pressed_keys
-                    if dec.desired_space_down and not is_down:
+                    if perc.state != GameState.PLAYING or perc.is_transition:
+                        self._ctrl.release_all()
+                    elif dec.desired_space_down and not is_down:
                         if not self._ctrl.down("space"):
                             settlement_ready_t = None
-                            self._reset_control()
-                            if pending_settlement:
-                                _submit_pending_run()
-                            else:
-                                _reset_run_stats()
+                            _interrupt_observation()
                             self._hk.stop_event.wait(0.05)
                             continue
                     elif not dec.desired_space_down and is_down:
@@ -385,11 +413,15 @@ class BotRunner:
 
                     actual_down = "space" in self._ctrl.pressed_keys
 
-                    if perc.state == GameState.PLAYING:
+                    if perc.state == GameState.PLAYING and (in_run or not perc.is_transition):
                         settlement_ready_t = None
+                        if not perc.is_transition:
+                            game_over_pending_frames = 0
                         if not in_run:
                             in_run = True
                             run_start_t = now_t
+                            run_start_observed = next_start_observed
+                            next_start_observed = None
                         last_playing_t = now_t
                         run_frames += 1
                         run_grab_ms += grab_ms
@@ -540,6 +572,12 @@ class BotRunner:
 
                     elif perc.state == GameState.GAME_OVER_PENDING and in_run:
                         settlement_ready_t = None
+                        prev_state = "IDLE"
+                        grapple_entered_t = None
+                        whiff_consec = 0
+                        hp_window.clear()
+                        dmg_consec = 0
+                        last_non_normal_t = now_t
                         if save_enabled and game_over_pending_frames < self._MAX_GAME_OVER_PENDING_FRAMES:
                             game_over_pending_frames += 1
                             flight_recorder.append(
@@ -595,6 +633,8 @@ class BotRunner:
                     # Safe auto-restart click on ready SETTLEMENT screen
                     if (
                         bcfg.auto_restart
+                        and self._hk.is_active
+                        and not self._hk.stop_event.is_set()
                         and perc.state == GameState.SETTLEMENT
                         and not pending_settlement
                     ):
