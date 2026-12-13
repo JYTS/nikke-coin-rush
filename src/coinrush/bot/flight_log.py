@@ -20,6 +20,7 @@ import cv2
 import numpy as np
 
 from coinrush import __version__
+from coinrush.bot.frame_timing import FrameIntervals
 from coinrush.bot.policy import ActionDecision, _overlaps_rel
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -346,6 +347,8 @@ def save_run_artifacts(
     }
 
     if save_clip:
+        if not save_csv and "frame_timing" in run_stats:
+            meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
         run_dir = _create_unique_run_dir(out_root / "runs")
         _write_clip_bundle(run_dir, entries, vision_cfg)
 
@@ -471,11 +474,45 @@ def _read_meta(path: Path | None) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
-def _review_row(out_root: Path, row: dict, recheck_ocr: bool) -> dict:
+def _trace_timing(run_dir: Path, stats: dict) -> dict | None:
+    config = stats.get("config_snapshot")
+    bot = config.get("bot") if isinstance(config, dict) else None
+    target_fps = _opt_int(bot.get("target_fps")) if isinstance(bot, dict) else None
+    intervals = FrameIntervals(target_fps)
+    previous_idx = None
+    try:
+        with (run_dir / "bot_trace.csv").open(encoding="utf-8-sig", newline="") as fp:
+            for row in csv.DictReader(fp):
+                idx = _opt_int(row.get("idx"))
+                timestamp = _nonnegative_number(row.get("t"))
+                if idx is None or timestamp is None or row.get("game_state") != GameState.PLAYING.value:
+                    intervals.break_sequence()
+                    previous_idx = None
+                    continue
+                if previous_idx is None or idx != previous_idx + 1:
+                    intervals.break_sequence()
+                intervals.observe(timestamp)
+                previous_idx = idx
+    except (OSError, ValueError, csv.Error):
+        return None
+    summary = intervals.summary()
+    if summary["frame_interval_ms"] is None:
+        return None
+    return {
+        "source": "terminal_trace",
+        **summary,
+        "grab_ms": None,
+        "infer_ms": None,
+        "decision_to_input_ms": None,
+    }
+
+
+def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None) -> dict:
     directory = (row.get("run_dir") or "").strip()
     timestamp = (row.get("timestamp") or "").strip()
     run_dir = out_root / directory if directory else None
-    meta = _read_meta(run_dir / "meta.json" if run_dir else _csv_only_meta(out_root, timestamp))
+    if meta is None:
+        meta = _read_meta(run_dir / "meta.json" if run_dir else _csv_only_meta(out_root, timestamp))
     saved = meta.get("settlement")
     saved = saved if isinstance(saved, dict) else {}
     stats = meta.get("run_stats")
@@ -532,6 +569,9 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool) -> dict:
                     selected, source = recheck, "settlement_image"
 
     completion = _completion(stats, selected)
+    frame_timing = stats.get("frame_timing")
+    if not isinstance(frame_timing, dict):
+        frame_timing = _trace_timing(run_dir, stats) if run_dir is not None else None
     return {
         "timestamp": timestamp,
         "run_dir": directory,
@@ -552,6 +592,7 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool) -> dict:
         "damage_hits": _opt_int(stats.get("damage_hits")),
         "grapple_whiffs": _opt_int(stats.get("grapple_whiffs")),
         "rush_entries": _opt_int(stats.get("rush_entries")),
+        "frame_timing": frame_timing,
     }
 
 
@@ -569,11 +610,23 @@ def summarize_runs(
     """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
     out_root = Path(out_root)
     csv_path = out_root / "runs.csv"
-    if not csv_path.is_file():
-        return {"count": 0, "records": []}
+    rows: list[tuple[dict, dict | None]] = []
+    if csv_path.is_file():
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
+            rows = [(row, None) for row in csv.DictReader(fp)]
+    indexed_dirs = {Path(row["run_dir"]) for row, _ in rows if row.get("run_dir")}
+    clip_only_rows = []
+    for meta_path in (out_root / "runs").glob("run-*/meta.json"):
+        directory = meta_path.parent.relative_to(out_root)
+        if directory not in indexed_dirs:
+            meta = _read_meta(meta_path)
+            timestamp = meta.get("clip_only_timestamp")
+            if isinstance(timestamp, str) and timestamp:
+                clip_only_rows.append(({"timestamp": timestamp, "run_dir": str(directory)}, meta))
+    if clip_only_rows:
+        rows.extend(clip_only_rows)
+        rows.sort(key=lambda pair: pair[0].get("timestamp") or "")
 
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
-        rows = list(csv.DictReader(fp))
     if last_n is not None and last_n > 0:
         rows = rows[-last_n:]
     if first_n is not None:
@@ -581,7 +634,7 @@ def summarize_runs(
     if not rows:
         return {"count": 0, "records": []}
 
-    records = [_review_row(out_root, row, recheck_ocr) for row in rows]
+    records = [_review_row(out_root, row, recheck_ocr, meta) for row, meta in rows]
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
     ranked = [r["selected"] for r in complete if r["selected"]["confidence"] == "consistent"]
     dists = [r["distance_m"] for r in ranked]
