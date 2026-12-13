@@ -108,12 +108,21 @@ def test_sim_world_extending_cancel_and_obstacle_shield_damage() -> None:
     assert world.grapple_phase == "IDLE"
     assert world.grapple_whiffs == 0
 
-    # Walk past first laser (absorbed by shield), then take 2 hits + 1 heal -> lethal
+    # Walk past first laser (absorbed by shield), hit second laser, pick up chocolate, then third laser lethal
     while world.world_x < 650.0:
         res = world.step(0.025, False)
     assert world.damage_hits == 0
     assert world.shield_active is False
     assert world.hp_ratio == pytest.approx(1.0)
+
+    while world.world_x < 1250.0:
+        res = world.step(0.025, False)
+    assert world.damage_hits == 1
+    assert world.hp_ratio == pytest.approx(0.40)
+
+    while world.world_x < 1500.0:
+        res = world.step(0.025, False)
+    assert world.hp_ratio == pytest.approx(0.55)
 
     while not res.done:
         res = world.step(0.025, False)
@@ -160,3 +169,64 @@ def test_generate_scenario_determinism_and_policy_clears_chained_cliff() -> None
         dec = policy.step(ts)
         res = world.step(0.025, dec.desired_space_down)
     assert res.death_cause == "hp_drained"
+
+
+def test_sim_world_cliff_whiff_table_and_noise_dropout_branches() -> None:
+    # 1. fell_in_cliff without grapple
+    cliff_only = SimWorld(
+        cliffs=(SimCliff(200.0, 500.0),),
+        obstacles=(),
+        chandeliers=(),
+        world_cfg=WorldConfig(hp_drain_per_s=0.0),
+    )
+    res_cliff = cliff_only.step(0.025, False)
+    while not res_cliff.done:
+        res_cliff = cliff_only.step(0.025, False)
+    assert res_cliff.death_cause == "fell_in_cliff"
+
+    # 2. whiffing past claw_max_dx_px -> grapple_whiffs > 0 and fell_in_cliff_after_grapple
+    cliff_whiff = SimWorld(
+        cliffs=(SimCliff(200.0, 700.0),),
+        obstacles=(),
+        chandeliers=(),
+        world_cfg=WorldConfig(hp_drain_per_s=0.0),
+    )
+    cliff_whiff.step(0.025, True)   # jump
+    cliff_whiff.step(0.025, False)  # airborne
+    res_whiff = cliff_whiff.step(0.025, True)
+    while not res_whiff.done:
+        res_whiff = cliff_whiff.step(0.025, True)
+    assert res_whiff.grapple_whiffs >= 1
+    assert res_whiff.death_cause == "fell_in_cliff_after_grapple"
+
+    # 3. hit_table_hp_zero
+    table_world = SimWorld(
+        cliffs=(),
+        obstacles=(SimObstacle("table", 250.0, 300.0, 528.0, 562.0),),
+        chandeliers=(),
+        world_cfg=WorldConfig(hp_drain_per_s=0.0, damage_hp=1.0),
+    )
+    res_tbl = table_world.step(0.025, False)
+    while not res_tbl.done:
+        res_tbl = table_world.step(0.025, False)
+    assert res_tbl.death_cause == "hit_table_hp_zero"
+
+    # 4. NoiseProfile dropout_prob=1.0 and glitch_spike_prob=1.0 branches
+    drop_world = SimWorld(
+        cliffs=(),
+        obstacles=(),
+        chandeliers=(),
+        noise_cfg=NoiseProfile(enabled=True, dropout_prob=1.0),
+        noise_rng=random.Random(1),
+    )
+    assert drop_world.observe().player.detected is False
+
+    spike_world = SimWorld(
+        cliffs=(),
+        obstacles=(),
+        chandeliers=(),
+        noise_cfg=NoiseProfile(enabled=True, dropout_prob=0.0, glitch_spike_prob=1.0),
+        noise_rng=random.Random(1),
+    )
+    spike_world.step(0.025, True)  # airborne
+    assert spike_world.observe().player.feet_y == pytest.approx(562.0)

@@ -87,6 +87,8 @@ class WorldConfig:
 
 @dataclass(frozen=True)
 class NoiseProfile:
+    """Observation and frame-timing noise profile (``frame_dt_jitter_frac`` is sampled by the runner loop)."""
+
     enabled: bool = False
     frame_dt_jitter_frac: float = 0.12
     somersault_curl_px: float = 18.0
