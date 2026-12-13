@@ -599,7 +599,8 @@ def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
     hk._active = True
     mb = _FakeMouse()
     settle = _settle_frame()
-    # Run 1: hp=0.8 x3 -> 1-frame glitch hp=0.5 -> hp=0.8 -> 2-frame real drop hp=0.55 x2 -> rush -> settle x30 -> Run 2: play x2 -> settle
+    # Run 1 includes a transient HP reading, confirmed damage and RUSH. Run 2 has
+    # enough gameplay frames after restart to confirm recovery and then observe the HP drop.
     frames1: list[np.ndarray | None] = (
         [_play_frame(0.8)] * 3
         + [_play_frame(0.5)]
@@ -607,7 +608,7 @@ def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
         + [_play_frame(0.55)] * 2
         + [_play_frame(0.55, rush=True)] * 2
         + [settle] * 35
-        + [_play_frame(0.9)] * 2
+        + [_play_frame(0.9)] * 4
         + [_play_frame(0.05)] * 2  # > 0.45 sudden bar-clear drop (pre-RUSH animation) must NOT log damage_hit
         + [settle]
     )
@@ -667,7 +668,7 @@ def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
     hk2._active = True
     mb2 = _FakeMouse()
     runner2 = BotRunner(
-        capture_source=FakeCapture([_play_frame(0.8)] * 2 + [settle] * 35 + [_play_frame(0.8)] * 2 + [settle]),
+        capture_source=FakeCapture([_play_frame(0.8)] * 2 + [settle] * 35 + [_play_frame(0.8)] * 4 + [settle]),
         window_provider=FakeWindowProvider([_win(0x100)], lambda h: True),
         key_controller=KeyController(
             backend=FakeKeyBackend(),
@@ -828,3 +829,214 @@ def test_runner_grapple_whiff_detected_with_default_ground_abort(tmp_path: Path)
     assert len(rows) == 1
     meta = json.loads((tmp_path / "whiff_default" / rows[0]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
     assert meta["run_stats"]["grapple_whiffs"] == 1
+
+
+def test_runner_blocks_terminal_false_playing_until_real_recovery(tmp_path: Path, monkeypatch) -> None:
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+
+    from coinrush.bot import runner as runner_module
+    from coinrush.vision.detector import VisionDetector
+    from coinrush.vision.types import GameState
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    bot_cfg = replace(cfg.bot, target_fps=5, enable_human_jitter=False)
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    jump = _jump_frame()
+    empty_hp = _blank_frame()
+    _draw_hud(empty_hp, hp_frac=0.0)
+    false_playing = _blank_frame()
+    _draw_hud(false_playing, hp_frac=0.25)
+    white_flash = _blank_frame()
+    white_flash[:, cfg.vision.playfield_x1 : cfg.vision.playfield_x2] = 248
+
+    class FiniteCapture(FakeCapture):
+        def grab_playfield_canvas(self, *args, **kwargs):
+            if self._idx == len(self._frames):
+                hk.stop_event.set()
+                return None
+            return super().grab_playfield_canvas(*args, **kwargs)
+
+    capture = FiniteCapture([
+        jump, empty_hp, false_playing, jump, white_flash, jump, jump, jump,
+        empty_hp, empty_hp, false_playing, _settle_frame(), false_playing,
+    ])
+
+    monkeypatch.setattr(
+        runner_module, "time", SimpleNamespace(perf_counter=lambda: capture._idx / bot_cfg.target_fps)
+    )
+    monkeypatch.setattr(hk.stop_event, "wait", lambda _seconds: hk.stop_event.is_set())
+
+    class IndexedBackend(FakeKeyBackend):
+        def send(self, scancode: int, up: bool) -> bool:
+            return super().send(capture._idx, up)
+
+    saved = []
+    monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kwargs: saved.append(kwargs))
+    backend = IndexedBackend()
+    ctrl = KeyController(
+        backend=backend,
+        is_foreground=lambda: True,
+        humanizer=Humanizer(HumanizerConfig(enabled=False)),
+        sleep_fn=lambda _s: None,
+        register_atexit=False,
+    )
+    runner = BotRunner(
+        capture_source=capture,
+        window_provider=FakeWindowProvider([_win()], lambda _h: True),
+        key_controller=ctrl,
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(bot_cfg, cfg.vision),
+        policy=BotPolicy(bot_cfg, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        bot_cfg=bot_cfg,
+        ocr_backend=FakeOcrBackend(),
+    )
+
+    assert runner.run() == 0
+    assert backend.events == [(1, False), (2, True), (8, False), (9, True)]
+    assert not ctrl.pressed_keys
+    assert len(saved) == 1
+    entries = saved[0]["entries"]
+    assert all(not e.space_down for e in entries if e.perception.state != GameState.PLAYING)
+    assert [e.perception.hp_ratio for e in entries if e.perception.state == GameState.PLAYING] == [
+        entries[0].perception.hp_ratio,
+        entries[0].perception.hp_ratio,
+    ]
+    assert saved[0]["run_stats"]["config_snapshot"] == {"bot": asdict(bot_cfg), "vision": asdict(cfg.vision)}
+
+
+def test_runner_records_start_evidence_only_for_its_observation_segment(tmp_path: Path, monkeypatch) -> None:
+    from coinrush.bot import runner as runner_module
+    from coinrush.vision.detector import VisionDetector
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, enable_human_jitter=False)
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    countdown = _blank_frame()
+    _draw_hud(countdown, hp_frac=1.0)
+    cv2.rectangle(countdown, (510, 240), (770, 420), (20, 200, 240), -1)
+    cv2.rectangle(countdown, (535, 265), (745, 395), (170, 95, 20), -1)
+    play = _jump_frame()
+    settle = _settle_frame()
+    empty_hp = _blank_frame()
+    _draw_hud(empty_hp, hp_frac=0.0)
+
+    class ScriptedCapture(FakeCapture):
+        def grab_playfield_canvas(self, *args, **kwargs):
+            if self._idx == len(self._frames):
+                hk.stop_event.set()
+                return None
+            if self._idx == 9:
+                hk._active = False
+            return super().grab_playfield_canvas(*args, **kwargs)
+
+    capture = ScriptedCapture([
+        countdown, play, settle,
+        play, play, play, settle,
+        countdown, play, play, play, settle,
+        countdown, play, play, settle,
+        countdown, None, play, settle,
+        countdown, play, settle,
+        countdown, play, empty_hp, None, play, play, play, settle,
+    ])
+    lost_focus = False
+
+    def is_foreground(_hwnd):
+        nonlocal lost_focus
+        if capture._idx == 14 and not lost_focus:
+            lost_focus = True
+            return False
+        return True
+
+    def wait(_seconds):
+        if not hk.is_active:
+            hk._active = True
+        return hk.stop_event.is_set()
+
+    monkeypatch.setattr(hk.stop_event, "wait", wait)
+    saved_starts = []
+
+    def save_artifacts(**kwargs):
+        saved_starts.append(kwargs["run_stats"]["start_observed"])
+
+    monkeypatch.setattr(runner_module, "save_run_artifacts", save_artifacts)
+    runner = BotRunner(
+        capture_source=capture,
+        window_provider=FakeWindowProvider([_win()], is_foreground),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+
+    assert runner.run() == 0
+    assert lost_focus
+    assert saved_starts == [True, None, False, False, None, True, None]
+
+
+def test_runner_settlement_timeout_during_suppressed_playing(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from coinrush.bot import runner as runner_module
+    from coinrush.vision.detector import VisionDetector
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(enable_human_jitter=False, auto_restart=True, max_runs=1)
+    hk = HotkeyListener("f8", "f9")
+    hk._active = True
+    false_playing = _blank_frame()
+    _draw_hud(false_playing, hp_frac=0.25)
+
+    class FiniteCapture(FakeCapture):
+        def grab_playfield_canvas(self, *args, **kwargs):
+            if self._idx == len(self._frames):
+                hk.stop_event.set()
+                return None
+            return super().grab_playfield_canvas(*args, **kwargs)
+
+    capture = FiniteCapture([_jump_frame(), _settle_unready_frame()] + [false_playing] * 12)
+    monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: capture._idx * 0.5))
+    monkeypatch.setattr(hk.stop_event, "wait", lambda _seconds: hk.stop_event.is_set())
+    saved = []
+    monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kwargs: saved.append(kwargs))
+    runner = BotRunner(
+        capture_source=capture,
+        window_provider=FakeWindowProvider([_win()], lambda _h: True),
+        key_controller=KeyController(
+            backend=FakeKeyBackend(),
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=random.Random(0)),
+        hotkeys=hk,
+        cfg=cfg,
+        active_hwnd_box=[0x100],
+        ocr_backend=FakeOcrBackend(),
+    )
+
+    assert runner.run() == 0
+    assert capture._idx == 7
+    assert len(saved) == 1
+    assert saved[0]["run_stats"]["frames"] == 1
