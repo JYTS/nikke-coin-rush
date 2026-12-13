@@ -25,7 +25,9 @@ from coinrush.bot.policy import ActionDecision, _overlaps_rel
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.settlement import (
+    OcrCandidates,
     SettlementResult,
+    assess_ocr_candidates,
     assess_stored_values,
     parse_ocr_lines,
     read_settlement,
@@ -262,6 +264,12 @@ def _settlement_data(settlement: SettlementResult) -> dict:
     raw = settlement.raw_values if settlement.raw_values is not None else tuple(values.values())
     return {
         **values,
+        "gold_coins": settlement.gold_coins,
+        "silver_coins": settlement.silver_coins,
+        "ocr_candidates": (
+            {field: list(candidates) for field, candidates in zip(_SCORE_FIELDS, settlement.ocr_candidates)}
+            if settlement.ocr_candidates is not None else None
+        ),
         "raw_values": dict(zip(_SCORE_FIELDS, raw)),
         "raw_lines": list(settlement.raw_lines),
         "confidence": settlement.confidence,
@@ -474,6 +482,17 @@ def _read_meta(path: Path | None) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def _stored_ocr_candidates(data: object) -> OcrCandidates | None:
+    if not isinstance(data, dict):
+        return None
+    fields = tuple(data.get(field) for field in _SCORE_FIELDS)
+    if not all(isinstance(options, list) and all(type(n) is int and n >= 0 for n in options)
+               for options in fields):
+        return None
+    distances, coins, scores = fields
+    return tuple(distances), tuple(coins), tuple(scores)
+
+
 def _trace_timing(run_dir: Path, stats: dict) -> dict | None:
     config = stats.get("config_snapshot")
     bot = config.get("bot") if isinstance(config, dict) else None
@@ -526,28 +545,43 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
     csv_raw = {field: row.get(field) for field in _SCORE_FIELDS}
     csv_values = {field: _opt_int(value) for field, value in csv_raw.items()}
     saved_values = tuple(_opt_int(saved.get(field)) for field in _SCORE_FIELDS)
-    raw_values = saved.get("raw_values")
-    confidence = saved.get("confidence")
-    saved_reasons = saved.get("review_reasons")
-    has_quality = (
-        isinstance(raw_values, dict)
-        and isinstance(saved_reasons, list)
-        and confidence in ("consistent", "review", "missing")
-        and (confidence != "consistent" or all(value is not None for value in saved_values))
+    raw_data = saved.get("raw_values")
+    stored_raw = (
+        tuple(_opt_int(raw_data.get(field)) for field in _SCORE_FIELDS)
+        if isinstance(raw_data, dict) else None
     )
-    if has_quality:
-        recorded = SettlementResult(
-            *saved_values, lines, tuple(_opt_int(raw_values.get(field)) for field in _SCORE_FIELDS),
-            confidence, tuple(reason for reason in saved_reasons if isinstance(reason, str)),
-        )
+    saved_reasons = saved.get("review_reasons")
+    field_issues = [
+        reason for reason in saved_reasons
+        if reason in ("ambiguous_field_rows", "conflicting_ocr_row", "missing_ocr_evidence")
+    ] if isinstance(saved_reasons, list) else []
+    candidates = _stored_ocr_candidates(saved.get("ocr_candidates"))
+    if candidates is not None:
+        recorded = assess_ocr_candidates(candidates, lines, field_issues)
         source = "recorded_ocr"
     elif lines:
         recorded = parse_ocr_lines(lines)
         source = "historical_ocr_text"
+        if stored_raw is not None:
+            # Older metadata can retain row identities that the text alone lost.
+            # Reuse those readings, but keep the review flag when row evidence is ambiguous.
+            if "ambiguous_field_rows" in recorded.review_reasons:
+                field_issues.append("ambiguous_field_rows")
+                candidates = tuple((value,) if value is not None else () for value in stored_raw)
+            else:
+                if any(value is not None and value not in options
+                       for value, options in zip(stored_raw, recorded.ocr_candidates)):
+                    field_issues.append("missing_ocr_evidence")
+                candidates = tuple(
+                    ((value,) if value is not None else ()) + options
+                    for value, options in zip(stored_raw, recorded.ocr_candidates)
+                )
+            recorded = assess_ocr_candidates(candidates, lines, field_issues)
+            source = "recorded_ocr"
     else:
         values = tuple(
             value if value is not None else csv_values[field]
-            for field, value in zip(_SCORE_FIELDS, saved_values)
+            for field, value in zip(_SCORE_FIELDS, stored_raw if stored_raw is not None else saved_values)
         )
         recorded = assess_stored_values(*values)
         source = "historical_values"
@@ -581,6 +615,8 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
         "csv_raw": csv_raw,
         "csv_values": csv_values,
         "stored_values": dict(zip(_SCORE_FIELDS, saved_values)),
+        "stored_raw_values": dict(zip(_SCORE_FIELDS, stored_raw)) if stored_raw is not None else None,
+        "stored_confidence": saved.get("confidence"),
         "recorded": _settlement_data(recorded),
         "selected": _settlement_data(selected),
         "selected_source": source,
@@ -640,6 +676,7 @@ def summarize_runs(
     dists = [r["distance_m"] for r in ranked]
     coins = [r["coin_point"] for r in ranked]
     scores = [r["total_score"] for r in ranked]
+    coin_splits = [r for r in ranked if r["gold_coins"] is not None and r["silver_coins"] is not None]
 
     death_causes: dict[str, int] = {}
     for record in complete:
@@ -664,6 +701,9 @@ def summarize_runs(
         "max_distance_m": max(dists, default=None),
         "min_distance_m": min(dists, default=None),
         "avg_coin_point": _mean(coins),
+        "coin_breakdown_count": len(coin_splits),
+        "avg_gold_coins": _mean([r["gold_coins"] for r in coin_splits]),
+        "avg_silver_coins": _mean([r["silver_coins"] for r in coin_splits]),
         "scores_count": len(scores),
         "avg_total_score": _mean(scores),
         "median_total_score": median(scores) if scores else None,

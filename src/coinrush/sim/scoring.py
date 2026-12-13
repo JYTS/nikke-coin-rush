@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from itertools import accumulate
 
 from coinrush.bot.config import BotConfig
+from coinrush.scoring import coin_points, total_score
 from coinrush.sim.physics import NoiseProfile, SimCollectible, SimStepResult, SimWorld, WorldConfig
 from coinrush.sim.runner import EpisodeResult, SimSuiteReport, _aggregate_results, _run_episode
 from coinrush.sim.scenarios import ScenarioTrack, generate_rush_scenario, generate_scoring_scenario
@@ -22,7 +23,7 @@ _TIME_EPSILON_S = 1e-9
 
 def estimate_score(distance_m: int, gold_coins: int, silver_coins: int) -> int:
     """Apply the formula observed in settlements to simulated quantities."""
-    return 100 * distance_m + 50 * gold_coins + 5 * silver_coins
+    return total_score(distance_m, gold_coins, silver_coins)
 
 
 @dataclass(frozen=True)
@@ -36,7 +37,7 @@ class RushRound:
 
     @property
     def coin_points(self) -> int:
-        return 2 * self.gold_coins + self.silver_coins
+        return coin_points(self.gold_coins, self.silver_coins)
 
     @property
     def estimated_score_delta(self) -> int:
@@ -55,7 +56,7 @@ class ScoringEpisodeResult:
 
     @property
     def coin_points(self) -> int:
-        return 2 * self.gold_coins + self.silver_coins
+        return coin_points(self.gold_coins, self.silver_coins)
 
     @property
     def estimated_score(self) -> int:
