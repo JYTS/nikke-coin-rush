@@ -673,7 +673,10 @@ class BotRunner:
 
                         run_elapsed = now_t - (run_start_t if run_start_t is not None else now_t)
                         if run_pickups is not None:
-                            run_pickups.observe(run_elapsed, ts, dec.reason, input_sent and actual_down, canvas)
+                            run_pickups.observe(
+                                run_elapsed, ts, dec.reason, input_sent and actual_down, canvas,
+                                pickup_target=dec.pickup_target,
+                            )
 
                         # Event 1: Mid-run damage hit (0.25s rolling max + 2 consecutive frames + post-RUSH settling)
                         if perc.is_rush or perc.is_transition:
