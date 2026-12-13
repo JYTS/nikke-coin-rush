@@ -169,6 +169,10 @@ def test_bot_config_toml_load_and_validation(tmp_path: Path) -> None:
         ("grapple_vy_lead_s", float("nan")),
         ("coin_jump_clear_ahead_px", -10.0),
         ("coin_jump_clear_ahead_px", float("nan")),
+        ("gravity_px_s2", 0.0),
+        ("gravity_px_s2", float("nan")),
+        ("max_fall_vy_px_s", -100.0),
+        ("max_fall_vy_px_s", float("nan")),
     ]:
         bad_c10 = AppConfig()
         setattr(bad_c10.bot, field_name, bad_val)

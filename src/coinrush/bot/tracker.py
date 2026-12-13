@@ -21,6 +21,27 @@ class TrackedState:
     valid_chandeliers: tuple[Chandelier, ...]
 
 
+def predict_ballistic_y(
+    y0: float,
+    vy0: float,
+    dt: float,
+    gravity_px_s2: float,
+    max_fall_vy_px_s: float,
+) -> tuple[float, float]:
+    """Integrate 1D vertical free-fall over ``dt`` with terminal-velocity cap."""
+    if dt <= 0.0:
+        return float(y0), float(vy0)
+    v0 = min(float(vy0), float(max_fall_vy_px_s))
+    if gravity_px_s2 <= 0.0 or v0 >= max_fall_vy_px_s:
+        return float(y0) + v0 * dt, v0
+    t_term = (float(max_fall_vy_px_s) - v0) / float(gravity_px_s2)
+    if dt <= t_term:
+        y_pred = float(y0) + v0 * dt + 0.5 * float(gravity_px_s2) * dt * dt
+        return y_pred, v0 + float(gravity_px_s2) * dt
+    y_term = float(y0) + v0 * t_term + 0.5 * float(gravity_px_s2) * t_term * t_term
+    return y_term + float(max_fall_vy_px_s) * (dt - t_term), float(max_fall_vy_px_s)
+
+
 class PerceptionTracker:
     """Wraps stateless ``FramePerception`` outputs with per-run temporal tracking."""
 
@@ -130,9 +151,11 @@ class PerceptionTracker:
                     self._vx_anchor_t = t
                     self._vx_anchor_x1s = cur_track_x1s
 
-        # 2. Player dropout bridging + 1-frame downward glitch rejection + 2-frame grounded confirmation
+        # 2. Player dropout bridging (flat when grounded, ballistic when airborne)
+        #    + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
         is_outlier = False
+        bridged_vy: float | None = None
         if raw_y is not None:
             clamped_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), float(raw_y)))
             if (
@@ -156,7 +179,19 @@ class PerceptionTracker:
             and self._last_feet_t is not None
             and 0.0 <= (t - self._last_feet_t) <= self._MAX_BRIDGE_S
         ):
-            eff_feet_y = self._last_feet_y
+            if self._was_grounded and perception.has_ground_under_player:
+                eff_feet_y = self._last_feet_y
+            else:
+                dt_miss = t - self._last_feet_t
+                pred_y, pred_vy = predict_ballistic_y(
+                    self._last_feet_y,
+                    self._vy_ema,
+                    dt_miss,
+                    cfg.gravity_px_s2,
+                    cfg.max_fall_vy_px_s,
+                )
+                eff_feet_y = max(float(vcfg.player_y1), min(float(vcfg.floor_surface_y), pred_y))
+                bridged_vy = max(-1500.0, min(cfg.max_fall_vy_px_s, pred_vy))
         else:
             eff_feet_y = None
         self._outlier_rejected_prev = is_outlier
@@ -182,6 +217,7 @@ class PerceptionTracker:
             self._vy_ema = 0.0
             self._last_raw_airborne_y = None
             self._last_raw_airborne_t = None
+            vy_px_s = 0.0
         elif raw_y is not None and not is_outlier:
             if (
                 self._last_raw_airborne_y is not None
@@ -194,7 +230,11 @@ class PerceptionTracker:
                 self._vy_ema = max(-1500.0, min(1500.0, self._vy_ema))
             self._last_raw_airborne_y = eff_feet_y
             self._last_raw_airborne_t = t
-        vy_px_s = self._vy_ema
+            vy_px_s = self._vy_ema
+        elif bridged_vy is not None:
+            vy_px_s = bridged_vy
+        else:
+            vy_px_s = self._vy_ema
 
         # 4. Filter false chandeliers near somersaulting Ade unless matched to prior valid track
         valid_chandeliers: list[Chandelier] = []

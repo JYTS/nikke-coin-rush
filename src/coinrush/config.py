@@ -172,6 +172,8 @@ def validate_config(cfg: AppConfig) -> None:
         ("min_vx_px_s", b.min_vx_px_s),
         ("max_vx_px_s", b.max_vx_px_s),
         ("vx_ema_alpha", b.vx_ema_alpha),
+        ("gravity_px_s2", b.gravity_px_s2),
+        ("max_fall_vy_px_s", b.max_fall_vy_px_s),
         ("grounded_y_min", b.grounded_y_min),
         ("obs_jump_ttc_s", b.obs_jump_ttc_s),
         ("obs_jump_min_px", b.obs_jump_min_px),
@@ -217,6 +219,8 @@ def validate_config(cfg: AppConfig) -> None:
         raise ValueError("bot.vx_ema_alpha must be in (0, 1]")
     if not (0.0 < b.min_vx_px_s <= b.default_vx_px_s <= b.max_vx_px_s):
         raise ValueError("bot vx bounds must satisfy 0 < min <= default <= max")
+    if b.gravity_px_s2 <= 0 or b.max_fall_vy_px_s <= 0:
+        raise ValueError("bot.gravity_px_s2 and max_fall_vy_px_s must be > 0")
     if not (0.0 <= b.grounded_y_min <= h_lim):
         raise ValueError("bot.grounded_y_min out of bounds")
     if b.obs_jump_ttc_s <= 0 or b.cliff_jump_ttc_s <= 0 or b.grapple_travel_px <= 0:
@@ -352,6 +356,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         min_vx_px_s=float(bot_raw.get("min_vx_px_s", bd.min_vx_px_s)),
         max_vx_px_s=float(bot_raw.get("max_vx_px_s", bd.max_vx_px_s)),
         vx_ema_alpha=float(bot_raw.get("vx_ema_alpha", bd.vx_ema_alpha)),
+        gravity_px_s2=float(bot_raw.get("gravity_px_s2", bd.gravity_px_s2)),
+        max_fall_vy_px_s=float(bot_raw.get("max_fall_vy_px_s", bd.max_fall_vy_px_s)),
         grounded_y_min=float(bot_raw.get("grounded_y_min", bd.grounded_y_min)),
         obs_jump_ttc_s=float(bot_raw.get("obs_jump_ttc_s", bd.obs_jump_ttc_s)),
         obs_jump_min_px=float(bot_raw.get("obs_jump_min_px", bd.obs_jump_min_px)),

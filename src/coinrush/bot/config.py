@@ -12,6 +12,8 @@ class BotConfig:
     min_vx_px_s: float = 420.0
     max_vx_px_s: float = 950.0
     vx_ema_alpha: float = 0.25
+    gravity_px_s2: float = 3400.0
+    max_fall_vy_px_s: float = 1350.0
     grounded_y_min: float = 495.0
     obs_jump_ttc_s: float = 0.27
     obs_jump_min_px: float = 105.0

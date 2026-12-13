@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker, TrackedState
+from coinrush.bot.tracker import predict_ballistic_y
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
@@ -161,10 +162,12 @@ def test_tracker_vx_ema_dropout_bridge_and_false_chandelier_filter() -> None:
     assert ts2.vx_px_s == pytest.approx(630.0)  # 0.5*560 + 0.5*700
     assert ts2.grounded is False
 
-    # 1-frame player dropout bridged via zero-order hold (320.0), and false chandelier near high Ade filtered
+    # 1-frame airborne player dropout uses ballistic prediction rather than freezing,
+    # while false chandelier near high Ade is still filtered
     false_ch = Chandelier(bbox=BBox(420, 220, 490, 295), anchor_x=455.0, anchor_y=295.0, dist_px=10.0)
     ts3 = tracker.update(1.08, _perc(feet_y=None, detected=False, chandeliers=(false_ch,)))
-    assert ts3.eff_feet_y == pytest.approx(320.0)
+    assert ts3.eff_feet_y == pytest.approx(321.53)
+    assert ts3.vy_px_s == pytest.approx(102.0)
     assert ts3.valid_chandeliers == ()
 
 
@@ -588,3 +591,45 @@ def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
     ts2 = tracker.update(1.048, _perc(feet_y=560.0, chandeliers=(ch2,)))
     # implied = (780 - 755) / 0.048 = 520.833; EMA = 0.5*500 + 0.5*520.833 = 510.417
     assert ts2.vx_px_s == pytest.approx(510.4167, abs=0.5)
+
+
+def test_tracker_airborne_ballistic_dropout_vs_grounded_flat_hold() -> None:
+    # Terminal velocity split-time integration and v0 > v_term safety clamp
+    y_term, vy_term = predict_ballistic_y(300.0, 1200.0, 0.10, 3400.0, 1350.0)
+    assert vy_term == pytest.approx(1350.0)
+    assert y_term < 300.0 + 1350.0 * 0.10
+    y_fast, vy_fast = predict_ballistic_y(300.0, 1500.0, 0.05, 3400.0, 1350.0)
+    assert vy_fast == pytest.approx(1350.0)
+    assert y_fast == pytest.approx(300.0 + 1350.0 * 0.05)
+
+    cfg = BotConfig(default_vx_px_s=700.0, gravity_px_s2=3400.0, max_fall_vy_px_s=1350.0)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # 1. Grounded occlusion keeps eff_feet_y flat at 560 and vy_px_s == 0.0
+    tracker.update(1.00, _perc(feet_y=560.0, has_ground=True))
+    ts_gmiss = tracker.update(1.05, _perc(feet_y=None, detected=False, has_ground=True))
+    assert ts_gmiss.eff_feet_y == pytest.approx(560.0)
+    assert ts_gmiss.vy_px_s == pytest.approx(0.0)
+
+    # 2. Airborne falling occlusion integrates monotonically across dropped frames
+    tracker.update(2.00, _perc(feet_y=320.0, has_ground=False))
+    ts_a1 = tracker.update(2.04, _perc(feet_y=340.0, has_ground=False))  # vy = 500
+    assert ts_a1.vy_px_s == pytest.approx(500.0)
+    ts_m1 = tracker.update(2.08, _perc(feet_y=None, detected=False, has_ground=False))
+    # dt_miss=0.04 from y=340, v0=500 -> y=340 + 20 + 2.72 = 362.72, vy=636
+    assert ts_m1.eff_feet_y == pytest.approx(362.72, abs=0.5)
+    assert ts_m1.vy_px_s == pytest.approx(636.0, abs=1.0)
+    ts_m2 = tracker.update(2.12, _perc(feet_y=None, detected=False, has_ground=False))
+    # Anchored from (2.04, 340.0), dt_miss=0.08 -> y=340 + 40 + 10.88 = 390.88, vy=772 (no compounding drift)
+    assert ts_m2.eff_feet_y == pytest.approx(390.88, abs=0.5)
+    assert ts_m2.vy_px_s == pytest.approx(772.0, abs=1.0)
+
+    # 3. Two bridged frames landing on ground set grounded=True with vy_px_s == 0.0
+    tracker.reset()
+    tracker.update(3.00, _perc(feet_y=450.0, has_ground=True))
+    tracker.update(3.04, _perc(feet_y=486.0, has_ground=True))  # vy = 900
+    ts_l1 = tracker.update(3.08, _perc(feet_y=None, detected=False, has_ground=True))  # pred > 495 -> streak 1
+    assert ts_l1.grounded is False
+    ts_l2 = tracker.update(3.12, _perc(feet_y=None, detected=False, has_ground=True))  # streak 2 -> grounded=True
+    assert ts_l2.grounded is True
+    assert ts_l2.vy_px_s == pytest.approx(0.0)
