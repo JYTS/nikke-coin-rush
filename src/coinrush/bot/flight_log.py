@@ -75,11 +75,12 @@ def classify_death(entries: Sequence[TraceEntry], ref_player_x: int = 445) -> st
     hp_vals = [e.perception.hp_ratio for e in recent_playing if e.perception.hp_ratio is not None]
     max_hp_recent = max(hp_vals) if hp_vals else last_hp
 
-    # Natural HP depletion while swinging/airborne above the floor line is hp_drained, not a cliff fall
+    # Natural HP depletion while clearly airborne above obstacle height (y < 515) is hp_drained, not a cliff fall
     if (
         last_hp <= 0.02
         and max_hp_recent < 0.08
-        and (last.ts.eff_feet_y is None or last.ts.eff_feet_y < 540.0)
+        and last.ts.eff_feet_y is not None
+        and last.ts.eff_feet_y < 515.0
     ):
         return "hp_drained"
 
