@@ -15,7 +15,7 @@ from typing import Protocol
 import cv2
 import numpy as np
 
-from coinrush.bot.auto_start import AutoStartBatch
+from coinrush.bot.auto_start import AutoStartBatch, COUNTDOWN_MAX_GAP_S, update_countdown_evidence
 from coinrush.bot.config import BotConfig
 from coinrush.bot.flight_log import (
     FlightRecorder,
@@ -171,6 +171,7 @@ class BotRunner:
         run_start_observed: bool | None = None
         next_start_observed: bool | None = None
         last_countdown_t: float | None = None
+        opening_countdown_t: float | None = None
         restart_transition = False
         last_frame_playing = False
         last_playing_t: float | None = None
@@ -407,11 +408,12 @@ class BotRunner:
                 run_pickups.interrupt(reason)
 
         def _interrupt_observation(reason: str) -> None:
-            nonlocal next_start_observed, run_start_observed, last_countdown_t, restart_transition
+            nonlocal next_start_observed, run_start_observed, last_countdown_t, opening_countdown_t, restart_transition
             terminal_guard.interrupt()
             self._reset_control()
             _break_observation(reason)
             last_countdown_t = None
+            opening_countdown_t = None
             restart_transition = False
             if batch is not None:
                 batch.interrupt(time.perf_counter())
@@ -439,10 +441,10 @@ class BotRunner:
                         if reason is not None:
                             print(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
                             break
-                        current_pause_count = self._hk.pause_count
-                        if current_pause_count != pause_count:
-                            pause_count = current_pause_count
-                            _interrupt_observation("paused")
+                    current_pause_count = self._hk.pause_count
+                    if current_pause_count != pause_count:
+                        pause_count = current_pause_count
+                        _interrupt_observation("paused")
 
                     if not self._hk.is_active:
                         settlement_ready_t = None
@@ -476,7 +478,7 @@ class BotRunner:
                         or not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         settlement_ready_t = None
-                        if batch is not None or self._ctrl.pressed_keys or in_run or pending_settlement or next_start_observed is True:
+                        if batch is not None or self._ctrl.pressed_keys or in_run or pending_settlement or opening_countdown_t is not None:
                             _interrupt_observation("focus_lost")
                         else:
                             terminal_guard.interrupt()
@@ -503,8 +505,13 @@ class BotRunner:
 
                     now_t = time.perf_counter()
                     perc = self._detector.analyze(canvas)
-                    if self._hk.stop_event.is_set() or not self._hk.is_active:
-                        _break_observation("stopped" if self._hk.stop_event.is_set() else "paused")
+                    if self._hk.stop_event.is_set():
+                        self._ctrl.release_all()
+                        break
+                    current_pause_count = self._hk.pause_count
+                    if not self._hk.is_active or current_pause_count != pause_count:
+                        pause_count = current_pause_count
+                        _interrupt_observation("paused")
                         continue
 
                     if perc.state == GameState.COUNTDOWN:
@@ -513,7 +520,7 @@ class BotRunner:
                         confirmed_restart = (
                             (restart_transition or pending_settlement)
                             and last_countdown_t is not None
-                            and now_t - last_countdown_t <= 0.25
+                            and now_t - last_countdown_t <= COUNTDOWN_MAX_GAP_S
                         )
                         last_countdown_t = now_t
                         if (in_run or (batch is not None and batch.playing)) and not confirmed_restart:
@@ -525,6 +532,8 @@ class BotRunner:
                         elif perc.state == GameState.PLAYING and not perc.is_transition:
                             restart_transition = False
                     perc = terminal_guard.update(now_t, perc)
+                    if batch is None:
+                        opening_countdown_t = update_countdown_evidence(opening_countdown_t, now_t, perc)
 
                     if perc.state == GameState.PAUSED:
                         self._reset_control()
@@ -540,7 +549,8 @@ class BotRunner:
 
                     batch_ready = False
                     if batch is not None:
-                        if batch.stop_reason(time.perf_counter()) is not None or self._hk.pause_count != pause_count:
+                        if batch.stop_reason(time.perf_counter()) is not None:
+                            self._ctrl.release_all()
                             continue
                         if not self._window_provider.is_foreground(cached_win.hwnd):
                             _interrupt_observation("focus_lost")
@@ -598,7 +608,6 @@ class BotRunner:
                             self._ctrl.release_all()
                             _submit_unsettled_pickups("new_countdown")
                             _reset_run_stats()
-                        next_start_observed = True
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
 
@@ -610,18 +619,38 @@ class BotRunner:
                     ts: TrackedState = self._tracker.update(now_t, perc)
                     dec: ActionDecision = self._policy.step(ts)
 
-                    is_down = "space" in self._ctrl.pressed_keys
-                    if perc.state != GameState.PLAYING or perc.is_transition:
+                    frame_interruption = None
+                    if not last_frame_playing:
                         self._ctrl.release_all()
-                    elif dec.desired_space_down and not is_down:
-                        if not self._ctrl.down("space"):
-                            settlement_ready_t = None
-                            _interrupt_observation("input_failed")
-                            self._hk.stop_event.wait(0.05)
-                            continue
-                        input_sent = True
-                    elif not dec.desired_space_down and is_down:
-                        input_sent = self._ctrl.up("space")
+                    elif self._hk.stop_event.is_set():
+                        self._ctrl.release_all()
+                        break
+                    elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
+                        self._ctrl.release_all()
+                        continue
+                    else:
+                        current_pause_count = self._hk.pause_count
+                        if not self._hk.is_active or current_pause_count != pause_count:
+                            pause_count = current_pause_count
+                            self._ctrl.release_all()
+                            if batch is None or not batch.playing or in_run:
+                                _interrupt_observation("paused")
+                                self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
+                                continue
+                            frame_interruption = "paused"
+                        else:
+                            is_down = "space" in self._ctrl.pressed_keys
+                            if dec.desired_space_down and not is_down:
+                                input_sent = self._ctrl.down("space")
+                                if not input_sent:
+                                    self._ctrl.release_all()
+                                    frame_interruption = "input_failed"
+                            elif not dec.desired_space_down and is_down:
+                                input_sent = self._ctrl.up("space")
+
+                    if frame_interruption is not None:
+                        # Keep the observation without logging an action that failed or was cancelled.
+                        dec = ActionDecision(False, "IDLE", frame_interruption)
 
                     if run_timing is not None and decision_t0 is not None:
                         input_ms = (time.perf_counter() - decision_t0) * 1000.0 if input_sent else None
@@ -638,7 +667,8 @@ class BotRunner:
                         if not in_run:
                             in_run = True
                             run_start_t = now_t
-                            run_start_observed = next_start_observed
+                            run_start_observed = True if opening_countdown_t is not None else next_start_observed
+                            opening_countdown_t = None
                             if run_start_observed and (not perc.player.detected or (perc.hp_ratio or 0.0) < 0.80):
                                 run_start_observed = False
                             next_start_observed = None
@@ -672,7 +702,7 @@ class BotRunner:
                             )
 
                         run_elapsed = now_t - (run_start_t if run_start_t is not None else now_t)
-                        if run_pickups is not None:
+                        if run_pickups is not None and frame_interruption is None:
                             run_pickups.observe(
                                 run_elapsed, ts, dec.reason, input_sent and actual_down, canvas,
                                 pickup_target=dec.pickup_target,
@@ -794,6 +824,11 @@ class BotRunner:
                                 else:
                                     still_pending.append(pev)
                             pending_events = still_pending
+
+                        if frame_interruption is not None:
+                            _interrupt_observation(frame_interruption)
+                            self._hk.stop_event.wait(0.05)
+                            continue
 
                     elif perc.state == GameState.GAME_OVER_PENDING and in_run:
                         settlement_ready_t = None

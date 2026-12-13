@@ -55,6 +55,7 @@ class ScriptedGame:
         self.t = 0.0
         self.closed = False
         self.captured = []
+        self.key_frames = []
         countdown = _blank_frame()
         _draw_hud(countdown, hp_frac=1.0)
         cv2.rectangle(countdown, (510, 240), (770, 420), (20, 200, 240), -1)
@@ -68,7 +69,12 @@ class ScriptedGame:
         cv2.rectangle(rush_a, (442, 61), (483, 106), (225, 255, 0), -1)
         rush_b = rush_a.copy()
         rush_b[264, 800] = (200, 200, 200)
+        game_over = _blank_frame()
+        _draw_hud(game_over, hp_frac=0.0)
+        flash = _blank_frame()
+        flash[:, 372:908] = 248
         self.frames = {
+            "game_over": game_over, "unknown": _blank_frame(), "flash": flash,
             "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
             "rush_a": rush_a, "rush_b": rush_b,
             "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
@@ -79,13 +85,16 @@ class ScriptedGame:
     def step(self):
         return self.steps[self.index]
 
+    def send_hotkeys(self, *keys):
+        for key in keys:
+            self.hk.handle_key_event(key, pressed=True, injected=False)
+            self.hk.handle_key_event(key, pressed=False, injected=False)
+
     def wait(self, _seconds):
         self.index += 1
         assert self.index < len(self.steps), "Runner did not stop at the scripted limit"
         self.t += self.step.advance
-        for key in self.step.keys:
-            self.hk.handle_key_event(key, pressed=True, injected=False)
-            self.hk.handle_key_event(key, pressed=False, injected=False)
+        self.send_hotkeys(*self.step.keys)
         return self.hk.stop_event.is_set()
 
     def find_window(self):
@@ -121,7 +130,10 @@ class FakeMouse:
 
 @pytest.fixture
 def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    def run(steps, *, max_runs=1, now=None, click_ok=True, save_logs=False, automatic=True):
+    def run(
+        steps, *, max_runs=1, now=None, click_ok=True, save_logs=False, automatic=True,
+        on_decision=None, fail_key_down_at=None,
+    ):
         cfg = AppConfig()
         cfg.recording.dir = str(tmp_path)
         cfg.bot = BotConfig(
@@ -138,6 +150,17 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kw: saved.append(kw["run_stats"]))
         mouse = FakeMouse(game, click_ok)
         keys = FakeKeyBackend()
+        send_key = keys.send
+
+        def send(scancode, up):
+            game.key_frames.append((game.index, up))
+            return send_key(scancode, up) and (up or game.index != fail_key_down_at)
+
+        monkeypatch.setattr(keys, "send", send)
+        policy = BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x)
+        if on_decision is not None:
+            step = policy.step
+            monkeypatch.setattr(policy, "step", lambda tracked: on_decision(game, step(tracked)))
         hwnd = [0x100]
         ctrl = KeyController(
             backend=keys,
@@ -153,7 +176,7 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             key_controller=ctrl,
             detector=VisionDetector(cfg.vision),
             tracker=PerceptionTracker(cfg.bot, cfg.vision),
-            policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x),
+            policy=policy,
             hotkeys=hk,
             cfg=cfg,
             active_hwnd_box=hwnd,
@@ -315,6 +338,89 @@ def test_releases_held_space_at_cutoff_or_round_limit(run_batch, capsys, at_cuto
     assert mouse.moves == [(1, 715, 633)]
     assert keys.events == [(0x39, False), (0x39, True)]
     assert ("已到北京时间 04:00" if at_cutoff else "本局从点击起已达 5 分钟上限") in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("invalidated_by", ["cutoff", "round_limit", "pause_resume", "emergency_stop"])
+@pytest.mark.parametrize("already_held", [False, True])
+def test_auto_start_rechecks_after_policy(run_batch, capsys, invalidated_by, already_held):
+    def on_decision(game, decision):
+        if game.index == 3:
+            return replace(decision, desired_space_down=already_held)
+        if game.index == 4:
+            if invalidated_by == "pause_resume":
+                game.send_hotkeys(_F8, _F8)
+            elif invalidated_by == "emergency_stop":
+                game.send_hotkeys(_F9)
+            else:
+                game.t = 301.0 if invalidated_by == "round_limit" else 361.0
+            return replace(decision, desired_space_down=True)
+        return decision
+
+    now = datetime(2026, 12, 15, 3, 54, tzinfo=_BEIJING) if invalidated_by == "cutoff" else None
+    game, _, _, _ = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step("playing"), Step(keys=(_F9,)),
+    ], now=now, on_decision=on_decision)
+
+    assert game.key_frames == ([(3, False), (4, True)] if already_held else [])
+    if invalidated_by in ("cutoff", "round_limit"):
+        assert ("北京时间 04:00" if invalidated_by == "cutoff" else "5 分钟上限") in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+@pytest.mark.parametrize(("between", "delay", "observed"), [
+    ([], 0.25, True),
+    ([Step("flash", advance=0.125)], 0.125, True),
+    ([], 1.0, False),
+    ([Step("unknown", advance=0.0625)], 0.0625, False),
+    ([Step("game_over", advance=0.0625)], 0.0625, False),
+])
+def test_countdown_requires_continuous_opening(run_batch, automatic, between, delay, observed):
+    opening = [Step(), Step()] if automatic else []
+    _, _, keys, saved = run_batch([
+        *opening, Step("countdown"), *between, Step("playing", advance=delay),
+        Step("playing", advance=0.0625), Step("playing", advance=0.0625),
+        Step(), Step(keys=(_F9,)),
+    ], automatic=automatic, save_logs=True)
+
+    if automatic and not observed:
+        assert not keys.events and not saved
+    else:
+        assert len(saved) == 1
+        assert (saved[0]["start_observed"] is True) == observed
+
+
+def test_first_space_failure_keeps_confirmed_round_for_settlement(run_batch, capsys):
+    game, mouse, _, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step(), Step(),
+    ], max_runs=2, save_logs=True, fail_key_down_at=3)
+
+    assert game.key_frames == [(3, False)]
+    assert mouse.moves == [(1, 715, 633)]
+    assert len(saved) == 1
+    stats = saved[0]
+    assert stats["frames"] == 1
+    assert stats["start_observed"] is False
+    assert stats["jumps"] == stats["grapples"] == 0
+    assert stats["frame_timing"]["decision_to_input_ms"] is None
+    output = capsys.readouterr().out
+    assert "本局观察曾中断" in output
+    assert "已完成 1/2 局" in output
+
+
+
+def test_f9_during_settlement_keeps_already_counted_round(run_batch):
+    def stop_at_settlement(game, decision):
+        if game.index == 4:
+            game.send_hotkeys(_F9)
+        return decision
+
+    game, _, _, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step(), Step(),
+    ], save_logs=True, on_decision=stop_at_settlement)
+
+    assert game.key_frames == [(3, False), (4, True)]
+    assert len(saved) == 1 and saved[0]["frames"] == 1
+
 
 
 def test_pause_dialog_releases_space_without_clicking_or_finishing_a_round(run_batch, capsys):
