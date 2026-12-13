@@ -193,7 +193,10 @@ def _replay_clip(
         # 3. Track approaching real cliff on ground (for fell_in_cliff runs)
         if (
             not perc.is_rush
+            and perc.player.detected
             and perc.has_ground_under_player
+            and ts.eff_feet_y is not None
+            and ts.eff_feet_y >= (vision_cfg.floor_surface_y - 67.0)
             and perc.next_cliff_dist_px is not None
             and 0.0 <= perc.next_cliff_dist_px <= 55.0
         ):
