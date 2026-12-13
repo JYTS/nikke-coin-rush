@@ -47,7 +47,7 @@ class SimChandelier:
 @dataclass(frozen=True)
 class SimCollectible:
     cid: int
-    kind: str  # "gold_coin" | "silver_coin" | "shield" | "chocolate"
+    kind: str  # "gold_coin" | "silver_coin" | "shield" | "chocolate" | "blueprint"
     world_x1: float
     world_x2: float
     y1: float
@@ -136,27 +136,15 @@ class SimWorld:
         self.reset()
 
     def reset(self) -> None:
-        floor_y = float(self._vcfg.floor_surface_y)
         self.t = 0.0
         self.world_x = 0.0
         self.vx = float(self._wcfg.start_vx_px_s)
         self.hp_ratio = 1.0
-        self.player_y = floor_y
-        self.player_vy = 0.0
-        self.on_ground = self._has_ground_at(0.0)
         self.shield_active = False
         self.invuln_until_t = -1.0
 
-        self.grapple_phase = "IDLE"  # "IDLE" | "EXTENDING" | "ATTACHED"
-        self.extend_elapsed_s = 0.0
-        self.claw_screen_x = float(self._vcfg.ref_player_x) + self._wcfg.hand_dx_px
-        self.claw_screen_y = self.player_y - self._wcfg.hand_dy_px
-        self.attached_ch: SimChandelier | None = None
-        self.attach_elapsed_s = 0.0
+        self._reset_pose()
         self.has_grappled_ever = False
-        self.ever_grappled_air = False
-
-        self.prev_space_down = False
         self.jumps = 0
         self.grapples = 0
         self.damage_hits = 0
@@ -165,6 +153,19 @@ class SimWorld:
         self.done = False
         self.death_cause: str | None = None
         self._collected_ids.clear()
+
+    def _reset_pose(self) -> None:
+        self.player_y = float(self._vcfg.floor_surface_y)
+        self.player_vy = 0.0
+        self.on_ground = self._has_ground_at(self.world_x)
+        self.grapple_phase = "IDLE"  # "IDLE" | "EXTENDING" | "ATTACHED"
+        self.extend_elapsed_s = 0.0
+        self.claw_screen_x = float(self._vcfg.ref_player_x) + self._wcfg.hand_dx_px
+        self.claw_screen_y = self.player_y - self._wcfg.hand_dy_px
+        self.attached_ch: SimChandelier | None = None
+        self.attach_elapsed_s = 0.0
+        self.ever_grappled_air = False
+        self.prev_space_down = False
 
     @property
     def distance_m(self) -> int:
@@ -184,6 +185,20 @@ class SimWorld:
     def _next_vx(self) -> float:
         dist = self.world_x / self._wcfg.px_per_meter
         return min(self._wcfg.max_vx_px_s, self._wcfg.start_vx_px_s + self._wcfg.vx_ramp_px_per_m * dist)
+
+    def _drain_hp(self, dt: float) -> None:
+        self.hp_ratio -= self._wcfg.hp_drain_per_s * dt
+
+    def _collect(self, collectible: SimCollectible) -> None:
+        if collectible.kind == "chocolate":
+            self.hp_ratio = min(1.0, self.hp_ratio + self._wcfg.chocolate_heal_hp)
+        elif collectible.kind == "shield":
+            self.shield_active = True
+        else:
+            self.coins += 1
+
+    def _collectibles_in_x_range(self, lo: float, hi: float) -> tuple[SimCollectible, ...]:
+        return self._collectibles
 
     def _step_sub(self, sub_dt: float, desired_space_down: bool, rising_edge: bool) -> None:
         wcfg = self._wcfg
@@ -218,7 +233,7 @@ class SimWorld:
         self.vx = self._next_vx()
         self.world_x += self.vx * sub_dt
         self.t += sub_dt
-        self.hp_ratio -= wcfg.hp_drain_per_s * sub_dt
+        self._drain_hp(sub_dt)
         if self.hp_ratio <= 0.0:
             self.hp_ratio = 0.0
             self.done = True
@@ -316,17 +331,12 @@ class SimWorld:
         py1 = self.player_y - 48.0
         py2 = self.player_y - 2.0
 
-        for c in self._collectibles:
+        for c in self._collectibles_in_x_range(px1 - 12.0, px2 + 12.0):
             if c.cid in self._collected_ids:
                 continue
             if c.world_x2 >= (px1 - 12.0) and c.world_x1 <= (px2 + 12.0) and c.y2 >= (py1 - 12.0) and c.y1 <= (py2 + 12.0):
                 self._collected_ids.add(c.cid)
-                if c.kind == "chocolate":
-                    self.hp_ratio = min(1.0, self.hp_ratio + wcfg.chocolate_heal_hp)
-                elif c.kind == "shield":
-                    self.shield_active = True
-                else:
-                    self.coins += 1
+                self._collect(c)
 
         if self.t >= self.invuln_until_t:
             for ob in self._obstacles:
@@ -453,7 +463,7 @@ class SimWorld:
 
         # Clipped collectibles
         vis_cols: list[Collectible] = []
-        for col in self._collectibles:
+        for col in self._collectibles_in_x_range(clip_x1 - ref_x + self.world_x, clip_x2 - ref_x + self.world_x):
             if col.cid in self._collected_ids:
                 continue
             sx1 = ref_x + (col.world_x1 - self.world_x)

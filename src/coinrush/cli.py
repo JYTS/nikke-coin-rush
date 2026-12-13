@@ -12,6 +12,7 @@ import tomllib
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 from typing import Sequence
 
 import cv2
@@ -36,6 +37,7 @@ from coinrush.recorder import (
 )
 from coinrush.replay import run_replay
 from coinrush.sim import NoiseProfile, SimSuiteReport, WorldConfig, evaluate_policy_suite, tune_bot_config
+from coinrush.sim.scoring import ScoringSuiteReport, evaluate_scoring_suite
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
@@ -433,20 +435,20 @@ def cmd_sim_eval(
     fps: float,
     noisy: bool,
     no_jitter: bool,
+    scoring: bool = False,
 ) -> int:
     """Run closed-loop 2D simulation evaluation over procedural tracks."""
     if episodes <= 0 or not math.isfinite(fps) or fps <= 0:
         print("[错误] --episodes 和 --fps 必须为有限正数。", file=sys.stderr)
         return 2
     bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
-    rep = evaluate_policy_suite(
-        bot_cfg=bot_cfg,
-        vision_cfg=cfg.vision,
-        episodes=episodes,
-        seed=seed,
-        noise_cfg=NoiseProfile(enabled=noisy),
-        world_cfg=WorldConfig(sim_fps=fps),
-    )
+    noise_cfg = NoiseProfile(enabled=noisy)
+    world_cfg = WorldConfig(sim_fps=fps)
+    if scoring:
+        scores = evaluate_scoring_suite(bot_cfg, cfg.vision, episodes, seed, noise_cfg, world_cfg)
+        rep = scores.survival
+    else:
+        rep = evaluate_policy_suite(bot_cfg, cfg.vision, episodes, seed, noise_cfg, world_cfg)
     print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
     print(f"  {_format_sim_outcomes(rep)}")
     print(
@@ -454,7 +456,39 @@ def cmd_sim_eval(
         f"均时长={rep.avg_duration_s:.2f}s 均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
     )
     print(f"  终局分布: {rep.death_causes}")
+    if scoring:
+        _print_scoring_report(scores, seed)
     return 0
+
+
+def _print_scoring_report(report: ScoringSuiteReport, seed: int) -> None:
+    results = report.results
+    rounds = [rush for result in results for rush in result.rush_rounds]
+    gold = sum(r.gold_coins for r in results)
+    silver = sum(r.silver_coins for r in results)
+    rush_points = sum(r.coin_points for r in rounds)
+    total_points = 2 * gold + silver
+    hp_restored = sum(r.healed_hp for r in results)
+    print(f"=== 收益仿真（种子 {seed}～{seed + len(results) - 1}，分数为离线估算） ===")
+    print(
+        f"  估算总分中位数={median(r.estimated_score for r in results):g} | "
+        f"金币点中位数={median(r.coin_points for r in results):g} | "
+        f"提前失败={len(results) - report.survival.survival_count}/{len(results)}"
+    )
+    print(
+        f"  金={gold} 银={silver} | 金币点 普通={total_points - rush_points} RUSH={rush_points} | "
+        f"巧克力={sum(r.chocolate_count for r in results)} 有效回血={hp_restored:.1%}（跨局合计） | "
+        f"蓝图={sum(r.blueprint_count for r in results)} RUSH={len(rounds)}（完成 {sum(r.completed for r in rounds)}）"
+    )
+    for result in results:
+        for i, rush in enumerate(result.rush_rounds, 1):
+            status = "完成" if rush.completed else "截断"
+            print(
+                f"  种子 {result.survival.seed} 第 {i} 轮 RUSH（{status}） "
+                f"{rush.start_s:.2f}～{rush.end_s:.2f}s | 距离 +{rush.distance_m}m | "
+                f"金 +{rush.gold_coins} 银 +{rush.silver_coins} | 金币点 +{rush.coin_points} | "
+                f"估算分 +{rush.estimated_score_delta}"
+            )
 
 
 def cmd_sim_tune(
@@ -714,6 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     se_p.add_argument("--fps", type=float, default=40.0, help="仿真帧率（默认 40）")
     se_p.add_argument("--noisy", action="store_true", help="开启翻滚/遮挡/帧率抖动噪声模型")
     se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
+    se_p.add_argument("--scoring", action="store_true", help="加入道具和 Coin Rush，输出离线收益估算")
 
     st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
     st_p.add_argument("--trials", type=int, default=24, help="候选参数采样数量（默认 24）")
@@ -770,7 +805,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "fault-eval":
         return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)
     if args.command == "sim-eval":
-        return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter)
+        return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter, args.scoring)
     if args.command == "sim-tune":
         return cmd_sim_tune(
             cfg,

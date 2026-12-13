@@ -97,10 +97,6 @@ def simulate_episode(
     ncfg = noise_cfg if noise_cfg is not None else NoiseProfile()
     track = scenario if scenario is not None else generate_scenario(seed=seed)
 
-    noise_rng = random.Random(seed + 1_000_003)
-    policy_rng = random.Random(seed + 2_000_003)
-    dt_rng = random.Random(seed + 3_000_003)
-
     world = SimWorld(
         cliffs=track.cliffs,
         obstacles=track.obstacles,
@@ -109,15 +105,33 @@ def simulate_episode(
         world_cfg=wcfg,
         vision_cfg=vcfg,
         noise_cfg=ncfg,
-        noise_rng=noise_rng,
+        noise_rng=random.Random(seed + 1_000_003),
     )
+    return _run_episode(world, bot_cfg, vcfg, seed, ncfg, wcfg)
+
+
+def _run_episode(
+    world: SimWorld,
+    bot_cfg: BotConfig,
+    vcfg: VisionConfig,
+    seed: int,
+    ncfg: NoiseProfile,
+    wcfg: WorldConfig,
+) -> EpisodeResult:
+    policy_rng = random.Random(seed + 2_000_003)
+    dt_rng = random.Random(seed + 3_000_003)
     tracker = PerceptionTracker(bot_cfg, vcfg)
     policy = BotPolicy(bot_cfg, ref_player_x=vcfg.ref_player_x, rng=policy_rng)
 
     base_dt = 1.0 / max(1.0, float(wcfg.sim_fps))
     res = None
+    was_in_rush = False
     while not world.done:
         perc = world.observe()
+        if perc.is_rush != was_in_rush:
+            tracker.reset()
+            policy.reset()
+            was_in_rush = perc.is_rush
         ts = tracker.update(world.t, perc)
         dec = policy.step(ts)
         if ncfg.enabled and ncfg.frame_dt_jitter_frac > 0.0:
