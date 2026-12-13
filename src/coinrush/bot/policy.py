@@ -334,20 +334,23 @@ class BotPolicy:
                     eff_air_hi = min(hi_ch, high_cap)
                     emergency_hi = min(eff_air_hi, 325.0 + eff_hi_jitter)
                     has_target_ch = any(
-                        (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
-                        or (
-                            (
-                                ray_lo <= ch.dist_px <= eff_air_hi
-                                or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
-                            )
-                            and _ray_intercepts_chandelier(
-                                ts.eff_feet_y,
-                                eff_vy,
-                                ts.vx_px_s,
-                                self._ref_x,
-                                ch,
-                                cfg,
-                                max_catch_y,
+                        not (ts.eff_feet_y <= ch.anchor_y - 25.0 and ch.dist_px < 75.0 and eff_vy < 600.0)
+                        and (
+                            (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
+                            or (
+                                (
+                                    ray_lo <= ch.dist_px <= eff_air_hi
+                                    or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
+                                )
+                                and _ray_intercepts_chandelier(
+                                    ts.eff_feet_y,
+                                    eff_vy,
+                                    ts.vx_px_s,
+                                    self._ref_x,
+                                    ch,
+                                    cfg,
+                                    max_catch_y,
+                                )
                             )
                         )
                         for ch in ts.valid_chandeliers

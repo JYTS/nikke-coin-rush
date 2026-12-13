@@ -434,7 +434,7 @@ class BotRunner:
                                 hp_window.append((now_t, perc.hp_ratio))
                             else:
                                 baseline = max((h for _, h in hp_window), default=None)
-                                if baseline is not None and (baseline - perc.hp_ratio) >= 0.08:
+                                if baseline is not None and 0.08 <= (baseline - perc.hp_ratio) <= 0.45:
                                     dmg_consec += 1
                                 else:
                                     dmg_consec = 0

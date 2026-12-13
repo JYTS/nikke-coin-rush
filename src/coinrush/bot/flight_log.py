@@ -71,6 +71,18 @@ def classify_death(entries: Sequence[TraceEntry], ref_player_x: int = 445) -> st
     last = playing[-1]
     t_end = last.t
     last_hp = last.perception.hp_ratio if last.perception.hp_ratio is not None else 0.0
+    recent_playing = [e for e in playing if (t_end - e.t) <= 0.35]
+    hp_vals = [e.perception.hp_ratio for e in recent_playing if e.perception.hp_ratio is not None]
+    max_hp_recent = max(hp_vals) if hp_vals else last_hp
+
+    # Natural HP depletion while clearly airborne above obstacle height (y < 515) is hp_drained, not a cliff fall
+    if (
+        last_hp <= 0.02
+        and max_hp_recent < 0.08
+        and last.ts.eff_feet_y is not None
+        and last.ts.eff_feet_y < 515.0
+    ):
+        return "hp_drained"
 
     cliff_recent = any(
         _overlaps_rel(c.x1, c.x2, ref_player_x, -45.0, 45.0)
@@ -91,7 +103,6 @@ def classify_death(entries: Sequence[TraceEntry], ref_player_x: int = 445) -> st
         )
         return "fell_in_cliff_after_grapple" if recent_grapple else "fell_in_cliff"
 
-    recent_playing = [e for e in playing if (t_end - e.t) <= 0.35]
     for e in reversed(recent_playing):
         for ob in e.perception.obstacles:
             if ob.kind == "laser" and _overlaps_rel(ob.bbox.x1, ob.bbox.x2, ref_player_x, -60.0, 55.0):
@@ -100,9 +111,6 @@ def classify_death(entries: Sequence[TraceEntry], ref_player_x: int = 445) -> st
         for ob in e.perception.obstacles:
             if ob.kind == "table" and _overlaps_rel(ob.bbox.x1, ob.bbox.x2, ref_player_x, -60.0, 55.0):
                 return "hit_table_hp_zero"
-
-    hp_vals = [e.perception.hp_ratio for e in recent_playing if e.perception.hp_ratio is not None]
-    max_hp_recent = max(hp_vals) if hp_vals else last_hp
     if (max_hp_recent - last_hp) >= 0.08 or last_hp > 0.08:
         return "hit_obstacle_hp_zero"
     if last_hp <= 0.08:

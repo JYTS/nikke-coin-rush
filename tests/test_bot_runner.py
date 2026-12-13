@@ -602,6 +602,7 @@ def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
         + [_play_frame(0.55, rush=True)] * 2
         + [settle] * 35
         + [_play_frame(0.9)] * 2
+        + [_play_frame(0.05)] * 2  # > 0.45 sudden bar-clear drop (pre-RUSH animation) must NOT log damage_hit
         + [settle]
     )
     runner = BotRunner(
@@ -639,6 +640,8 @@ def test_runner_midrun_events_and_auto_restart_max_runs(tmp_path: Path) -> None:
     assert meta0["run_stats"]["rush_entries"] == 1
     assert len(meta0["events"]) == 2
     assert (tmp_path / "save" / rows[0]["run_dir"] / meta0["events"][0]["dir"] / "meta.json").is_file()
+    meta1 = json.loads((tmp_path / "save" / rows[1]["run_dir"] / "meta.json").read_text(encoding="utf-8"))
+    assert meta1["run_stats"]["damage_hits"] == 0
 
     # 2. --no-save-runs (save_enabled=False) with auto_restart=True & max_runs=2 still clicks & exits cleanly
     cfg2 = AppConfig()

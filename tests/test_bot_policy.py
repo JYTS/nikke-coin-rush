@@ -999,3 +999,40 @@ def test_rush_midair_ground_abort_guard_and_post_jump_grapple_delay() -> None:
         fy = 528.0 + (step_i % 3) * 2.0
         assert tr3.update(0.025 * step_i, _perc(feet_y=fy, has_ground=True)).grounded is False
     assert tr3.update(0.025 * 12, _perc(feet_y=530.0, has_ground=True)).grounded is True
+
+
+def test_policy_rejects_above_anchor_close_grapple_and_allows_below_anchor() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    pol = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    pol._state = "AIRBORNE"
+    pol._jump_release_t = 0.0
+
+    # 1. Above chandelier anchor (y=289 <= 329 - 25) at close dist=58 (<75) with vy<600 must NOT shoot into ceiling
+    ch_below = Chandelier(bbox=BBox(426, 206, 580, 329), anchor_x=503.0, anchor_y=329.0, dist_px=58.0)
+    d_above = pol.step(
+        TrackedState(
+            1.00,
+            _perc(feet_y=289.0, has_ground=False, cliffs=(CliffSegment(372, 908),), chandeliers=(ch_below,)),
+            840.0,
+            289.0,
+            400.0,
+            False,
+            (ch_below,),
+        )
+    )
+    assert d_above.desired_space_down is False
+
+    # 2. Once Ade drops below anchor (y=360 > 329 - 25) at reachable dist=230, grapple fires cleanly
+    ch_reach = Chandelier(bbox=BBox(605, 252, 745, 329), anchor_x=675.0, anchor_y=329.0, dist_px=230.0)
+    d_below = pol.step(
+        TrackedState(
+            1.03,
+            _perc(feet_y=360.0, has_ground=False, cliffs=(CliffSegment(372, 908),), chandeliers=(ch_reach,)),
+            733.0,
+            360.0,
+            600.0,
+            False,
+            (ch_reach,),
+        )
+    )
+    assert d_below.state == "GRAPPLING" and d_below.reason == "grapple_chandelier"
