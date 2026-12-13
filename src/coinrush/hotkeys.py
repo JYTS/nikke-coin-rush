@@ -40,6 +40,8 @@ class HotkeyListener:
         stop_key: str = "f9",
         on_toggle: Callable[[bool], None] | None = None,
         on_stop: Callable[[], None] | None = None,
+        *,
+        initially_active: bool = False,
     ) -> None:
         self._toggle_key = parse_hotkey(toggle_key)
         self._stop_key = parse_hotkey(stop_key)
@@ -48,7 +50,8 @@ class HotkeyListener:
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.RLock()
-        self._active = False
+        self._active = initially_active
+        self._pause_count = 0
         self._toggle_held = False
         self._stop_held = False
 
@@ -60,6 +63,12 @@ class HotkeyListener:
     def is_active(self) -> bool:
         with self._lock:
             return self._active
+
+    @property
+    def pause_count(self) -> int:
+        """Count pauses even if a resume arrives before the runner's next tick."""
+        with self._lock:
+            return self._pause_count
 
     def handle_key_event(
         self,
@@ -79,6 +88,8 @@ class HotkeyListener:
                     self._toggle_held = True
                     self._active = not self._active
                     active_now = self._active
+                    if not active_now:
+                        self._pause_count += 1
                 self.toggle_event.set()
                 if self._on_toggle_cb is not None:
                     self._on_toggle_cb(active_now)

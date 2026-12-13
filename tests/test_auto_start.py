@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import pytest
+from pynput import keyboard
+
+from coinrush import cli
+from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
+from coinrush.bot import auto_start, runner as runner_module
+from coinrush.bot.runner import BotRunner
+from coinrush.config import AppConfig, HumanizerConfig
+from coinrush.hotkeys import HotkeyListener
+from coinrush.humanizer import Humanizer
+from coinrush.input import KeyController
+from coinrush.vision.detector import VisionDetector
+from coinrush.vision.types import GameState
+from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, _jump_frame, _settle_frame, _settle_unready_frame, _win
+from tests.test_vision import _blank_frame, _draw_hud
+
+_BEIJING = timezone(timedelta(hours=8))
+_F8 = keyboard.Key.f8
+_F9 = keyboard.Key.f9
+
+
+@dataclass(frozen=True)
+class Step:
+    screen: str = "settle"
+    advance: float = 0.25
+    foreground: bool = True
+    keys: tuple = ()
+    hwnd: int = 0x100
+
+
+def _pause_frame():
+    frame = _jump_frame()
+    frame[230:435, 460:825] //= 2
+    cv2.rectangle(frame, (466, 251), (812, 413), (245, 245, 245), -1)
+    cv2.rectangle(frame, (587, 242), (707, 268), (25, 25, 25), -1)
+    cv2.rectangle(frame, (788, 239), (822, 269), (35, 35, 35), -1)
+    cv2.line(frame, (797, 245), (812, 261), (250, 250, 250), 3)
+    cv2.line(frame, (812, 245), (797, 261), (250, 250, 250), 3)
+    return frame
+
+
+class ScriptedGame:
+    def __init__(self, steps, hk):
+        self.steps = steps
+        self.hk = hk
+        self.index = 0
+        self.t = 0.0
+        self.closed = False
+        self.captured = []
+        countdown = _blank_frame()
+        _draw_hud(countdown, hp_frac=1.0)
+        cv2.rectangle(countdown, (510, 240), (770, 420), (20, 200, 240), -1)
+        cv2.rectangle(countdown, (535, 265), (745, 395), (170, 95, 20), -1)
+        fresh_play = _jump_frame()
+        _draw_hud(fresh_play, hp_frac=0.98)
+        low_hp = _jump_frame()
+        low_hp[81:95, 493:784] = 0
+        _draw_hud(low_hp, hp_frac=0.436)
+        self.frames = {
+            "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
+            "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
+            "unready": _settle_unready_frame(), "missing": None, "loading": _blank_frame() * 0,
+        }
+
+    @property
+    def step(self):
+        return self.steps[self.index]
+
+    def wait(self, _seconds):
+        self.index += 1
+        assert self.index < len(self.steps), "Runner did not stop at the scripted limit"
+        self.t += self.step.advance
+        for key in self.step.keys:
+            self.hk.handle_key_event(key, pressed=True, injected=False)
+            self.hk.handle_key_event(key, pressed=False, injected=False)
+        return self.hk.stop_event.is_set()
+
+    def find_window(self):
+        return _win(self.step.hwnd)
+
+    def is_foreground(self, hwnd):
+        return self.step.foreground and self.step.hwnd == hwnd
+
+    def grab_playfield_canvas(self, *_args):
+        assert self.is_foreground(self.step.hwnd) and self.hk.is_active
+        self.captured.append(self.index)
+        return self.frames[self.step.screen]
+
+    def close_thread(self):
+        self.closed = True
+
+
+class FakeMouse:
+    def __init__(self, game, click_ok):
+        self.game = game
+        self.click_ok = click_ok
+        self.moves = []
+        self.events = []
+
+    def move(self, x, y):
+        self.moves.append((self.game.index, x, y))
+        return True
+
+    def left_button(self, up):
+        self.events.append((self.game.index, up))
+        return up or self.click_ok
+
+
+@pytest.fixture
+def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def run(steps, *, max_runs=1, now=None, click_ok=True, save_logs=False, automatic=True):
+        cfg = AppConfig()
+        cfg.recording.dir = str(tmp_path)
+        cfg.bot = BotConfig(
+            max_runs=max_runs, auto_restart=automatic, restart_delay_s=0.2,
+            enable_human_jitter=False, save_run_logs=save_logs, save_death_clip=False,
+        )
+        hk = HotkeyListener(initially_active=True)
+        game = ScriptedGame(steps, hk)
+        now = now or datetime(2026, 12, 14, 1, 0, tzinfo=_BEIJING)
+        monkeypatch.setattr(auto_start, "_beijing_now", lambda: now + timedelta(seconds=game.t))
+        monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: game.t))
+        monkeypatch.setattr(hk.stop_event, "wait", game.wait)
+        saved = []
+        monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kw: saved.append(kw["run_stats"]))
+        mouse = FakeMouse(game, click_ok)
+        keys = FakeKeyBackend()
+        hwnd = [0x100]
+        ctrl = KeyController(
+            backend=keys,
+            is_foreground=lambda: game.is_foreground(hwnd[0]) and hk.is_active and not hk.stop_event.is_set(),
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            sleep_fn=lambda _s: None,
+            register_atexit=False,
+            mouse_backend=mouse,
+        )
+        runner = BotRunner(
+            capture_source=game,
+            window_provider=game,
+            key_controller=ctrl,
+            detector=VisionDetector(cfg.vision),
+            tracker=PerceptionTracker(cfg.bot, cfg.vision),
+            policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x),
+            hotkeys=hk,
+            cfg=cfg,
+            active_hwnd_box=hwnd,
+            ocr_backend=FakeOcrBackend(),
+            auto_start_target=_win() if automatic else None,
+        )
+        assert runner.run() == 0
+        assert game.closed
+        assert not ctrl.pressed_keys
+        return game, mouse, keys, saved
+
+    return run
+
+
+@pytest.mark.parametrize("max_runs", [1, 2])
+def test_auto_start_counts_only_new_play_from_own_click(run_batch, max_runs):
+    steps = [
+        Step("playing"), Step("unready"), Step("settle", foreground=False),
+        Step("settle"), Step("settle"), Step("settle"), Step("settle"),
+        Step("countdown"), Step("playing"), Step("settle"),
+    ]
+    if max_runs == 2:
+        steps += [Step(), Step(), Step("countdown"), Step("playing"), Step()]
+    steps += [Step()]
+    game, mouse, keys, saved = run_batch(steps, max_runs=max_runs, save_logs=True)
+
+    click_steps = [4] if max_runs == 1 else [4, 11]
+    assert mouse.moves == [(idx, 715, 633) for idx in click_steps]
+    assert mouse.events == [(idx, up) for idx in click_steps for up in (False, True)]
+    assert keys.events == [(0x39, up) for _ in click_steps for up in (False, True)]
+    assert 2 not in game.captured
+    assert [stats["start_observed"] for stats in saved] == [True] * max_runs
+
+
+@pytest.mark.parametrize("screen", ["settle", "playing"])
+def test_unconfirmed_click_does_not_retry_or_take_over_playing(run_batch, capsys, screen):
+    _, mouse, keys, saved = run_batch([
+        Step(), Step(), Step(screen), Step(screen, advance=89.75),
+    ], max_runs=2)
+
+    assert mouse.moves == [(1, 715, 633)]
+    assert not keys.events and not saved
+    assert "已完成 0/2 局" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("foreground,hwnd", [(False, 0x100), (True, 0x200)])
+def test_wait_times_out_without_clicking_background_or_replacement_window(run_batch, foreground, hwnd, capsys):
+    game, mouse, keys, _ = run_batch([
+        Step(foreground=foreground, hwnd=hwnd),
+        Step(foreground=foreground, hwnd=hwnd, advance=90.0),
+    ])
+    assert not game.captured and not mouse.moves and not keys.events
+    assert "90 秒" in capsys.readouterr().out
+
+
+def test_continued_pause_is_never_cleared_by_automation(run_batch):
+    game, mouse, keys, _ = run_batch([Step(), Step(keys=(_F8,)), Step(), Step(advance=89.5)])
+    assert game.captured == [0]
+    assert not game.hk.is_active and not mouse.moves and not keys.events
+
+
+@pytest.mark.parametrize("interruption", [
+    Step("playing", keys=(_F8,)), Step("playing", foreground=False), Step("paused"),
+])
+def test_interrupted_game_resumes_only_current_round(run_batch, interruption, capsys):
+    resume_keys = (_F8,) if interruption.keys else ()
+    game, mouse, keys, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), interruption,
+        Step("playing", keys=resume_keys), Step(), Step(),
+    ], max_runs=2, save_logs=True)
+
+    assert (4 in game.captured) == (interruption.screen == "paused")
+    assert mouse.moves == [(1, 715, 633)]
+    assert keys.events == [(0x39, up) for up in (False, True, False, True)]
+    assert len(saved) == 1 and saved[0]["start_observed"] is False
+    assert "已完成 1/2 局" in capsys.readouterr().out
+
+
+def test_lost_countdown_is_not_reused_on_return_to_playing(run_batch):
+    _, mouse, keys, _ = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing", foreground=False),
+        Step("playing"), Step(), Step(advance=89.0),
+    ], max_runs=2)
+    assert mouse.moves == [(1, 715, 633)]
+    assert not keys.events
+
+
+def test_fast_pause_and_resume_requires_fresh_settlement_confirmation(run_batch):
+    _, mouse, _, _ = run_batch([
+        Step(), Step(keys=(_F8, _F8)), Step(), Step(keys=(_F9,)),
+    ])
+    assert mouse.moves == [(2, 715, 633)]
+
+
+def test_f9_releases_held_space_and_prevents_a_second_click(run_batch):
+    _, mouse, keys, _ = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step(keys=(_F9,)),
+    ], max_runs=2)
+    assert mouse.events == [(1, False), (1, True)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+
+
+def test_failed_click_ends_batch_without_retry(run_batch, capsys):
+    _, mouse, keys, _ = run_batch([Step(), Step(), Step()], click_ok=False)
+    assert mouse.events == [(1, False)]
+    assert not keys.events
+    assert "重新开始点击失败" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("hour,minute,second", [(3, 55, 1), (4, 0, 0), (4, 0, 1), (7, 0, 0), (23, 59, 59)])
+def test_refuses_start_outside_daily_beijing_window(run_batch, hour, minute, second):
+    game, mouse, _, _ = run_batch([Step()], now=datetime(2026, 12, 15, hour, minute, second, tzinfo=_BEIJING))
+    assert not game.captured and not mouse.moves
+
+
+def test_rechecks_close_to_cutoff_between_rounds(run_batch, capsys):
+    _, mouse, _, _ = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step(), Step(),
+    ], max_runs=2, now=datetime(2026, 12, 15, 3, 54, 59, tzinfo=_BEIJING))
+    assert mouse.moves == [(1, 715, 633)]
+    assert "不足 5 分钟（已完成 1/2 局）" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("at_cutoff", [True, False])
+def test_releases_held_space_at_cutoff_or_round_limit(run_batch, capsys, at_cutoff):
+    now = datetime(2026, 12, 15, 3, 54 if at_cutoff else 1, 59, tzinfo=_BEIJING)
+    _, mouse, keys, _ = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"),
+        Step("playing", advance=300.25 if at_cutoff else 299.5),
+    ], now=now)
+    assert mouse.moves == [(1, 715, 633)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert ("已到北京时间 04:00" if at_cutoff else "本局从点击起已达 5 分钟上限") in capsys.readouterr().out
+
+
+def test_pause_dialog_releases_space_without_clicking_or_finishing_a_round(run_batch, capsys):
+    assert VisionDetector().analyze(_pause_frame()).state == GameState.PAUSED
+    _, mouse, keys, saved = run_batch([
+        Step("paused"), Step("paused"), Step(), Step(), Step("countdown"), Step("playing"),
+        Step("paused"), Step("paused"), Step("paused", keys=(_F9,)),
+    ], max_runs=2, save_logs=True)
+    assert mouse.moves == [(3, 715, 633)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert not saved
+    assert "本局结算" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("save_logs", [True, False])
+def test_manual_run_does_not_finish_or_restart_on_game_pause(run_batch, capsys, save_logs):
+    _, mouse, keys, saved = run_batch([
+        Step("playing"), Step("unready"), Step("loading"), Step("paused"), Step("paused", advance=3.0),
+        Step("paused", keys=(_F9,)),
+    ], automatic=False, save_logs=save_logs)
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert not mouse.moves and not saved
+    assert "本局结算" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_midgame_countdown_noise_preserves_existing_round(run_batch, automatic):
+    opening = [Step(), Step()] if automatic else []
+    _, _, _, saved = run_batch([
+        *opening, Step("countdown"), Step("playing"), Step("playing"),
+        Step("countdown"), Step("playing"), Step(), Step(keys=(_F9,)),
+    ], automatic=automatic, save_logs=True)
+    assert len(saved) == 1
+    assert saved[0]["start_observed"] is True
+    assert saved[0]["frames"] == 3
+    assert saved[0]["duration_s"] == pytest.approx(0.75)
+
+
+def test_observed_pause_and_sustained_countdown_can_start_a_new_manual_round(run_batch):
+    _, _, _, saved = run_batch([
+        Step("playing"), Step("paused"), Step("countdown"), Step("countdown"),
+        Step("fresh"), Step(), Step(keys=(_F9,)),
+    ], automatic=False, save_logs=True)
+    assert len(saved) == 1
+    assert saved[0]["start_observed"] is True
+    assert saved[0]["frames"] == 1
+
+
+def test_countdown_followed_by_low_hp_does_not_prove_manual_start(run_batch):
+    _, _, _, saved = run_batch([
+        Step("countdown"), Step("low_hp"), Step(), Step(keys=(_F9,)),
+    ], automatic=False, save_logs=True)
+    assert len(saved) == 1 and saved[0]["start_observed"] is False
+
+
+def test_low_hp_scene_with_countdown_colors_is_not_countdown():
+    frame = _blank_frame()
+    _draw_hud(frame, hp_frac=0.436)
+    cv2.rectangle(frame, (510, 240), (770, 420), (20, 200, 240), -1)
+    cv2.rectangle(frame, (535, 265), (745, 395), (170, 95, 20), -1)
+    assert VisionDetector().analyze(frame).state != GameState.COUNTDOWN
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_auto_start_without_countdown_needs_continuous_fresh_play(run_batch, interrupted):
+    _, mouse, keys, saved = run_batch([
+        Step(), Step(), Step("fresh", advance=0.125),
+        Step("fresh", advance=0.125, foreground=not interrupted),
+        Step("fresh", advance=0.125), Step("fresh", advance=0.125), Step("fresh", advance=0.125),
+        Step(), Step(keys=(_F9,)),
+    ], save_logs=True)
+    assert mouse.moves == [(1, 715, 633)]
+    if interrupted:
+        assert not keys.events and not saved
+    else:
+        assert keys.events == [(0x39, False), (0x39, True)]
+        assert len(saved) == 1 and saved[0]["start_observed"] is True
+
+
+@pytest.mark.parametrize("configured, limit, enabled, expected", [
+    (0, None, True, (True, 1)), (9, None, True, (True, 1)), (0, 2, True, (True, 2)),
+    (0, None, False, (False, 0)), (0, 0, True, None), (0, 3, True, None), (0, -1, True, None),
+])
+def test_cli_auto_start_wires_explicit_bounded_mode(monkeypatch, configured, limit, enabled, expected):
+    cfg = AppConfig()
+    cfg.bot = replace(cfg.bot, max_runs=configured)
+    target = _win()
+    calls = []
+    monkeypatch.setattr(cli, "load_config", lambda _path: cfg)
+    monkeypatch.setattr(cli, "Win32WindowBackend", object)
+    monkeypatch.setattr(cli, "find_game_window", lambda *_args: target)
+    monkeypatch.setattr(cli, "check_elevation", lambda win, _: (calls.append(win) is None, None))
+    monkeypatch.setattr(cli, "SendInputKeyBackend", FakeKeyBackend)
+    monkeypatch.setattr(cli, "SendInputMouseBackend", object)
+    monkeypatch.setattr(cli, "Capture", object)
+    monkeypatch.setattr(HotkeyListener, "start", lambda _hk: None)
+
+    def make_runner(**kw):
+        assert kw["hotkeys"].is_active is enabled
+        assert kw["auto_start_target"] == (target if enabled else None)
+        assert (kw["bot_cfg"].auto_restart, kw["bot_cfg"].max_runs) == expected
+        return SimpleNamespace(run=lambda: 0)
+
+    monkeypatch.setattr(cli, "BotRunner", make_runner)
+    args = ["run", *(["--auto-start"] if enabled else [])]
+    if limit is not None:
+        args += ["--max-runs", str(limit)]
+    assert cli.main(args) == (0 if expected is not None else 2)
+    assert calls == ([target] if expected is not None else [])

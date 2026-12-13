@@ -139,6 +139,9 @@ class VisionDetector:
         # 2. Single HSV conversion of the 544x720 playfield (reused for SETTLEMENT + PLAYING)
         pf_hsv = cv2.cvtColor(pf_bgr, cv2.COLOR_BGR2HSV)
 
+        if self._is_pause_dialog(pf_hsv, ox):
+            return self._short_circuit(GameState.PAUSED, None, t0)
+
         # 3. SETTLEMENT check (low-saturation white panel + black '训练结果' top banner,
         #    or high pure-white coverage >= max(0.45, threshold) during card slide-in)
         sx1, sx2 = _clamp_span(480 - ox, 800 - ox, pf_w)
@@ -170,7 +173,7 @@ class VisionDetector:
         hp_ratio = self._read_hp_ratio(pf_hsv, ox)
 
         # 6. COUNTDOWN check (3-2-1-GO! film-reel box)
-        if self._is_countdown(pf_hsv, ox):
+        if hp_ratio >= 0.95 and self._is_countdown(pf_hsv, ox):
             return self._short_circuit(GameState.COUNTDOWN, hp_ratio, t0)
 
         # 7. RUSH bonus mode & golden speed-line transition flash checks
@@ -302,6 +305,24 @@ class VisionDetector:
             return False
         gold = cv2.inRange(roi, (10, 80, 200), (38, 255, 255))
         return float((gold > 0).mean()) >= 0.25
+
+    @staticmethod
+    def _is_pause_dialog(pf_hsv: np.ndarray, ox: int) -> bool:
+        # The short pause card has a dark title at mid-screen and a white X on a
+        # dark tile. The taller results card has its title at the top and no X.
+        if ox > 475 or ox + pf_hsv.shape[1] < 821:
+            return False
+        close = pf_hsv[242:269, 789 - ox : 821 - ox]
+        if float((close[:, :, 2] <= 85).mean()) < 0.50:
+            return False
+        close_white = (close[:, :, 1] <= 42) & (close[:, :, 2] >= 216)
+        if float(close_white.mean()) < 0.08:
+            return False
+        title = pf_hsv[242:267, 596 - ox : 703 - ox, 2]
+        if float((title <= 85).mean()) < 0.50:
+            return False
+        body = pf_hsv[275:400:3, 475 - ox : 805 - ox : 3]
+        return float(((body[:, :, 1] <= 42) & (body[:, :, 2] >= 216)).mean()) >= 0.65
 
     def _is_countdown(self, pf_hsv: np.ndarray, ox: int) -> bool:
         pw = pf_hsv.shape[1]

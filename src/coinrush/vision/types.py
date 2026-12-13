@@ -11,6 +11,7 @@ class GameState(Enum):
     COUNTDOWN = "countdown"
     PLAYING = "playing"
     GAME_OVER_PENDING = "game_over_pending"
+    PAUSED = "paused"
     SETTLEMENT = "settlement"
     UNKNOWN = "unknown"
 
