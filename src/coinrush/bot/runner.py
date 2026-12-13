@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import logging
@@ -18,16 +17,15 @@ import numpy as np
 from coinrush.bot.auto_start import AutoStartBatch, COUNTDOWN_MAX_GAP_S, update_countdown_evidence
 from coinrush.bot.config import BotConfig
 from coinrush.bot.flight_log import (
-    FlightRecorder,
     RecordedEvent,
     TraceEntry,
     classify_death,
     save_pickup_observation,
     save_run_artifacts,
 )
-from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.run_stats import RunStats
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
 from coinrush.config import AppConfig
@@ -68,7 +66,6 @@ class BotRunner:
 
     _WINDOW_REFRESH_S = 0.50
     _SETTLEMENT_TIMEOUT_S = 2.50
-    _MAX_GAME_OVER_PENDING_FRAMES = 6
 
     def __init__(
         self,
@@ -154,9 +151,7 @@ class BotRunner:
         was_active = False
         terminal_guard = TerminalStateGuard(bcfg.target_fps)
 
-        flight_recorder = FlightRecorder(int(round(bcfg.clip_seconds * bcfg.target_fps)))
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coinrush-runlog")
-        event_clip_len = 60
 
         # Batch auto-restart state
         completed_runs = 0
@@ -165,101 +160,23 @@ class BotRunner:
         last_restart_click_t = -1e9
         restart_rng = random.Random()
 
-        # Per-run stats & mid-run event blackbox state
-        in_run = False
-        run_start_t: float | None = None
-        run_start_observed: bool | None = None
+        run = RunStats(bcfg, vcfg)
+        pickup_ocr_slots = BoundedSemaphore(2)
         next_start_observed: bool | None = None
         last_countdown_t: float | None = None
         opening_countdown_t: float | None = None
         restart_transition = False
         last_frame_playing = False
-        last_playing_t: float | None = None
-        run_jumps = 0
-        run_grapples = 0
-        run_max_vx = bcfg.default_vx_px_s
-        run_frames = 0
-        run_grab_ms = 0.0
-        run_infer_ms = 0.0
-        run_timing = RunTiming(bcfg.target_fps) if save_enabled else None
-        run_pickups = PickupStats(bcfg, vcfg.ref_player_x) if save_enabled else None
-        pickup_ocr_slots = BoundedSemaphore(2)
-        prev_state = "IDLE"
-        game_over_pending_frames = 0
         pending_settlement = False
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
 
-        run_damage_hits = 0
-        run_grapple_whiffs = 0
-        run_rush_entries = 0
-        hp_window: deque[tuple[float, float]] = deque()
-        dmg_consec = 0
-        last_non_normal_t = -1e9
-        last_dmg_event_t = -1e9
-        last_whiff_event_t = -1e9
-        last_rush_event_t = -1e9
-        whiff_consec = 0
-        was_in_rush = False
-        grapple_entered_t: float | None = None
-        pending_events: list[dict] = []
-        run_events: list[RecordedEvent] = []
-
-        def _reset_run_stats() -> None:
-            nonlocal in_run, run_start_t, run_start_observed, last_playing_t, run_jumps, run_grapples
-            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state, run_timing, run_pickups
-            nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
-            nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
-            nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
-            nonlocal whiff_consec, was_in_rush, grapple_entered_t
-            in_run = False
-            run_start_t = None
-            run_start_observed = None
-            last_playing_t = None
-            run_jumps = 0
-            run_grapples = 0
-            run_max_vx = bcfg.default_vx_px_s
-            run_frames = 0
-            run_grab_ms = 0.0
-            run_infer_ms = 0.0
-            if run_timing is not None:
-                run_timing = RunTiming(bcfg.target_fps)
-                run_pickups = PickupStats(bcfg, vcfg.ref_player_x)
-            prev_state = "IDLE"
-            game_over_pending_frames = 0
+        def _reset_run() -> None:
+            nonlocal run, pending_settlement, pending_settlement_t0, last_settlement_canvas
+            run = RunStats(bcfg, vcfg)
             pending_settlement = False
             pending_settlement_t0 = 0.0
             last_settlement_canvas = None
-            run_damage_hits = 0
-            run_grapple_whiffs = 0
-            run_rush_entries = 0
-            hp_window.clear()
-            dmg_consec = 0
-            last_non_normal_t = -1e9
-            last_dmg_event_t = -1e9
-            last_whiff_event_t = -1e9
-            last_rush_event_t = -1e9
-            whiff_consec = 0
-            was_in_rush = False
-            grapple_entered_t = None
-            pending_events.clear()
-            run_events.clear()
-            flight_recorder.clear()
-
-        def _enqueue_event(kind: str, run_t: float, detail: dict) -> None:
-            if (
-                bcfg.save_death_clip
-                and bcfg.save_event_clips
-                and (len(run_events) + len(pending_events)) < bcfg.max_events_per_run
-            ):
-                pending_events.append(
-                    {
-                        "kind": kind,
-                        "run_t": run_t,
-                        "detail": detail,
-                        "post_left": 15,
-                    }
-                )
 
         def _reserve_pickup_ocr(pickups: PickupStats) -> bool:
             reserved = pickups.rush.needs_ocr and pickup_ocr_slots.acquire(blocking=False)
@@ -276,10 +193,11 @@ class BotRunner:
                     pickup_ocr_slots.release()
 
         def _submit_unsettled_pickups(reason: str) -> None:
-            if run_pickups is None or not in_run:
+            pickups = run.pickups
+            if pickups is None or not run.active:
                 return
-            run_pickups.interrupt(reason)
-            if not run_pickups.has_evidence:
+            pickups.interrupt(reason)
+            if not pickups.has_evidence:
                 return
 
             def save_partial(pickups: PickupStats, reserved: bool) -> None:
@@ -288,7 +206,7 @@ class BotRunner:
                 except Exception:
                     logger.exception("后台保存中断的道具观察失败")
 
-            executor.submit(save_partial, run_pickups, _reserve_pickup_ocr(run_pickups))
+            executor.submit(save_partial, pickups, _reserve_pickup_ocr(pickups))
 
         def _finalize_worker(
             entries: list[TraceEntry],
@@ -344,92 +262,54 @@ class BotRunner:
 
         def _submit_pending_run() -> None:
             nonlocal completed_runs
+            stats = run.summary()
             if not save_enabled:
-                avg_g = run_grab_ms / max(1, run_frames)
-                avg_i = run_infer_ms / max(1, run_frames)
                 print(
-                    f"[本局结算] 帧数={run_frames} 跳跃={run_jumps} 钩爪={run_grapples} "
-                    f"受伤={run_damage_hits} 空钩={run_grapple_whiffs} 进RUSH={run_rush_entries} "
-                    f"峰值速度={run_max_vx:.0f}px/s | 平均抓图={avg_g:.1f}ms 识别={avg_i:.1f}ms"
+                    f"[本局结算] 帧数={stats['frames']} 跳跃={stats['jumps']} 钩爪={stats['grapples']} "
+                    f"受伤={stats['damage_hits']} 空钩={stats['grapple_whiffs']} 进RUSH={stats['rush_entries']} "
+                    f"峰值速度={stats['max_vx']:.0f}px/s | 平均抓图={stats['avg_grab_ms']:.1f}ms "
+                    f"识别={stats['avg_infer_ms']:.1f}ms"
                 )
                 completed_runs += 1
-                _reset_run_stats()
+                _reset_run()
                 return
-            entries = flight_recorder.snapshot()
-            if pending_events:
-                clip_tail = entries[-event_clip_len:]
-                for pev in pending_events:
-                    run_events.append(
-                        RecordedEvent(
-                            kind=pev["kind"],
-                            run_t=pev["run_t"],
-                            detail=pev["detail"],
-                            entries=list(clip_tail),
-                        )
-                    )
-                pending_events.clear()
-            events_snap = list(run_events)
+
+            entries, events = run.snapshot_trace()
             s_canvas = last_settlement_canvas
-            dur_s = (
-                max(0.0, last_playing_t - run_start_t)
-                if (run_start_t is not None and last_playing_t is not None)
-                else 0.0
-            )
-            stats = {
-                "duration_s": dur_s,
-                "start_observed": run_start_observed,
-                "frames": run_frames,
-                "jumps": run_jumps,
-                "grapples": run_grapples,
-                "damage_hits": run_damage_hits,
-                "grapple_whiffs": run_grapple_whiffs,
-                "rush_entries": run_rush_entries,
-                "max_vx": run_max_vx,
-                "avg_grab_ms": run_grab_ms / max(1, run_frames),
-                "avg_infer_ms": run_infer_ms / max(1, run_frames),
-                "config_snapshot": {"bot": asdict(bcfg), "vision": asdict(vcfg)},
-            }
-            if run_timing is not None:
-                stats["frame_timing"] = run_timing.summary()
-            if run_frames > 0 or s_canvas is not None:
+            stats["config_snapshot"] = {"bot": asdict(bcfg), "vision": asdict(vcfg)}
+            if run.frames > 0 or s_canvas is not None:
                 completed_runs += 1
-            pickups = run_pickups
+            pickups = run.pickups
             if pickups is not None:
                 pickups.interrupt("settlement")
-            _reset_run_stats()
+            _reset_run()
             if entries or s_canvas is not None:
                 reserved = _reserve_pickup_ocr(pickups) if pickups is not None else False
-                executor.submit(_finalize_worker, entries, s_canvas, stats, events_snap, pickups, reserved)
-
-        def _break_observation(reason: str) -> None:
-            if run_timing is not None:
-                run_timing.intervals.break_sequence()
-            if run_pickups is not None:
-                run_pickups.interrupt(reason)
+                executor.submit(_finalize_worker, entries, s_canvas, stats, events, pickups, reserved)
 
         def _interrupt_observation(reason: str) -> None:
-            nonlocal next_start_observed, run_start_observed, last_countdown_t, opening_countdown_t, restart_transition
+            nonlocal next_start_observed, last_countdown_t, opening_countdown_t, restart_transition
             terminal_guard.interrupt()
             self._reset_control()
-            _break_observation(reason)
+            run.break_observation(reason)
             last_countdown_t = None
             opening_countdown_t = None
             restart_transition = False
             if batch is not None:
                 batch.interrupt(time.perf_counter())
-                if batch.playing and in_run:
-                    run_start_observed = False
+                if batch.playing and run.active:
+                    run.start_observed = False
                     return
             if pending_settlement:
                 _submit_pending_run()
                 next_start_observed = None
             else:
-                if in_run:
+                if run.active:
                     next_start_observed = False if last_frame_playing else None
                     _submit_unsettled_pickups(reason)
                 elif next_start_observed is True:
                     next_start_observed = None
-                _reset_run_stats()
+                _reset_run()
 
         try:
             with windows_timer_resolution_1ms():
@@ -478,7 +358,7 @@ class BotRunner:
                         or not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         settlement_ready_t = None
-                        if batch is not None or self._ctrl.pressed_keys or in_run or pending_settlement or opening_countdown_t is not None:
+                        if batch is not None or self._ctrl.pressed_keys or run.active or pending_settlement or opening_countdown_t is not None:
                             _interrupt_observation("focus_lost")
                         else:
                             terminal_guard.interrupt()
@@ -523,7 +403,7 @@ class BotRunner:
                             and now_t - last_countdown_t <= COUNTDOWN_MAX_GAP_S
                         )
                         last_countdown_t = now_t
-                        if (in_run or (batch is not None and batch.playing)) and not confirmed_restart:
+                        if (run.active or (batch is not None and batch.playing)) and not confirmed_restart:
                             perc = replace(perc, state=GameState.UNKNOWN)
                     else:
                         last_countdown_t = None
@@ -537,11 +417,11 @@ class BotRunner:
 
                     if perc.state == GameState.PAUSED:
                         self._reset_control()
-                        _break_observation("paused")
+                        run.break_observation("paused")
                         if batch is not None:
                             batch.interrupt(now_t)
-                            if batch.playing and in_run:
-                                run_start_observed = False
+                            if batch.playing and run.active:
+                                run.start_observed = False
                         # An earlier frame of the opening pause card may have looked like results.
                         pending_settlement = False
                         last_settlement_canvas = None
@@ -593,8 +473,8 @@ class BotRunner:
                             next_start_observed = True
 
                     last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
-                    if run_timing is not None and not last_frame_playing:
-                        run_timing.intervals.break_sequence()
+                    if run.timing is not None and not last_frame_playing:
+                        run.timing.intervals.break_sequence()
 
                     # Finalize previous run before recording confirmed gameplay on early restart.
                     if pending_settlement and not perc.is_transition and perc.state in (
@@ -604,16 +484,16 @@ class BotRunner:
                         _submit_pending_run()
 
                     if perc.state == GameState.COUNTDOWN:
-                        if in_run:
+                        if run.active:
                             self._ctrl.release_all()
                             _submit_unsettled_pickups("new_countdown")
-                            _reset_run_stats()
+                            _reset_run()
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
 
                     # Time the tracking, policy and dispatch path only for actual SPACE input samples.
                     decision_t0 = (
-                        time.perf_counter() if run_timing is not None and last_frame_playing else None
+                        time.perf_counter() if run.timing is not None and last_frame_playing else None
                     )
                     input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
@@ -633,7 +513,7 @@ class BotRunner:
                         if not self._hk.is_active or current_pause_count != pause_count:
                             pause_count = current_pause_count
                             self._ctrl.release_all()
-                            if batch is None or not batch.playing or in_run:
+                            if batch is None or not batch.playing or run.active:
                                 _interrupt_observation("paused")
                                 self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
                                 continue
@@ -652,206 +532,36 @@ class BotRunner:
                         # Keep the observation without logging an action that failed or was cancelled.
                         dec = ActionDecision(False, "IDLE", frame_interruption)
 
-                    if run_timing is not None and decision_t0 is not None:
+                    if run.timing is not None and decision_t0 is not None:
                         input_ms = (time.perf_counter() - decision_t0) * 1000.0 if input_sent else None
-                        run_timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
+                        run.timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
-                    if in_run and run_pickups is not None and perc.state != GameState.PLAYING:
-                        run_pickups.interrupt(perc.state.value)
+                    if run.active and run.pickups is not None and perc.state != GameState.PLAYING:
+                        run.pickups.interrupt(perc.state.value)
 
-                    if perc.state == GameState.PLAYING and (in_run or not perc.is_transition):
+                    if perc.state == GameState.PLAYING and (run.active or not perc.is_transition):
                         settlement_ready_t = None
-                        if not perc.is_transition:
-                            game_over_pending_frames = 0
-                        if not in_run:
-                            in_run = True
-                            run_start_t = now_t
-                            run_start_observed = True if opening_countdown_t is not None else next_start_observed
+                        if not run.active:
+                            observed = True if opening_countdown_t is not None else next_start_observed
+                            if observed and (not perc.player.detected or (perc.hp_ratio or 0.0) < 0.80):
+                                observed = False
+                            run.start(now_t, observed)
                             opening_countdown_t = None
-                            if run_start_observed and (not perc.player.detected or (perc.hp_ratio or 0.0) < 0.80):
-                                run_start_observed = False
                             next_start_observed = None
-                        last_playing_t = now_t
-                        run_frames += 1
-                        run_grab_ms += grab_ms
-                        run_infer_ms += perc.infer_ms
-                        run_max_vx = max(run_max_vx, ts.vx_px_s)
-                        was_grappling = prev_state == "GRAPPLING"
-                        prev_grapple_entered_t = grapple_entered_t
-                        if dec.state == "JUMP_TAP" and prev_state != "JUMP_TAP":
-                            run_jumps += 1
-                        elif dec.state == "GRAPPLING" and prev_state != "GRAPPLING":
-                            run_grapples += 1
-                            grapple_entered_t = now_t
-                        elif dec.state != "GRAPPLING":
-                            grapple_entered_t = None
-                        prev_state = dec.state
-
-                        if save_enabled:
-                            flight_recorder.append(
-                                TraceEntry(
-                                    t=now_t,
-                                    pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
-                                    perception=perc,
-                                    ts=ts,
-                                    decision=dec,
-                                    space_down=actual_down,
-                                    grab_ms=grab_ms,
-                                )
-                            )
-
-                        run_elapsed = now_t - (run_start_t if run_start_t is not None else now_t)
-                        if run_pickups is not None and frame_interruption is None:
-                            run_pickups.observe(
-                                run_elapsed, ts, dec.reason, input_sent and actual_down, canvas,
-                                pickup_target=dec.pickup_target,
-                            )
-
-                        # Event 1: Mid-run damage hit (0.25s rolling max + 2 consecutive frames + post-RUSH settling)
-                        if perc.is_rush or perc.is_transition:
-                            hp_window.clear()
-                            dmg_consec = 0
-                            last_non_normal_t = now_t
-                        elif perc.hp_ratio is not None:
-                            while hp_window and (now_t - hp_window[0][0]) > 0.25:
-                                hp_window.popleft()
-                            if (now_t - last_non_normal_t) < 0.5:
-                                dmg_consec = 0
-                                hp_window.append((now_t, perc.hp_ratio))
-                            else:
-                                baseline = max((h for _, h in hp_window), default=None)
-                                if baseline is not None and 0.08 <= (baseline - perc.hp_ratio) <= 0.45:
-                                    dmg_consec += 1
-                                else:
-                                    dmg_consec = 0
-                                hp_window.append((now_t, perc.hp_ratio))
-                                if dmg_consec >= 2 and (now_t - last_dmg_event_t) >= 1.0:
-                                    run_damage_hits += 1
-                                    last_dmg_event_t = now_t
-                                    _enqueue_event(
-                                        "damage_hit",
-                                        run_elapsed,
-                                        {
-                                            "hp_before": round(baseline, 4),
-                                            "hp_after": round(perc.hp_ratio, 4),
-                                            "delta": round(baseline - perc.hp_ratio, 4),
-                                        },
-                                    )
-                                    hp_window.clear()
-                                    dmg_consec = 0
-
-                        # Event 2: Grapple whiff (3 consecutive low frames >= 520 after hold >= 0.25s,
-                        # or 2+ low frames ending in hit_ground_abort release)
-                        if (
-                            dec.state == "GRAPPLING"
-                            and grapple_entered_t is not None
-                            and (now_t - grapple_entered_t) >= 0.25
-                            and ts.eff_feet_y is not None
-                            and ts.eff_feet_y >= 520.0
-                        ):
-                            whiff_consec += 1
-                            if whiff_consec >= 3 and (now_t - last_whiff_event_t) >= 1.2:
-                                run_grapple_whiffs += 1
-                                last_whiff_event_t = now_t
-                                whiff_consec = 0
-                                _enqueue_event(
-                                    "grapple_whiff",
-                                    run_elapsed,
-                                    {
-                                        "hold_s": round(now_t - grapple_entered_t, 3),
-                                        "feet_y": round(ts.eff_feet_y, 1),
-                                    },
-                                )
-                        elif (
-                            was_grappling
-                            and dec.reason == "grapple_release"
-                            and ts.grounded
-                            and prev_grapple_entered_t is not None
-                            and (now_t - prev_grapple_entered_t) >= 0.25
-                            and ts.eff_feet_y is not None
-                            and ts.eff_feet_y >= 520.0
-                            and whiff_consec >= 1
-                            and (now_t - last_whiff_event_t) >= 1.2
-                        ):
-                            run_grapple_whiffs += 1
-                            last_whiff_event_t = now_t
-                            whiff_consec = 0
-                            _enqueue_event(
-                                "grapple_whiff",
-                                run_elapsed,
-                                {
-                                    "hold_s": round(now_t - prev_grapple_entered_t, 3),
-                                    "feet_y": round(ts.eff_feet_y, 1),
-                                },
-                            )
-                        else:
-                            whiff_consec = 0
-
-                        # Event 3: RUSH bonus stage entry
-                        if not perc.is_transition:
-                            if perc.is_rush and not was_in_rush and (now_t - last_rush_event_t) >= 3.0:
-                                run_rush_entries += 1
-                                last_rush_event_t = now_t
-                                _enqueue_event(
-                                    "rush_entry",
-                                    run_elapsed,
-                                    {
-                                        "hp_ratio": round(perc.hp_ratio, 4)
-                                        if perc.hp_ratio is not None
-                                        else None,
-                                    },
-                                )
-                            was_in_rush = perc.is_rush
-
-                        # Advance pending post-event frame capture windows
-                        if pending_events and save_enabled:
-                            still_pending: list[dict] = []
-                            snap_all: list[TraceEntry] | None = None
-                            for pev in pending_events:
-                                pev["post_left"] -= 1
-                                if pev["post_left"] <= 0:
-                                    if snap_all is None:
-                                        snap_all = flight_recorder.snapshot()
-                                    run_events.append(
-                                        RecordedEvent(
-                                            kind=pev["kind"],
-                                            run_t=pev["run_t"],
-                                            detail=pev["detail"],
-                                            entries=list(snap_all[-event_clip_len:]),
-                                        )
-                                    )
-                                else:
-                                    still_pending.append(pev)
-                            pending_events = still_pending
-
+                        run.observe_playing(
+                            canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
+                            space_pressed=input_sent and actual_down, input_interrupted=frame_interruption is not None,
+                        )
                         if frame_interruption is not None:
                             _interrupt_observation(frame_interruption)
                             self._hk.stop_event.wait(0.05)
                             continue
 
-                    elif perc.state == GameState.GAME_OVER_PENDING and in_run:
+                    elif perc.state == GameState.GAME_OVER_PENDING and run.active:
                         settlement_ready_t = None
-                        prev_state = "IDLE"
-                        grapple_entered_t = None
-                        whiff_consec = 0
-                        hp_window.clear()
-                        dmg_consec = 0
-                        last_non_normal_t = now_t
-                        if save_enabled and game_over_pending_frames < self._MAX_GAME_OVER_PENDING_FRAMES:
-                            game_over_pending_frames += 1
-                            flight_recorder.append(
-                                TraceEntry(
-                                    t=now_t,
-                                    pf_bgr=canvas[:, vcfg.playfield_x1 : vcfg.playfield_x2].copy(),
-                                    perception=perc,
-                                    ts=ts,
-                                    decision=dec,
-                                    space_down=actual_down,
-                                    grab_ms=grab_ms,
-                                )
-                            )
-                    elif perc.state == GameState.SETTLEMENT and in_run and (batch is None or batch_ready):
+                        run.observe_game_over(canvas, ts, dec, grab_ms, actual_down)
+                    elif perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
                         if not pending_settlement:
                             pending_settlement = True
                             pending_settlement_t0 = now_t

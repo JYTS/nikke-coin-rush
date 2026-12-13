@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import coinrush.bot.frame_timing as frame_timing
+import coinrush.bot.run_stats as run_stats_module
 import coinrush.bot.runner as runner_module
 import coinrush.capture as capture_module
 from coinrush.bot.flight_log import save_run_artifacts, summarize_runs
@@ -85,6 +86,7 @@ def test_runner_measures_current_frames_across_observation_breaks(monkeypatch, t
     clock = 0.0
     marker = 0
     active = True
+    pause_count = 0
     foreground = True
     stopped = False
     captured_stats = []
@@ -124,12 +126,14 @@ def test_runner_measures_current_frames_across_observation_breaks(monkeypatch, t
         stopped = True
 
     def wait(delay):
-        nonlocal clock, active, foreground
+        nonlocal clock, active, foreground, pause_count
         clock += delay
         if delay >= 0.05:
             clock += 2.0
             active = foreground = True
         elif marker == 2:
+            if active and interrupt == "pause":
+                pause_count += 1
             active = interrupt != "pause"
             foreground = interrupt != "focus"
         elif marker == 6:
@@ -142,8 +146,12 @@ def test_runner_measures_current_frames_across_observation_breaks(monkeypatch, t
         def is_active(self):
             return active
 
+        @property
+        def pause_count(self):
+            return pause_count
+
     if not save_logs:
-        monkeypatch.setattr(runner_module, "RunTiming", lambda *_: pytest.fail("timing started with saving disabled"))
+        monkeypatch.setattr(run_stats_module, "RunTiming", lambda *_: pytest.fail("timing started with saving disabled"))
     monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
     monkeypatch.setattr(runner_module, "is_settlement_ready", lambda *_: True)
     monkeypatch.setattr(
