@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import sys
@@ -499,36 +500,73 @@ def cmd_sim_tune(
     return 0
 
 
-def cmd_run_report(cfg: AppConfig, last_n: int | None = None) -> int:
-    """Print aggregate statistics from runs.csv and event metadata."""
-    if last_n is not None and last_n <= 0:
-        print("[错误] --last 必须大于 0。", file=sys.stderr)
-        return 2
-    summary = summarize_runs(Path(cfg.recording.dir), last_n=last_n)
-    if summary["count"] == 0:
-        print(f"暂无跑局记录：{Path(cfg.recording.dir) / 'runs.csv'}")
+def cmd_run_report(
+    cfg: AppConfig,
+    last_n: int | None = None,
+    *,
+    first_n: int | None = None,
+    recordings_dir: Path | None = None,
+    recheck_ocr: bool = False,
+    json_output: bool = False,
+    show_review: bool = False,
+) -> int:
+    """Print run quality, score statistics, and the optional review queue."""
+    for option, count in (("--last", last_n), ("--first", first_n)):
+        if count is not None and count <= 0:
+            print(f"[错误] {option} 必须大于 0。", file=sys.stderr)
+            return 2
+    root = recordings_dir if recordings_dir is not None else Path(cfg.recording.dir)
+    summary = summarize_runs(root, last_n=last_n, first_n=first_n, recheck_ocr=recheck_ocr)
+    if json_output:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
-    scope = f"最近 {summary['count']} 局" if last_n else f"全部 {summary['count']} 局"
-    avg_d = f"{summary['avg_distance_m']:.1f}m" if summary["avg_distance_m"] is not None else "-"
-    max_d = f"{summary['max_distance_m']}m" if summary["max_distance_m"] is not None else "-"
-    avg_s = f"{summary['avg_total_score']:.0f}" if summary["avg_total_score"] is not None else "-"
-    max_s = f"{summary['max_total_score']}" if summary["max_total_score"] is not None else "-"
-    avg_c = f"{summary['avg_coin_point']:.0f}" if summary["avg_coin_point"] is not None else "-"
-    print(f"=== 跑局汇总 ({scope}) ===")
+    if not summary["count"]:
+        print(f"暂无跑局记录（{root / 'runs.csv'}）")
+        return 0
+
+    def value(key: str, spec: str = "g") -> str:
+        return format(summary[key], spec) if summary[key] is not None else "-"
+
+    scope = "最近" if last_n else "最早" if first_n else "全部"
+    print(f"=== 跑局汇总（{scope} {summary['count']} 局）===")
     print(
-        f"  距离: avg={avg_d} max={max_d} | 金币分 avg={avg_c} | 总分: avg={avg_s} max={max_s}"
+        f"  完整局 {summary['complete_count']}/{summary['count']} "
+        f"（{summary['observed_starts_count']} 局有开局证据） | "
+        f"短局 {summary['short_count']} | 疑似中途接管 {summary['takeover_count']} | "
+        f"结算待复核 {summary['score_review_count']}"
     )
     print(
-        f"  自然耗血结束: {summary['hp_drained_count']}/{summary['count']} "
-        f"({summary['hp_drained_rate'] * 100:.1f}%) | 死因分布: {summary['death_causes']}"
+        f"  可信成绩 {summary['scores_count']} 局 | "
+        f"距离均值 {value('avg_distance_m', '.1f')} m、最高 {value('max_distance_m')} m | "
+        f"金币点均值 {value('avg_coin_point', '.0f')} | "
+        f"总分均值 {value('avg_total_score', '.0f')}、中位数 {value('median_total_score', '.1f')}、"
+        f"最高 {value('max_total_score')}"
     )
-    if summary["event_runs"] > 0:
+    print(
+        f"  自然耗血 {summary['hp_drained_count']}/{summary['death_count']} "
+        f"（{value('hp_drained_rate', '.1%')}） | "
+        f"坠崖 {summary['cliff_count']}/{summary['death_count']}（{value('cliff_rate', '.1%')}） | "
+        f"零受击 {summary['zero_hit_count']}/{summary['event_runs']}（{value('zero_hit_rate', '.1%')}）"
+    )
+    print(f"  完整局死因分布 {summary['death_causes']}")
+    if summary["event_runs"] or summary["grapple_whiff_runs"] or summary["rush_runs"]:
         print(
-            f"  事件黑匣子 ({summary['event_runs']} 局含事件统计): "
-            f"中途受伤={summary['total_damage_hits']} (均 {summary['avg_damage_hits']:.2f}/局) | "
-            f"空钩={summary['total_grapple_whiffs']} (均 {summary['avg_grapple_whiffs']:.2f}/局) | "
-            f"进RUSH={summary['total_rush_entries']} (均 {summary['avg_rush_entries']:.2f}/局)"
+            f"  受击 {summary['total_damage_hits']} 次（{summary['event_runs']} 局） | "
+            f"空钩 {summary['total_grapple_whiffs']} 次（{summary['grapple_whiff_runs']} 局） | "
+            f"进 RUSH {summary['total_rush_entries']} 次（{summary['rush_runs']} 局）"
         )
+    if show_review:
+        for record in summary["records"]:
+            selected = record["selected"]
+            reasons = selected["review_reasons"] + record["completion"]["review_reasons"]
+            if reasons:
+                run_id = record["run_dir"] or record["timestamp"]
+                original = record["csv_values"]
+                print(
+                    f"  复核 {run_id} | CSV {tuple(original.values())} | "
+                    f"候选 {(selected['distance_m'], selected['coin_point'], selected['total_score'])} | "
+                    f"{', '.join(reasons)}"
+                )
     return 0
 
 
@@ -617,8 +655,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--auto-restart", action="store_true", help="结算页自动点击“重新开始”连跑多局")
     run_p.add_argument("--max-runs", type=int, default=None, help="配合 --auto-restart 使用，跑满 N 局后自动停止（0=不限）")
 
-    rep_p = sub.add_parser("run-report", help="汇总 runs.csv 与事件黑匣子失误统计")
-    rep_p.add_argument("--last", type=int, default=None, help="仅统计最近 N 局")
+    rep_p = sub.add_parser("run-report", help="离线汇总完整局、可信成绩与结算复核")
+    report_window = rep_p.add_mutually_exclusive_group()
+    report_window.add_argument("--last", type=int, help="仅统计最近 N 局")
+    report_window.add_argument("--first", type=int, help="仅统计最早 N 局，复现历史批次")
+    rep_p.add_argument("--recordings-dir", type=Path, help="读取指定录制目录，默认使用配置")
+    rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
+    detail_format = rep_p.add_mutually_exclusive_group()
+    detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
+    detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
 
     fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
     fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
@@ -681,7 +726,10 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             args.max_runs,
         )
     if args.command == "run-report":
-        return cmd_run_report(cfg, args.last)
+        return cmd_run_report(
+            cfg, args.last, first_n=args.first, recordings_dir=args.recordings_dir,
+            recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
+        )
     if args.command == "fault-eval":
         return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter)
     if args.command == "sim-eval":

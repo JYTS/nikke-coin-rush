@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
+
+import coinrush.bot.flight_log as flight_log
 
 from coinrush.bot.flight_log import (
     FlightRecorder,
@@ -18,7 +21,7 @@ from coinrush.bot.policy import ActionDecision
 from coinrush.bot.tracker import TrackedState
 from coinrush.replay import load_session
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.settlement import SettlementResult
+from coinrush.vision.settlement import parse_ocr_lines
 from coinrush.vision.types import (
     BBox,
     CliffSegment,
@@ -127,7 +130,7 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     rec.append(_entry(100.0, space_down=True, bot_state="JUMP_TAP"))
     rec.append(_entry(100.05, space_down=False, bot_state="AIRBORNE"))
 
-    settlement = SettlementResult(distance_m=908, coin_point=1456, total_score=120520, raw_lines=("DIST 908",))
+    settlement = parse_ocr_lines(["DIST 908", "COIN 1456", "SCORE 120520"])
     settle_canvas = np.full((720, 1280, 3), 240, dtype=np.uint8)
     stats = {"duration_s": 60.0, "frames": 2, "jumps": 1, "grapples": 0, "max_vx": 640.0, "avg_grab_ms": 4.5, "avg_infer_ms": 2.0}
 
@@ -161,7 +164,7 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
         entries=[],
         settlement_canvas=None,
         vision_cfg=vcfg,
-        settlement=SettlementResult(100, 50, 5000, ()),
+        settlement=parse_ocr_lines(["DIST 100", "COIN 50", "SCORE 5000"]),
         death_cause="unknown",
         run_stats=stats,
         save_clip=False,
@@ -175,7 +178,11 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     assert rows[0]["distance_m"] == "908"
     assert rows[0]["total_score"] == "120520"
     assert rows[1]["run_dir"] == ""
-    assert rows[1]["total_score"] == "5000"
+    assert rows[1]["total_score"] == ""
+    rep = summarize_runs(tmp_path)
+    assert rep["records"][1]["selected"]["raw_values"]["total_score"] == 5000
+    assert rep["records"][1]["selected"]["confidence"] == "review"
+    assert rep["max_total_score"] == 120520
 
 
 def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> None:
@@ -201,7 +208,7 @@ def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> No
         entries=ev_entries,
         settlement_canvas=None,
         vision_cfg=vcfg,
-        settlement=SettlementResult(800, 900, 98000, ()),
+        settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98000"]),
         death_cause="hp_drained",
         run_stats=stats1,
         save_clip=True,
@@ -220,16 +227,21 @@ def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> No
         entries=[],
         settlement_canvas=None,
         vision_cfg=vcfg,
-        settlement=SettlementResult(400, None, None, ()),
+        settlement=parse_ocr_lines(["DIST 400"]),
         death_cause="fell_in_cliff",
-        run_stats={"duration_s": 20.0, "frames": 1},
+        run_stats={"duration_s": 20.0, "frames": 2},
         save_clip=False,
         save_csv=True,
     )
 
     rep_all = summarize_runs(tmp_path)
     assert rep_all["count"] == 2
-    assert rep_all["avg_distance_m"] == 600.0
+    assert rep_all["complete_count"] == 2
+    assert rep_all["avg_distance_m"] == 800.0
+    assert rep_all["scores_count"] == 1
+    assert rep_all["death_count"] == 2
+    assert rep_all["cliff_count"] == 1
+    assert rep_all["zero_hit_count"] == 0
     assert rep_all["avg_total_score"] == 98000.0
     assert rep_all["hp_drained_count"] == 1
     assert rep_all["event_runs"] == 1
@@ -238,4 +250,95 @@ def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> No
 
     rep_last1 = summarize_runs(tmp_path, last_n=1)
     assert rep_last1["count"] == 1
-    assert rep_last1["avg_distance_m"] == 400.0
+    assert rep_last1["avg_distance_m"] is None
+    assert rep_last1["scores_count"] == 0
+    assert rep_last1["event_runs"] == 0
+    assert rep_last1["zero_hit_rate"] is None
+
+
+def test_read_only_historical_report_preserves_inputs_and_filters_cohorts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    from coinrush.cli import main
+
+    csv_path = tmp_path / "runs.csv"
+    csv_path.write_text(
+        "timestamp,run_dir,distance_m,coin_point,total_score,death_cause,duration_s,frames\n"
+        "1,old,3064,,245040,hp_drained,106.2,2890\n"
+        "2,short,1105,1224,135260,hp_drained,6.3,142\n"
+        "3,takeover,1400,2000,180000,hp_drained,12,400\n"
+        "4,,110,50,12000,hp_drained,,\n",
+        encoding="utf-8",
+    )
+    for name, lines in (
+        ("old", ["3064", "SCORE 245040"]),
+        ("short", ["1105", "1224", "SCORE 135260"]),
+        ("takeover", ["1400", "2000", "SCORE 180000"]),
+    ):
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        (run_dir / "meta.json").write_text(
+            json.dumps({"settlement": {"raw_lines": lines}, "run_stats": {"damage_hits": 0}}),
+            encoding="utf-8",
+        )
+
+    old_image = tmp_path / "old" / "settlement.png"
+    ok, image = flight_log.cv2.imencode(".png", np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert ok
+    old_image.write_bytes(image.tobytes())
+    ocr_calls = []
+
+    def fake_read(frame):
+        ocr_calls.append(frame.shape)
+        return parse_ocr_lines(["DIST 1854", "COIN 3064", "SCORE 245040"])
+
+    monkeypatch.setattr(flight_log, "read_settlement", fake_read)
+    before = {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()}
+    assert summarize_runs(tmp_path)["scores_count"] == 0
+    assert main(["run-report", "--recordings-dir", str(tmp_path), "--recheck-ocr", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert ocr_calls == [(720, 1280, 3)]
+    assert report["count"] == 4
+    assert report["complete_count"] == 1
+    assert report["short_count"] == 1
+    assert report["takeover_count"] == 2
+    assert report["scores_count"] == 1
+    assert report["median_total_score"] == 245040
+    assert report["death_count"] == report["hp_drained_count"] == 1
+    assert report["event_runs"] == report["zero_hit_count"] == 1
+    old = report["records"][0]
+    assert old["csv_raw"]["distance_m"] == "3064"
+    assert old["csv_values"]["distance_m"] == 3064
+    assert old["recorded"]["distance_m"] is None
+    assert old["selected"]["distance_m"] == 1854
+    assert old["selected"]["coin_point"] == 3064
+    assert old["selected_source"] == "settlement_image"
+    assert "missing_timing" in report["records"][3]["completion"]["review_reasons"]
+    assert {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()} == before
+
+
+def test_csv_only_artifacts_keep_provenance_and_config_hash(tmp_path: Path) -> None:
+    snapshots = ({"policy": {"seed": 42}, "vision": True},
+                 {"vision": True, "policy": {"seed": 42}},
+                 {"vision": True, "policy": {"seed": 43}})
+    for index, snapshot in enumerate(snapshots):
+        save_run_artifacts(
+            out_root=tmp_path,
+            entries=[],
+            settlement_canvas=None,
+            vision_cfg=VisionConfig(),
+            settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98000"]),
+            death_cause="hp_drained",
+            run_stats={"duration_s": 50, "frames": 1550, "start_observed": index != 2,
+                       "config_snapshot": snapshot},
+            save_clip=False,
+        )
+    report = summarize_runs(tmp_path)
+    one, two, three = report["records"]
+    assert one["config_sha256"] == two["config_sha256"] != three["config_sha256"]
+    assert len(one["code_version"]["source_sha256"]) == 64
+    assert report["observed_starts_count"] == 2
+    assert report["takeover_count"] == 1
+    files = list((tmp_path / "run-details").glob("*.json"))
+    assert len(files) == 3
+    assert all(json.loads(file.read_text(encoding="utf-8"))["run_stats"]["config_snapshot"] for file in files)

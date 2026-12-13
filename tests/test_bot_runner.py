@@ -223,8 +223,14 @@ def test_runner_releases_keys_on_settlement_focus_loss_and_canvas_none(tmp_path:
         rows = list(csv.DictReader(f))
     assert len(rows) == 1
     assert rows[0]["distance_m"] == "500"
-    assert rows[0]["total_score"] == "45000"
-    assert (tmp_path / rows[0]["run_dir"] / "settlement.png").is_file()
+    assert rows[0]["total_score"] == ""
+    run_dir = tmp_path / rows[0]["run_dir"]
+    assert (run_dir / "settlement.png").is_file()
+    import json
+
+    settlement = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))["settlement"]
+    assert settlement["raw_values"]["total_score"] == 45000
+    assert "implausible_total_score" in settlement["review_reasons"]
 
 
 def test_runner_updates_active_hwnd_when_window_recreated(tmp_path: Path) -> None:

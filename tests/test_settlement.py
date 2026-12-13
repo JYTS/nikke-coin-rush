@@ -141,3 +141,40 @@ def test_parse_ocr_lines_unanchored_positional_and_winrt_error_paths(
 
     monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: _FailProc())
     assert backend.recognize_png(b"png") == []
+
+
+def test_fails_closed_on_ambiguous_fields_and_unproven_score_repairs() -> None:
+    lone = parse_ocr_lines(["3064", "SCORE 245040"])
+    assert (lone.distance_m, lone.coin_point, lone.total_score) == (None, None, 245040)
+    assert lone.confidence == "review"
+    assert "ambiguous_field_rows" in lone.review_reasons
+
+    corrupt = parse_ocr_lines(["998", "1549", "SCORE BOH6S", "SCORE 130%65"])
+    assert corrupt.total_score == 80465
+    assert corrupt.confidence == "review"
+    assert "implausible_total_score" in corrupt.review_reasons
+
+    corrected = parse_ocr_lines(["3191", "5371", "SCORE 929755", "SCORE 929755"])
+    assert corrected.total_score == 429755
+    assert corrected.raw_values == (3191, 5371, 929755)
+    assert "inferred_score_correction" in corrected.review_reasons
+    assert corrected.confidence == "review"
+
+    disagree = parse_ocr_lines(["1074", "1560", "SCORE 133230", "SCORE 138280"])
+    assert "conflicting_score_candidates" in disagree.review_reasons
+    assert disagree.confidence == "review"
+
+
+def test_winrt_coordinates_keep_coin_row_when_distance_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def recognize(*_args, **_kwargs):
+        return subprocess.CompletedProcess(
+            "powershell", 0, stdout="194\t3064\n300\tSCORE 245040\n440\t245040\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", recognize)
+    result = read_settlement(np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert result.raw_lines == ("3064", "SCORE 245040", "245040")
+    assert (result.distance_m, result.coin_point, result.total_score) == (None, 3064, 245040)
+    assert result.review_reasons == ("missing_distance_m",)
