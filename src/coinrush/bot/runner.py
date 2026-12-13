@@ -113,7 +113,7 @@ class BotRunner:
         cached_win: WindowInfo | None = None
         last_win_query = -1e9
         was_active = False
-        terminal_guard = TerminalStateGuard()
+        terminal_guard = TerminalStateGuard(bcfg.target_fps)
 
         flight_recorder = FlightRecorder(int(round(bcfg.clip_seconds * bcfg.target_fps)))
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="coinrush-runlog")
@@ -607,14 +607,11 @@ class BotRunner:
                                 pending_settlement = True
                                 pending_settlement_t0 = now_t
                             last_settlement_canvas = canvas.copy()
-                            if (
-                                is_settlement_ready(canvas, vcfg)
-                                or (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S
-                            ):
+                            if is_settlement_ready(canvas, vcfg):
                                 _submit_pending_run()
-                    elif pending_settlement:
-                        if (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
-                            _submit_pending_run()
+
+                    if pending_settlement and (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
+                        _submit_pending_run()
 
                     if perc.state != GameState.SETTLEMENT:
                         settlement_ready_t = None

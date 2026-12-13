@@ -63,9 +63,9 @@ class TerminalStateGuard:
     """Require a visible player on consecutive gameplay frames after possible death."""
 
     _RECOVERY_FRAMES = 3
-    _MAX_RECOVERY_GAP_S = 0.15
 
-    def __init__(self) -> None:
+    def __init__(self, target_fps: int) -> None:
+        self._max_recovery_gap_s = max(0.15, 2.0 / max(1, target_fps))
         self._awaiting_recovery = False
         self._recovery_frames = 0
         self._last_recovery_t: float | None = None
@@ -88,7 +88,7 @@ class TerminalStateGuard:
                 self.interrupt()
             else:
                 if perception.player.detected and not perception.is_transition:
-                    if self._last_recovery_t is not None and (t - self._last_recovery_t) > self._MAX_RECOVERY_GAP_S:
+                    if self._last_recovery_t is not None and (t - self._last_recovery_t) > self._max_recovery_gap_s:
                         self.interrupt()
                     self._recovery_frames += 1
                     self._last_recovery_t = t

@@ -204,7 +204,7 @@ def _replay_clip(
     confirmed_terminal_tail = False
 
     dt_default = 1.0 / max(20.0, float(bot_cfg.target_fps))
-    guard = TerminalStateGuard()
+    guard = TerminalStateGuard(bot_cfg.target_fps)
     tracker = PerceptionTracker(bot_cfg, vision_cfg)
     policy = BotPolicy(bot_cfg, ref_player_x=vision_cfg.ref_player_x, rng=random.Random(seed))
 
