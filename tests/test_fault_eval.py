@@ -73,6 +73,7 @@ def test_fault_eval_passes_on_clean_synthetic_cases_and_detects_rush_stuck(tmp_p
     assert report_ok.total_cases == 2
     assert report_ok.total_rush_stuck == 0
     assert report_ok.total_missed_cliff_jumps == 0
+    assert report_ok.total_midair_jump_taps == 0
 
     # Raising grounded_y_min above RUSH standing feet (~537) simulates ground lock -> caught cleanly
     report_fail = evaluate_fault_bank(
@@ -83,6 +84,34 @@ def test_fault_eval_passes_on_clean_synthetic_cases_and_detects_rush_stuck(tmp_p
     )
     assert report_fail.passed is False
     assert report_fail.total_rush_stuck == 1
+
+
+def test_fault_eval_detects_midair_jump_tap_regression(tmp_path: Path, monkeypatch) -> None:
+    from coinrush.bot import fault_eval
+    from coinrush.bot.policy import ActionDecision
+
+    run_dir = tmp_path / "runs" / "run-20261213-000003"
+    ev_dir = run_dir / "events" / "00-grapple_whiff"
+    for k in range(4):
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=360, with_eyes=True, shield=False)  # mid-air feet ~ 392 (< 515)
+        _write_jpg(ev_dir / "frames" / f"{k:06d}.jpg", f)
+    _write_trace(ev_dir / "bot_trace.csv", [i * 0.03 for i in range(4)])
+
+    calls = {"n": 0}
+
+    def _fake_step(self, ts):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return ActionDecision(True, "JUMP_TAP", "jump_rush_chandelier")
+        return ActionDecision(False, "IDLE", "hold_none")
+
+    monkeypatch.setattr(fault_eval.BotPolicy, "step", _fake_step)
+    report = evaluate_fault_bank([run_dir], BotConfig(enable_human_jitter=False), VisionConfig(), seed=0)
+    assert report.passed is False
+    assert report.total_midair_jump_taps == 1
 
 
 def test_fault_eval_cli_invocation_and_argument_validation(tmp_path: Path) -> None:

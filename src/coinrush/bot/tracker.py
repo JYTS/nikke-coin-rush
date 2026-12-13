@@ -72,6 +72,7 @@ class PerceptionTracker:
         self._last_raw_airborne_t: float | None = None
         self._was_grounded = False
         self._ground_streak = 0
+        self._floor_band_streak = 0
         self._vy_ema = 0.0
         self._outlier_rejected_prev = False
 
@@ -204,7 +205,7 @@ class PerceptionTracker:
         self._outlier_rejected_prev = is_outlier
 
         if perception.is_rush:
-            land_y_min = cfg.grounded_y_min
+            land_y_min = max(cfg.grounded_y_min, 512.0)
         elif self._was_grounded:
             land_y_min = max(cfg.grounded_y_min, 520.0)
         else:
@@ -219,10 +220,22 @@ class PerceptionTracker:
         else:
             self._ground_streak = 0
 
+        if (
+            not perception.is_rush
+            and perception.has_ground_under_player
+            and eff_feet_y is not None
+            and eff_feet_y >= 520.0
+        ):
+            self._floor_band_streak += 1
+        else:
+            self._floor_band_streak = 0
+
         if self._was_grounded or self._prev_t is None:
             grounded = raw_grounded
         else:
-            grounded = self._ground_streak >= 2
+            grounded = (self._ground_streak >= 2) or (
+                self._floor_band_streak >= 12 and abs(self._vy_ema) <= 150.0
+            )
         self._was_grounded = grounded
 
         # 3. EMA-smoothed vy_px_s (skip outlier frames; reset on grounded or dropout expiry)

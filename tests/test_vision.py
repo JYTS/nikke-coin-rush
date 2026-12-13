@@ -321,3 +321,35 @@ def test_vision_bridges_narrow_interior_heal_aura_dropouts_preserving_edge_cliff
     res_wide = det.analyze(wide)
     assert res_wide.has_ground_under_player is True
     assert any(c.x1 >= 595 and c.x2 <= 755 for c in res_wide.cliffs)
+
+
+def test_split_core_laser_and_blinking_player_soft_outline_fallback() -> None:
+    det = VisionDetector()
+
+    # 1. Horizontal laser whose bright white-green core splits green bands by 3px must still merge into one laser
+    split_laser = _blank_frame()
+    _draw_hud(split_laser, hp_frac=0.8)
+    _draw_floor(split_laser, [(372, 908)])
+    cv2.rectangle(split_laser, (372, 540), (908, 541), (60, 240, 60), -1)  # 2px top green strip
+    cv2.rectangle(split_laser, (372, 545), (908, 546), (60, 240, 60), -1)  # 2px bottom green strip
+    res_laser = det.analyze(split_laser)
+    assert any(o.kind == "laser" and (o.bbox.x2 - o.bbox.x1) >= 400 for o in res_laser.obstacles)
+
+    # 2. Blinking/glowing player whose outline faded to gray (V=80, >32 and <=120) without eyes is recovered
+    blink = _blank_frame()
+    _draw_hud(blink, hp_frac=0.8)
+    _draw_floor(blink, [(372, 908)])
+    cx, cy = 445, 420
+    cv2.rectangle(blink, (cx - 22, cy - 32), (cx + 22, cy + 32), (80, 80, 80), -1)
+    cv2.rectangle(blink, (cx - 17, cy - 26), (cx + 17, cy - 2), (105, 205, 225), -1)
+    cv2.rectangle(blink, (cx - 14, cy - 2), (cx + 14, cy + 24), (210, 225, 240), -1)
+    res_blink = det.analyze(blink)
+    assert res_blink.player.detected is True
+    assert res_blink.player.feet_y == pytest.approx(445.0, abs=4.0)
+
+    # 3. Empty/gold-dome-only playfield with no dark/soft-outlined character must NOT hallucinate player
+    empty = _blank_frame()
+    _draw_hud(empty, hp_frac=0.8)
+    _draw_floor(empty, [(372, 908)])
+    cv2.ellipse(empty, (640, 560), (220, 120), 0, 180, 360, (60, 190, 235), -1)
+    assert det.analyze(empty).player.detected is False
