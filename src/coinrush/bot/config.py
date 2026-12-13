@@ -54,7 +54,7 @@ class BotConfig:
     pickup_min_px: float = 65.0
     pickup_max_px: float = 135.0
     pickup_max_cy: float = 485.0
-    pickup_clear_ahead_px: float = 340.0
+    pickup_clear_ahead_px: float = 240.0
     save_run_logs: bool = True
     save_death_clip: bool = True
     clip_seconds: float = 3.5

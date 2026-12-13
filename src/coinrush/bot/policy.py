@@ -334,7 +334,7 @@ class BotPolicy:
                     eff_air_hi = min(hi_ch, high_cap)
                     emergency_hi = min(eff_air_hi, 325.0 + eff_hi_jitter)
                     has_target_ch = any(
-                        not (ts.eff_feet_y <= ch.anchor_y - 25.0 and ch.dist_px < 75.0 and eff_vy < 600.0)
+                        not (ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0)
                         and (
                             (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
                             or (
@@ -399,6 +399,8 @@ class BotPolicy:
             ch_lead = ts.vx_px_s * cfg.grapple_approach_lead_s
 
             post_land_ok = (ts.t - self._last_land_t) >= 0.22
+            vital_post_land_ok = (ts.t - self._last_land_t) >= 0.08
+            rush_post_land_ok = (ts.t - self._last_land_t) >= 0.10
             reason: str | None = None
             if p.is_rush:
                 if any(
@@ -410,8 +412,8 @@ class BotPolicy:
                     reason = "jump_rush_chandelier"
                 elif (
                     ts.grounded
-                    and post_land_ok
-                    and not any(120.0 <= ch.dist_px <= 500.0 for ch in ts.valid_chandeliers)
+                    and rush_post_land_ok
+                    and not any(120.0 <= ch.dist_px <= 420.0 for ch in ts.valid_chandeliers)
                     and any(
                         c.kind in ("gold_coin", "silver_coin")
                         and 345.0 <= c.bbox.cy < 495.0
@@ -433,24 +435,60 @@ class BotPolicy:
                     <= (base_grapple_max + ch_lead + dj)
                     for ch in ts.valid_chandeliers
                 )
-                and (self._has_laser_in(p, 0.0, 380.0) or self._has_cliff_in(p, 0.0, 380.0))
+                and (
+                    self._has_laser_in(p, 0.0, 380.0)
+                    or self._has_cliff_in(p, 0.0, 380.0)
+                    or (
+                        post_land_ok
+                        and (
+                            any(
+                                c.kind in ("blueprint", "chocolate")
+                                and c.bbox.cy < 365.0
+                                and 0.0 <= (c.bbox.cx - self._ref_x) <= 460.0
+                                for c in p.collectibles
+                            )
+                            or sum(
+                                1
+                                for c in p.collectibles
+                                if c.kind == "gold_coin"
+                                and c.bbox.cy < 320.0
+                                and 0.0 <= (c.bbox.cx - self._ref_x) <= 460.0
+                            )
+                            >= 4
+                        )
+                    )
+                )
                 and not self._has_obstacle_in(p, -10.0, 60.0)
             ):
                 reason = "jump_for_chandelier"
 
-            if reason is None and not p.is_rush and cfg.jump_for_pickups and ts.grounded and post_land_ok:
-                has_safe_pickup = any(
-                    c.kind in ("shield", "magnet", "chocolate", "blueprint")
+            if reason is None and not p.is_rush and cfg.jump_for_pickups and ts.grounded:
+                eff_pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
+                has_vital_pickup = vital_post_land_ok and any(
+                    c.kind in ("chocolate", "blueprint")
                     and 345.0 <= c.bbox.cy < cfg.pickup_max_cy
-                    and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= cfg.pickup_max_px
+                    and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= eff_pickup_max
                     for c in p.collectibles
                 )
                 if (
-                    has_safe_pickup
-                    and not self._has_obstacle_in(p, 0.0, cfg.pickup_clear_ahead_px)
-                    and not self._has_cliff_in(p, 0.0, cfg.pickup_clear_ahead_px)
+                    has_vital_pickup
+                    and not self._has_obstacle_in(p, -10.0, 190.0)
+                    and not self._has_cliff_in(p, 0.0, 190.0)
                 ):
                     reason = "jump_pickup"
+                elif post_land_ok:
+                    has_safe_pickup = any(
+                        c.kind in ("shield", "magnet")
+                        and 345.0 <= c.bbox.cy < cfg.pickup_max_cy
+                        and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= eff_pickup_max
+                        for c in p.collectibles
+                    )
+                    if (
+                        has_safe_pickup
+                        and not self._has_obstacle_in(p, 0.0, cfg.pickup_clear_ahead_px)
+                        and not self._has_cliff_in(p, 0.0, cfg.pickup_clear_ahead_px)
+                    ):
+                        reason = "jump_pickup"
 
             if (
                 reason is None
