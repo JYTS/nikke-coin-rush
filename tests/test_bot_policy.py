@@ -871,3 +871,46 @@ def test_policy_high_alt_emergency_and_blind_cap() -> None:
         )
     )
     assert d_ok.state == "GRAPPLING" and d_ok.reason == "grapple_chandelier"
+
+
+def test_tracker_unground_at_520_captures_liftoff_vy_and_ray_extend_300() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg, VisionConfig())
+
+    # 509px (<520) ungrounds immediately on liftoff so frame+1 sees negative upward vy instead of 0.0
+    assert tracker.update(1.000, _perc(feet_y=562.0, has_ground=True)).grounded is True
+    ts_lift = tracker.update(1.024, _perc(feet_y=509.0, has_ground=True))
+    assert ts_lift.grounded is False
+    ts_climb = tracker.update(1.049, _perc(feet_y=478.0, has_ground=True))
+    assert ts_climb.vy_px_s < -1000.0
+
+    # allow_ray_extend fires past hi_ch (~290) at dist=309 when eff_vy >= 300, staying blocked at eff_vy < 300
+    ch_ext = Chandelier(bbox=BBox(680, 252, 826, 320), anchor_x=753.0, anchor_y=320.0, dist_px=309.0)
+    policy = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    policy._state = "AIRBORNE"
+    policy._jump_release_t = 0.50
+    d_slow = policy.step(
+        TrackedState(
+            t=1.000,
+            perception=_perc(feet_y=432.0, has_ground=False, cliffs=(CliffSegment(400, 820),), chandeliers=(ch_ext,)),
+            vx_px_s=716.0,
+            eff_feet_y=432.0,
+            vy_px_s=180.0,
+            grounded=False,
+            valid_chandeliers=(ch_ext,),
+        )
+    )
+    assert d_slow.desired_space_down is False
+
+    d_fall = policy.step(
+        TrackedState(
+            t=1.025,
+            perception=_perc(feet_y=432.0, has_ground=False, cliffs=(CliffSegment(400, 820),), chandeliers=(ch_ext,)),
+            vx_px_s=716.0,
+            eff_feet_y=432.0,
+            vy_px_s=285.0,
+            grounded=False,
+            valid_chandeliers=(ch_ext,),
+        )
+    )
+    assert d_fall.state == "GRAPPLING" and d_fall.reason == "grapple_chandelier"

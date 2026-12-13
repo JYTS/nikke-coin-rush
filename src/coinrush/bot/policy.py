@@ -316,7 +316,7 @@ class BotPolicy:
                         or (not p.has_ground_under_player and ts.eff_feet_y >= 450.0)
                     )
                     allow_ray_extend = (
-                        eff_vy >= 340.0
+                        eff_vy >= 300.0
                         and (ts.t - self._jump_release_t) >= 0.14
                     )
                     emergency_hi = min(hi_ch, 325.0 + eff_hi_jitter)
