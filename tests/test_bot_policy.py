@@ -633,3 +633,8 @@ def test_tracker_airborne_ballistic_dropout_vs_grounded_flat_hold() -> None:
     ts_l2 = tracker.update(3.12, _perc(feet_y=None, detected=False, has_ground=True))  # streak 2 -> grounded=True
     assert ts_l2.grounded is True
     assert ts_l2.vy_px_s == pytest.approx(0.0)
+    assert ts_l2.eff_feet_y is not None and ts_l2.eff_feet_y >= cfg.grounded_y_min
+    ts_l3 = tracker.update(3.15, _perc(feet_y=None, detected=False, has_ground=True))  # 3rd occluded frame stays grounded
+    assert ts_l3.grounded is True
+    assert ts_l3.vy_px_s == pytest.approx(0.0)
+    assert ts_l3.eff_feet_y == pytest.approx(ts_l2.eff_feet_y)

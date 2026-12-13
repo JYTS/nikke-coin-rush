@@ -67,6 +67,7 @@ class PerceptionTracker:
         self._prev_valid_ch_x1s: list[int] = []
         self._last_feet_y: float | None = None
         self._last_feet_t: float | None = None
+        self._last_eff_feet_y: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
         self._was_grounded = False
@@ -169,7 +170,9 @@ class PerceptionTracker:
                 and clamped_y >= float(vcfg.floor_surface_y - 25)
             ):
                 is_outlier = True
-                eff_feet_y: float | None = self._last_feet_y
+                eff_feet_y: float | None = (
+                    self._last_eff_feet_y if self._last_eff_feet_y is not None else self._last_feet_y
+                )
             else:
                 eff_feet_y = clamped_y
                 self._last_feet_y = eff_feet_y
@@ -180,7 +183,9 @@ class PerceptionTracker:
             and 0.0 <= (t - self._last_feet_t) <= self._MAX_BRIDGE_S
         ):
             if self._was_grounded and perception.has_ground_under_player:
-                eff_feet_y = self._last_feet_y
+                eff_feet_y = (
+                    self._last_eff_feet_y if self._last_eff_feet_y is not None else self._last_feet_y
+                )
             else:
                 dt_miss = t - self._last_feet_t
                 pred_y, pred_vy = predict_ballistic_y(
@@ -194,6 +199,7 @@ class PerceptionTracker:
                 bridged_vy = max(-1500.0, min(cfg.max_fall_vy_px_s, pred_vy))
         else:
             eff_feet_y = None
+        self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
 
         raw_grounded = bool(
