@@ -1116,3 +1116,26 @@ def test_policy_idle_survives_509px_running_jitter_and_urgent_cliff_edge_covers_
         )
     )
     assert d_urg.state == "JUMP_TAP" and d_urg.reason == "jump_cliff"
+
+
+def test_tracker_defers_single_frame_upward_vy_wobble_during_fast_fall() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    tr = PerceptionTracker(cfg, VisionConfig())
+
+    # Establish fast downward fall (vy >= 800)
+    tr.update(1.000, _perc(feet_y=320.0, has_ground=False))
+    ts1 = tr.update(1.025, _perc(feet_y=350.0, has_ground=False))
+    assert ts1.vy_px_s >= 800.0
+
+    # Single-frame upward somersault wobble (350 -> 338) must NOT flip vy negative
+    ts_wobble = tr.update(1.050, _perc(feet_y=338.0, has_ground=False))
+    assert ts_wobble.vy_px_s >= 400.0
+
+    # Resuming fall clears pending flag and tracks downward speed
+    ts_fall = tr.update(1.075, _perc(feet_y=375.0, has_ground=False))
+    assert ts_fall.vy_px_s >= 800.0
+
+    # Two consecutive upward frames (real grapple swing-up) DO flip vy negative on frame 2
+    tr.update(1.100, _perc(feet_y=360.0, has_ground=False))
+    ts_swing = tr.update(1.125, _perc(feet_y=335.0, has_ground=False))
+    assert ts_swing.vy_px_s < 0.0

@@ -74,6 +74,7 @@ class PerceptionTracker:
         self._ground_streak = 0
         self._floor_band_streak = 0
         self._vy_ema = 0.0
+        self._vy_rev_pending = False
         self._outlier_rejected_prev = False
 
     def update(self, t: float, perception: FramePerception) -> TrackedState:
@@ -241,6 +242,7 @@ class PerceptionTracker:
         # 3. EMA-smoothed vy_px_s (skip outlier frames; reset on grounded or dropout expiry)
         if grounded or eff_feet_y is None:
             self._vy_ema = 0.0
+            self._vy_rev_pending = False
             self._last_raw_airborne_y = None
             self._last_raw_airborne_t = None
             vy_px_s = 0.0
@@ -258,7 +260,13 @@ class PerceptionTracker:
             ):
                 vy_raw = (vy_sample_y - self._last_raw_airborne_y) / (t - self._last_raw_airborne_t)
                 vy_raw = max(-1500.0, min(1500.0, vy_raw))
-                self._vy_ema = vy_raw if self._vy_ema == 0.0 else (0.78 * vy_raw + 0.22 * self._vy_ema)
+                if self._vy_ema >= 400.0 and vy_raw < 0.0 and not self._vy_rev_pending:
+                    # Single-frame upward bbox wobble during fast fall: defer reversal 1 frame
+                    self._vy_rev_pending = True
+                    self._vy_ema = max(400.0, self._vy_ema * 0.85)
+                else:
+                    self._vy_rev_pending = False
+                    self._vy_ema = vy_raw if self._vy_ema == 0.0 else (0.78 * vy_raw + 0.22 * self._vy_ema)
                 self._vy_ema = max(-1500.0, min(1500.0, self._vy_ema))
             self._last_raw_airborne_y = vy_sample_y
             self._last_raw_airborne_t = t
