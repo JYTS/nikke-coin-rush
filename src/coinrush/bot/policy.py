@@ -8,13 +8,14 @@ from dataclasses import dataclass
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
+from coinrush.scoring import total_score
 from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState
 
 
 # Nominal ground impulse from the closed-loop model. Both interception and
 # readiness use the same arc, with extra observation frames reserved for safety.
 _GROUND_JUMP_VY_PX_S = -1080.0
-_COIN_SCORE = {"gold_coin": 50, "silver_coin": 5}
+_COIN_SCORE = {"gold_coin": total_score(0, 1, 0), "silver_coin": total_score(0, 0, 1)}
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -72,6 +73,7 @@ class ActionDecision:
     desired_space_down: bool
     state: str
     reason: str
+    pickup_target: Collectible | None = None  # Unique direct blueprint or chocolate attempt.
 
 
 class BotPolicy:
@@ -218,7 +220,7 @@ class BotPolicy:
 
     def _pickup_jump(
         self, ts: TrackedState, dt: float, obs_trigger: float, cliff_trigger: float
-    ) -> str | None:
+    ) -> tuple[str | None, Collectible | None]:
         cfg = self._cfg
         p = ts.perception
         feet_y = ts.eff_feet_y
@@ -227,7 +229,7 @@ class BotPolicy:
             not ts.grounded or not p.has_ground_under_player or feet_y is None
             or not p.player.detected or not p.collectibles or since_land < 0.08
         ):
-            return None
+            return None, None
 
         apex_s, flight_s = self._tap_arc_times()
         # Keep the normal hazard approach clear until landing can be confirmed
@@ -237,6 +239,8 @@ class BotPolicy:
             ts, ready_s, obs_trigger, cliff_trigger, cfg.pickup_clear_ahead_px
         ):
             pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
+            vital_target: Collectible | None = None
+            has_support_target = False
             for item in p.collectibles:
                 is_vital = item.kind in ("chocolate", "blueprint")
                 is_support = since_land >= 0.22 and item.kind in ("shield", "magnet")
@@ -246,8 +250,16 @@ class BotPolicy:
                     and cfg.pickup_min_px <= item.bbox.cx - self._ref_x <= pickup_max
                 ):
                     in_air, on_ground = self._pickup_contacts(item, feet_y, ts.vx_px_s, apex_s, flight_s)
-                    if in_air and not on_ground:
-                        return "jump_pickup"
+                    if not in_air or on_ground:
+                        continue
+                    if is_vital:
+                        if vital_target is not None:
+                            return "jump_pickup", None
+                        vital_target = item
+                    else:
+                        has_support_target = True
+            if vital_target is not None or has_support_target:
+                return "jump_pickup", vital_target
 
         if (
             cfg.jump_for_safe_coins and since_land >= 0.22
@@ -255,8 +267,8 @@ class BotPolicy:
             and self._pickup_clear(ts, ready_s, obs_trigger, cliff_trigger, cfg.coin_jump_clear_ahead_px)
             and self._tap_coin_gain(ts, feet_y, apex_s, flight_s) >= _COIN_SCORE["gold_coin"]
         ):
-            return "jump_safe_coins"
-        return None
+            return "jump_safe_coins", None
+        return None, None
 
     def _rush_coin_jump(self, ts: TrackedState) -> bool:
         feet_y = ts.eff_feet_y
@@ -582,6 +594,7 @@ class BotPolicy:
             post_land_ok = (ts.t - self._last_land_t) >= 0.22
             rush_post_land_ok = (ts.t - self._last_land_t) >= 0.10
             reason: str | None = None
+            pickup_target: Collectible | None = None
             if p.is_rush:
                 if self._experimental_rush_routing and self._rush_coin_jump(ts):
                     reason = "jump_rush_coins"
@@ -646,13 +659,13 @@ class BotPolicy:
                 reason = "jump_for_chandelier"
 
             if reason is None and not p.is_rush:
-                reason = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
+                reason, pickup_target = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
 
             if reason is not None:
                 tap_dur = self._sample_tap_duration()
                 self._state = "JUMP_TAP"
                 self._last_jump_start_t = ts.t
                 self._tap_release_t = ts.t + tap_dur
-                return ActionDecision(True, "JUMP_TAP", reason)
+                return ActionDecision(True, "JUMP_TAP", reason, pickup_target=pickup_target)
 
         return ActionDecision(False, self._state, "hold_none")

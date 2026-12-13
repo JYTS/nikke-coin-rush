@@ -71,7 +71,16 @@ class PickupStats:
         self._frame_signature = None
         self._last_t = None
 
-    def observe(self, t: float, ts: TrackedState, reason: str, pressed: bool, canvas: np.ndarray) -> None:
+    def observe(
+        self,
+        t: float,
+        ts: TrackedState,
+        reason: str,
+        pressed: bool,
+        canvas: np.ndarray,
+        *,
+        pickup_target: Collectible | None = None,
+    ) -> None:
         p = ts.perception
         if p.state != GameState.PLAYING:
             self.interrupt(p.state.value)
@@ -111,10 +120,11 @@ class PickupStats:
             return
 
         self._resolve_blueprint("mode_change")
-        self._observe_items(t, ts, reason, pressed)
+        attempted_pickup = pickup_target if pressed and reason == "jump_pickup" else None
+        self._observe_items(t, ts, attempted_pickup)
         self._last_hp = p.hp_ratio
 
-    def _observe_items(self, t: float, ts: TrackedState, reason: str, pressed: bool) -> None:
+    def _observe_items(self, t: float, ts: TrackedState, attempted_pickup: Collectible | None) -> None:
         p = ts.perception
         player = p.player.bbox if p.player.detected else None
         detections: list[Collectible] = []
@@ -149,7 +159,7 @@ class PickupStats:
                 matched[j] = old_tracks[i]
                 used.add(i)
 
-        direct_targets = []
+        attempt_targets = []
         contacts = []
         for j, item in enumerate(detections):
             track = matched.get(j)
@@ -163,10 +173,9 @@ class PickupStats:
             track.missing = False
             track.heal_frames = 0
             self._tracks.append(track)
-            direct = self._direct_window(ts, item.bbox)
-            track.reachable |= direct or self._high_window(ts, item.bbox)
-            if direct:
-                direct_targets.append(track)
+            track.reachable |= self._direct_window(ts, item.bbox) or self._high_window(ts, item.bbox)
+            if item == attempted_pickup:
+                attempt_targets.append(track)
             if player is not None:
                 track.ahead |= item.bbox.x1 > player.x2
                 track.passed |= track.ahead and item.bbox.x2 < player.x1 - 8
@@ -185,8 +194,9 @@ class PickupStats:
                 ):
                     track.competing = other.competing = True
 
-        if pressed and reason == "jump_pickup" and len(direct_targets) == 1:
-            target = direct_targets[0]
+        if len(attempt_targets) == 1:
+            target = attempt_targets[0]
+            target.reachable = True
             if target.attempt_t is None:
                 target.attempt_t = t
 

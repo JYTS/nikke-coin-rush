@@ -1,11 +1,13 @@
 import pytest
 
 from coinrush.bot import BotConfig, BotPolicy
+from coinrush.bot.pickup_stats import PickupStats
 from coinrush.sim.physics import NoiseProfile, SimCliff, SimCollectible, WorldConfig
 from coinrush.sim.scenarios import ScenarioTrack
 from coinrush.sim.scoring import simulate_scoring_episode
 from coinrush.vision.types import BBox, Chandelier, Collectible
 from tests.test_bot_policy import _perc, _ts
+from tests.test_pickup_stats import _frame
 
 
 def test_pickup_jump_uses_speed_and_projected_collectible_overlap() -> None:
@@ -21,6 +23,38 @@ def test_pickup_jump_uses_speed_and_projected_collectible_overlap() -> None:
     ledge = _perc(next_cliff_dist_px=460.0, collectibles=(chocolate,))
     assert BotPolicy(cfg).step(_ts(1.0, ledge, vx=560.0)).reason == "jump_pickup"
     assert BotPolicy(cfg).step(_ts(1.0, ledge, vx=850.0)).reason == "hold_none"
+
+
+@pytest.mark.parametrize("competing", (False, True))
+def test_pickup_attempt_tracks_the_unique_ballistic_target(competing: bool) -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    policy = BotPolicy(cfg)
+    stats = PickupStats(cfg, ref_x=445)
+    blueprint = Collectible(kind="blueprint", bbox=BBox(555, 320, 590, 344))
+    # This chocolate is inside the old window but the tap cannot rise in time.
+    chocolate = Collectible(kind="chocolate", bbox=BBox(502, 346, 520, 360))
+    if competing:
+        chocolate = Collectible(kind="chocolate", bbox=BBox(525, 415, 550, 437))
+    frame = _perc(collectibles=(chocolate, blueprint))
+    takeoff = _ts(1.0, frame, vx=560.0)
+    decision = policy.step(takeoff)
+    assert decision.reason == "jump_pickup"
+    assert decision.pickup_target == (None if competing else blueprint)
+
+    stats.observe(
+        1.0, takeoff, decision.reason, pressed=True, canvas=_frame(0), pickup_target=decision.pickup_target,
+    )
+    advanced = tuple(
+        Collectible(item.kind, BBox(item.bbox.x1 - 22, item.bbox.y1, item.bbox.x2 - 22, item.bbox.y2))
+        for item in frame.collectibles
+    )
+    stats.observe(1.04, _ts(1.04, _perc(collectibles=advanced), vx=560.0), "", False, _frame(1))
+    stats.interrupt("stopped")
+    items = stats.summary(None)["items"]
+    assert items["blueprint"]["visible"] == items["chocolate"]["visible"] == 1
+    assert items["blueprint"]["attempted"] == int(not competing)
+    assert items["chocolate"]["attempted"] == 0
+    assert items["blueprint"]["confirmed"] == items["chocolate"]["confirmed"] == 0
 
 
 def test_normal_coin_jump_uses_net_settlement_value() -> None:

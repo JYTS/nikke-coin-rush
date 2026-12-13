@@ -33,13 +33,13 @@ def _item(x: int, y: int, kind: str = "chocolate") -> Collectible:
 def _observe(
     stats: PickupStats, index: int, *items: Collectible, hp: float = 0.5, rush: bool = False,
     transition: bool = False, pressed: bool = False, reason: str = "", frame: np.ndarray | None = None,
-    timestamp: float | None = None,
+    timestamp: float | None = None, pickup_target: Collectible | None = None,
 ) -> None:
     t = index * 0.04 if timestamp is None else timestamp
     player = PlayerState(True, BBox(430, 421, 464, 490), 490, True, False)
     perc = FramePerception(GameState.PLAYING, hp, player, True, (), None, (), (), items, 0, rush, transition)
     ts = TrackedState(t, perc, 550, 490, 0, True, ())
-    stats.observe(t, ts, reason, pressed, _frame(index) if frame is None else frame)
+    stats.observe(t, ts, reason, pressed, _frame(index) if frame is None else frame, pickup_target=pickup_target)
 
 
 def _new_stats() -> PickupStats:
@@ -56,7 +56,8 @@ def _one_chocolate(stats: PickupStats) -> dict:
 @pytest.mark.parametrize(("hp_after", "outcome"), [(0.50, "possible"), (0.57, "confirmed")])
 def test_pickup_deduplicates_and_requires_sustained_hp_for_confirmation(hp_after, outcome):
     s = _new_stats()
-    _observe(s, 0, _item(530, 450), pressed=True, reason="jump_pickup")
+    target = _item(530, 450)
+    _observe(s, 0, target, pressed=True, reason="jump_pickup", pickup_target=target)
     _observe(s, 1, _item(508, 450))
     _observe(s, 2)  # Occlusion, then the same trajectory reappears.
     _observe(s, 3, _item(464, 450))
@@ -88,7 +89,8 @@ def test_visible_pass_proves_a_miss_but_lost_before_contact_is_unknown():
 
     s = _new_stats()
     _observe(s, 0, _item(530, 355))
-    _observe(s, 1, _item(508, 355), reason="jump_pickup")  # The request was never sent.
+    target = _item(508, 355)
+    _observe(s, 1, target, reason="jump_pickup", pickup_target=target)  # The request was never sent.
     _observe(s, 2, timestamp=0.4, hp=0.95)
     item = _one_chocolate(s)
     assert item["outcome"] == "unknown" and item["reason"] == "frame_gap"
