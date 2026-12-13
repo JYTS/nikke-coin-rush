@@ -64,8 +64,13 @@ class ScriptedGame:
         low_hp = _jump_frame()
         low_hp[81:95, 493:784] = 0
         _draw_hud(low_hp, hp_frac=0.436)
+        rush_a = fresh_play.copy()
+        cv2.rectangle(rush_a, (442, 61), (483, 106), (225, 255, 0), -1)
+        rush_b = rush_a.copy()
+        rush_b[264, 800] = (200, 200, 200)
         self.frames = {
             "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
+            "rush_a": rush_a, "rush_b": rush_b,
             "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
             "unready": _settle_unready_frame(), "missing": None, "loading": _blank_frame() * 0,
         }
@@ -225,6 +230,34 @@ def test_interrupted_game_resumes_only_current_round(run_batch, interruption, ca
     assert keys.events == [(0x39, up) for up in (False, True, False, True)]
     assert len(saved) == 1 and saved[0]["start_observed"] is False
     assert "已完成 1/2 局" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("interruption", "reason"), [
+    (Step("playing", advance=0.6, keys=(_F8,)), "paused"),
+    (Step("playing", advance=0.6, foreground=False), "focus_lost"),
+    (Step("missing", advance=0.6), "capture_failed"),
+    (Step("paused", advance=0.6), "paused"),
+])
+def test_interrupted_batch_breaks_timing_and_rush_evidence(run_batch, interruption, reason):
+    _, _, _, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"),
+        Step("fresh", advance=0.016), Step("rush_a", advance=0.016), Step("rush_b", advance=0.016),
+        interruption,
+        Step("rush_a", advance=0.6, keys=(_F8,) if interruption.keys else ()),
+        Step("rush_b", advance=0.016),
+        Step("playing", advance=0.016), Step("fresh", advance=0.016), Step(), Step(),
+    ], save_logs=True)
+
+    assert len(saved) == 1
+    stats = saved[0]
+    assert stats["frame_timing"]["slow_frame_count"] == 0
+    assert stats["frame_timing"]["frame_interval_ms"]["count"] == 6
+    rush = stats["pickup_evidence"]["rush"]
+    assert rush["observed_entry_count"] == 1
+    first, resumed = rush["rounds"]
+    assert first["end_s"] is None and first["interrupted_by"] == reason
+    assert resumed["start_s"] is None and resumed["end_s"] is not None
+    assert first["delta"] is None and resumed["delta"] is None
 
 
 def test_lost_countdown_is_not_reused_on_return_to_playing(run_batch):

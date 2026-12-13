@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from statistics import median
 from typing import Sequence
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -25,7 +26,9 @@ from coinrush.bot.policy import ActionDecision, _overlaps_rel
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.settlement import (
+    OcrCandidates,
     SettlementResult,
+    assess_ocr_candidates,
     assess_stored_values,
     parse_ocr_lines,
     read_settlement,
@@ -262,6 +265,12 @@ def _settlement_data(settlement: SettlementResult) -> dict:
     raw = settlement.raw_values if settlement.raw_values is not None else tuple(values.values())
     return {
         **values,
+        "gold_coins": settlement.gold_coins,
+        "silver_coins": settlement.silver_coins,
+        "ocr_candidates": (
+            {field: list(candidates) for field, candidates in zip(_SCORE_FIELDS, settlement.ocr_candidates)}
+            if settlement.ocr_candidates is not None else None
+        ),
         "raw_values": dict(zip(_SCORE_FIELDS, raw)),
         "raw_lines": list(settlement.raw_lines),
         "confidence": settlement.confidence,
@@ -306,6 +315,24 @@ def _csv_only_meta(out_root: Path, timestamp: str) -> Path:
 
 def _write_meta(path: Path, meta: dict) -> None:
     path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def save_pickup_observation(out_root: Path, reason: str, evidence: dict) -> None:
+    """Persist an abandoned observation without adding a row to the score report."""
+    directory = out_root / "run-observations"
+    directory.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    path = directory / f"{now:%Y%m%dT%H%M%S%f}-{uuid4().hex}.json"
+    pending = path.with_suffix(".tmp")
+    try:
+        _write_meta(pending, {
+            "timestamp": now.isoformat(),
+            "ended_by": reason,
+            "run_stats": {"pickup_evidence": evidence},
+        })
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def save_run_artifacts(
@@ -474,6 +501,17 @@ def _read_meta(path: Path | None) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
+def _stored_ocr_candidates(data: object) -> OcrCandidates | None:
+    if not isinstance(data, dict):
+        return None
+    fields = tuple(data.get(field) for field in _SCORE_FIELDS)
+    if not all(isinstance(options, list) and all(type(n) is int and n >= 0 for n in options)
+               for options in fields):
+        return None
+    distances, coins, scores = fields
+    return tuple(distances), tuple(coins), tuple(scores)
+
+
 def _trace_timing(run_dir: Path, stats: dict) -> dict | None:
     config = stats.get("config_snapshot")
     bot = config.get("bot") if isinstance(config, dict) else None
@@ -507,7 +545,35 @@ def _trace_timing(run_dir: Path, stats: dict) -> dict | None:
     }
 
 
-def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None) -> dict:
+def _pickup_evidence(meta: dict, stats: dict) -> dict:
+    evidence = stats.get("pickup_evidence")
+    if isinstance(evidence, dict):
+        return evidence
+    events = meta.get("events")
+    starts = {
+        t for event in events if isinstance(event, dict) and event.get("kind") == "rush_entry"
+        and (t := _nonnegative_number(event.get("run_t"))) is not None
+    } if isinstance(events, list) else set()
+    return {
+        "source": "historical_rush_entry" if starts else "unavailable",
+        "items": None,
+        "tracks": None,
+        "rush": {
+            "reported_entry_count": _opt_int(stats.get("rush_entries")),
+            "observed_entry_count": len(starts) if starts else None,
+            "omitted_rounds": None,
+            "rounds": [
+                {"start_s": t, "end_s": None, "duration_s": None, "delta": None,
+                 "unknown_reason": "historical_entry_only"}
+                for t in sorted(starts)
+            ],
+        },
+    }
+
+
+def _review_row(
+    out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None, *, include_pickups: bool = False,
+) -> dict:
     directory = (row.get("run_dir") or "").strip()
     timestamp = (row.get("timestamp") or "").strip()
     run_dir = out_root / directory if directory else None
@@ -526,28 +592,43 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
     csv_raw = {field: row.get(field) for field in _SCORE_FIELDS}
     csv_values = {field: _opt_int(value) for field, value in csv_raw.items()}
     saved_values = tuple(_opt_int(saved.get(field)) for field in _SCORE_FIELDS)
-    raw_values = saved.get("raw_values")
-    confidence = saved.get("confidence")
-    saved_reasons = saved.get("review_reasons")
-    has_quality = (
-        isinstance(raw_values, dict)
-        and isinstance(saved_reasons, list)
-        and confidence in ("consistent", "review", "missing")
-        and (confidence != "consistent" or all(value is not None for value in saved_values))
+    raw_data = saved.get("raw_values")
+    stored_raw = (
+        tuple(_opt_int(raw_data.get(field)) for field in _SCORE_FIELDS)
+        if isinstance(raw_data, dict) else None
     )
-    if has_quality:
-        recorded = SettlementResult(
-            *saved_values, lines, tuple(_opt_int(raw_values.get(field)) for field in _SCORE_FIELDS),
-            confidence, tuple(reason for reason in saved_reasons if isinstance(reason, str)),
-        )
+    saved_reasons = saved.get("review_reasons")
+    field_issues = [
+        reason for reason in saved_reasons
+        if reason in ("ambiguous_field_rows", "conflicting_ocr_row", "missing_ocr_evidence")
+    ] if isinstance(saved_reasons, list) else []
+    candidates = _stored_ocr_candidates(saved.get("ocr_candidates"))
+    if candidates is not None:
+        recorded = assess_ocr_candidates(candidates, lines, field_issues)
         source = "recorded_ocr"
     elif lines:
         recorded = parse_ocr_lines(lines)
         source = "historical_ocr_text"
+        if stored_raw is not None:
+            # Older metadata can retain row identities that the text alone lost.
+            # Reuse those readings, but keep the review flag when row evidence is ambiguous.
+            if "ambiguous_field_rows" in recorded.review_reasons:
+                field_issues.append("ambiguous_field_rows")
+                candidates = tuple((value,) if value is not None else () for value in stored_raw)
+            else:
+                if any(value is not None and value not in options
+                       for value, options in zip(stored_raw, recorded.ocr_candidates)):
+                    field_issues.append("missing_ocr_evidence")
+                candidates = tuple(
+                    ((value,) if value is not None else ()) + options
+                    for value, options in zip(stored_raw, recorded.ocr_candidates)
+                )
+            recorded = assess_ocr_candidates(candidates, lines, field_issues)
+            source = "recorded_ocr"
     else:
         values = tuple(
             value if value is not None else csv_values[field]
-            for field, value in zip(_SCORE_FIELDS, saved_values)
+            for field, value in zip(_SCORE_FIELDS, stored_raw if stored_raw is not None else saved_values)
         )
         recorded = assess_stored_values(*values)
         source = "historical_values"
@@ -581,6 +662,8 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
         "csv_raw": csv_raw,
         "csv_values": csv_values,
         "stored_values": dict(zip(_SCORE_FIELDS, saved_values)),
+        "stored_raw_values": dict(zip(_SCORE_FIELDS, stored_raw)) if stored_raw is not None else None,
+        "stored_confidence": saved.get("confidence"),
         "recorded": _settlement_data(recorded),
         "selected": _settlement_data(selected),
         "selected_source": source,
@@ -593,6 +676,7 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
         "grapple_whiffs": _opt_int(stats.get("grapple_whiffs")),
         "rush_entries": _opt_int(stats.get("rush_entries")),
         "frame_timing": frame_timing,
+        **({"pickup_evidence": _pickup_evidence(meta, stats)} if include_pickups else {}),
     }
 
 
@@ -606,6 +690,7 @@ def summarize_runs(
     *,
     first_n: int | None = None,
     recheck_ocr: bool = False,
+    include_pickups: bool = False,
 ) -> dict:
     """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
     out_root = Path(out_root)
@@ -631,15 +716,35 @@ def summarize_runs(
         rows = rows[-last_n:]
     if first_n is not None:
         rows = rows[:first_n]
+    extras = {}
+    if include_pickups:
+        observations = []
+        for path in sorted((out_root / "run-observations").glob("*.json")):
+            meta = _read_meta(path)
+            stats = meta.get("run_stats")
+            if isinstance(stats, dict) and isinstance(stats.get("pickup_evidence"), dict):
+                observations.append({
+                    "timestamp": meta.get("timestamp"), "ended_by": meta.get("ended_by"),
+                    "pickup_evidence": stats["pickup_evidence"],
+                })
+        if last_n is not None and last_n > 0:
+            observations = observations[-last_n:]
+        if first_n is not None:
+            observations = observations[:first_n]
+        extras["unfinished_pickup_observations"] = observations
     if not rows:
-        return {"count": 0, "records": []}
+        return {"count": 0, "records": [], **extras}
 
-    records = [_review_row(out_root, row, recheck_ocr, meta) for row, meta in rows]
+    records = [
+        _review_row(out_root, row, recheck_ocr, meta, include_pickups=include_pickups)
+        for row, meta in rows
+    ]
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
     ranked = [r["selected"] for r in complete if r["selected"]["confidence"] == "consistent"]
     dists = [r["distance_m"] for r in ranked]
     coins = [r["coin_point"] for r in ranked]
     scores = [r["total_score"] for r in ranked]
+    coin_splits = [r for r in ranked if r["gold_coins"] is not None and r["silver_coins"] is not None]
 
     death_causes: dict[str, int] = {}
     for record in complete:
@@ -664,6 +769,9 @@ def summarize_runs(
         "max_distance_m": max(dists, default=None),
         "min_distance_m": min(dists, default=None),
         "avg_coin_point": _mean(coins),
+        "coin_breakdown_count": len(coin_splits),
+        "avg_gold_coins": _mean([r["gold_coins"] for r in coin_splits]),
+        "avg_silver_coins": _mean([r["silver_coins"] for r in coin_splits]),
         "scores_count": len(scores),
         "avg_total_score": _mean(scores),
         "median_total_score": median(scores) if scores else None,
@@ -686,4 +794,5 @@ def summarize_runs(
         "total_rush_entries": sum(rush),
         "avg_rush_entries": _mean(rush),
         "records": records,
+        **extras,
     }
