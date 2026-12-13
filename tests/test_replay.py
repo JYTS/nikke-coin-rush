@@ -106,6 +106,7 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
         "bot-eval",
         "run",
         "run-report",
+        "fault-eval",
         "sim-eval",
         "sim-tune",
     }
