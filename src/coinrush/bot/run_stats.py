@@ -1,0 +1,282 @@
+"""Per-round gameplay statistics and bounded event clips."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+
+from coinrush.bot.config import BotConfig
+from coinrush.bot.flight_log import FlightRecorder, RecordedEvent, TraceEntry
+from coinrush.bot.frame_timing import RunTiming
+from coinrush.bot.pickup_stats import PickupStats
+from coinrush.bot.policy import ActionDecision
+from coinrush.bot.tracker import TrackedState
+from coinrush.vision.config import VisionConfig
+from coinrush.vision.types import FramePerception
+
+_EVENT_CLIP_FRAMES = 60
+_EVENT_POST_FRAMES = 15
+_MAX_GAME_OVER_PENDING_FRAMES = 6
+
+
+@dataclass
+class _PendingEvent:
+    kind: str
+    run_t: float
+    detail: dict
+    frames_left: int = _EVENT_POST_FRAMES
+
+    def with_clip(self, tail: list[TraceEntry]) -> RecordedEvent:
+        return RecordedEvent(self.kind, self.run_t, self.detail, list(tail))
+
+
+class RunStats:
+    """Own one round's observations until the runner submits or discards it."""
+
+    def __init__(self, bot: BotConfig, vision: VisionConfig) -> None:
+        self._playfield = slice(vision.playfield_x1, vision.playfield_x2)
+        save_enabled = bot.save_run_logs or bot.save_death_clip
+        self.timing = RunTiming(bot.target_fps) if save_enabled else None
+        self.pickups = PickupStats(bot, vision.ref_player_x) if save_enabled else None
+        self._trace = FlightRecorder(round(bot.clip_seconds * bot.target_fps)) if save_enabled else None
+        self._event_limit = bot.max_events_per_run if bot.save_death_clip and bot.save_event_clips else 0
+        self._events: list[RecordedEvent] = []
+        self._pending: list[_PendingEvent] = []
+
+        self._start_t: float | None = None
+        self.start_observed: bool | None = None
+        self._last_playing_t: float | None = None
+        self.frames = 0
+        self._terminal_frames = 0
+        self._grab_ms = 0.0
+        self._infer_ms = 0.0
+        self._max_vx = bot.default_vx_px_s
+
+        self._jumps = 0
+        self._grapples = 0
+        self._previous_action = "IDLE"
+        self._grapple_started_at: float | None = None
+        self._whiff_consecutive = 0
+        self._grapple_whiffs = 0
+        self._last_whiff_t = float("-inf")
+
+        self._hp_window: deque[tuple[float, float]] = deque()
+        self._damage_consecutive = 0
+        self._damage_hits = 0
+        self._last_damage_t = float("-inf")
+        self._last_non_normal_t = float("-inf")
+
+        self._was_in_rush = False
+        self._rush_entries = 0
+        self._last_rush_entry_t = float("-inf")
+
+    @property
+    def active(self) -> bool:
+        return self._start_t is not None
+
+    def start(self, t: float, observed: bool | None) -> None:
+        self._start_t = t
+        self.start_observed = observed
+
+    def break_observation(self, reason: str) -> None:
+        if self.timing is not None:
+            self.timing.intervals.break_sequence()
+        if self.pickups is not None:
+            self.pickups.interrupt(reason)
+
+    def observe_playing(
+        self,
+        canvas: np.ndarray,
+        tracked: TrackedState,
+        decision: ActionDecision,
+        *,
+        grab_ms: float,
+        space_down: bool,
+        space_pressed: bool,
+        input_interrupted: bool,
+    ) -> None:
+        t = tracked.t
+        perc = tracked.perception
+        assert self._start_t is not None, "Start the round before recording gameplay"
+        elapsed = t - self._start_t
+        self._last_playing_t = t
+        self.frames += 1
+        self._grab_ms += grab_ms
+        self._infer_ms += perc.infer_ms
+        self._max_vx = max(self._max_vx, tracked.vx_px_s)
+        if not perc.is_transition:
+            self._terminal_frames = 0
+
+        self._append_trace(canvas, tracked, decision, grab_ms, space_down)
+        if self.pickups is not None and not input_interrupted:
+            self.pickups.observe(
+                elapsed, tracked, decision.reason, space_pressed, canvas, pickup_target=decision.pickup_target,
+            )
+
+        self._observe_damage(t, elapsed, perc)
+        self._observe_action(t, elapsed, tracked, decision)
+        self._observe_rush(t, elapsed, perc)
+        self._advance_event_clips()
+
+    def observe_game_over(
+        self, canvas: np.ndarray, tracked: TrackedState, decision: ActionDecision, grab_ms: float, space_down: bool,
+    ) -> None:
+        self._previous_action = "IDLE"
+        self._grapple_started_at = None
+        self._whiff_consecutive = 0
+        self._reset_damage_window(tracked.t)
+        if self._trace is not None and self._terminal_frames < _MAX_GAME_OVER_PENDING_FRAMES:
+            self._terminal_frames += 1
+            self._append_trace(canvas, tracked, decision, grab_ms, space_down)
+
+    def _append_trace(
+        self, canvas: np.ndarray, tracked: TrackedState, decision: ActionDecision, grab_ms: float, space_down: bool,
+    ) -> None:
+        if self._trace is not None:
+            self._trace.append(TraceEntry(
+                t=tracked.t,
+                pf_bgr=canvas[:, self._playfield].copy(),
+                perception=tracked.perception,
+                ts=tracked,
+                decision=decision,
+                space_down=space_down,
+                grab_ms=grab_ms,
+            ))
+
+    def _reset_damage_window(self, t: float) -> None:
+        self._hp_window.clear()
+        self._damage_consecutive = 0
+        self._last_non_normal_t = t
+
+    def _observe_damage(self, t: float, elapsed: float, perc: FramePerception) -> None:
+        if perc.is_rush or perc.is_transition:
+            self._reset_damage_window(t)
+            return
+        hp = perc.hp_ratio
+        if hp is None:
+            return
+
+        while self._hp_window and t - self._hp_window[0][0] > 0.25:
+            self._hp_window.popleft()
+        baseline = max((value for _, value in self._hp_window), default=None)
+        self._hp_window.append((t, hp))
+        if t - self._last_non_normal_t < 0.5 or baseline is None or not 0.08 <= baseline - hp <= 0.45:
+            self._damage_consecutive = 0
+            return
+        self._damage_consecutive += 1
+        if self._damage_consecutive >= 2 and t - self._last_damage_t >= 1.0:
+            self._damage_hits += 1
+            self._last_damage_t = t
+            self._queue_event("damage_hit", elapsed, {
+                "hp_before": round(baseline, 4),
+                "hp_after": round(hp, 4),
+                "delta": round(baseline - hp, 4),
+            })
+            self._hp_window.clear()
+            self._damage_consecutive = 0
+
+    def _observe_action(self, t: float, elapsed: float, tracked: TrackedState, decision: ActionDecision) -> None:
+        previous_action = self._previous_action
+        previous_grapple_t = self._grapple_started_at
+        self._previous_action = decision.state
+        if decision.state == "JUMP_TAP" and previous_action != "JUMP_TAP":
+            self._jumps += 1
+        if decision.state == "GRAPPLING":
+            if previous_action != "GRAPPLING":
+                self._grapples += 1
+                self._grapple_started_at = t
+        else:
+            self._grapple_started_at = None
+
+        feet_y = tracked.eff_feet_y
+        if feet_y is None or feet_y < 520.0:
+            self._whiff_consecutive = 0
+            return
+        entered_t = self._grapple_started_at
+        if decision.state == "GRAPPLING" and entered_t is not None and t - entered_t >= 0.25:
+            self._whiff_consecutive += 1
+            if self._whiff_consecutive >= 3 and t - self._last_whiff_t >= 1.2:
+                self._record_whiff(t, elapsed, t - entered_t, feet_y)
+        elif (
+            previous_action == "GRAPPLING"
+            and decision.reason == "grapple_release"
+            and tracked.grounded
+            and previous_grapple_t is not None
+            and t - previous_grapple_t >= 0.25
+            and self._whiff_consecutive >= 1
+            and t - self._last_whiff_t >= 1.2
+        ):
+            self._record_whiff(t, elapsed, t - previous_grapple_t, feet_y)
+        else:
+            self._whiff_consecutive = 0
+
+    def _record_whiff(self, t: float, elapsed: float, hold_s: float, feet_y: float) -> None:
+        self._grapple_whiffs += 1
+        self._last_whiff_t = t
+        self._whiff_consecutive = 0
+        self._queue_event("grapple_whiff", elapsed, {"hold_s": round(hold_s, 3), "feet_y": round(feet_y, 1)})
+
+    def _observe_rush(self, t: float, elapsed: float, perc: FramePerception) -> None:
+        if perc.is_transition:
+            return
+        if perc.is_rush and not self._was_in_rush and t - self._last_rush_entry_t >= 3.0:
+            self._rush_entries += 1
+            self._last_rush_entry_t = t
+            hp = perc.hp_ratio
+            self._queue_event("rush_entry", elapsed, {"hp_ratio": round(hp, 4) if hp is not None else None})
+        self._was_in_rush = perc.is_rush
+
+    def _queue_event(self, kind: str, elapsed: float, detail: dict) -> None:
+        if len(self._events) + len(self._pending) < self._event_limit:
+            self._pending.append(_PendingEvent(kind, elapsed, detail))
+
+    def _advance_event_clips(self) -> None:
+        if not self._pending:
+            return
+        assert self._trace is not None
+        tail: list[TraceEntry] | None = None
+        still_pending = []
+        for event in self._pending:
+            event.frames_left -= 1
+            if event.frames_left > 0:
+                still_pending.append(event)
+            else:
+                if tail is None:
+                    tail = self._trace.snapshot()[-_EVENT_CLIP_FRAMES:]
+                self._events.append(event.with_clip(tail))
+        self._pending = still_pending
+
+    def snapshot_trace(self) -> tuple[list[TraceEntry], list[RecordedEvent]]:
+        """Finish pending clips with the available tail and detach the worker's lists."""
+        if self._trace is None:
+            return [], []
+        entries = self._trace.snapshot()
+        tail = entries[-_EVENT_CLIP_FRAMES:]
+        events = list(self._events)
+        events.extend(event.with_clip(tail) for event in self._pending)
+        return entries, events
+
+    def summary(self) -> dict:
+        duration_s = (
+            max(0.0, self._last_playing_t - self._start_t)
+            if self._start_t is not None and self._last_playing_t is not None
+            else 0.0
+        )
+        stats = {
+            "duration_s": duration_s,
+            "start_observed": self.start_observed,
+            "frames": self.frames,
+            "jumps": self._jumps,
+            "grapples": self._grapples,
+            "damage_hits": self._damage_hits,
+            "grapple_whiffs": self._grapple_whiffs,
+            "rush_entries": self._rush_entries,
+            "max_vx": self._max_vx,
+            "avg_grab_ms": self._grab_ms / max(1, self.frames),
+            "avg_infer_ms": self._infer_ms / max(1, self.frames),
+        }
+        if self.timing is not None:
+            stats["frame_timing"] = self.timing.summary()
+        return stats

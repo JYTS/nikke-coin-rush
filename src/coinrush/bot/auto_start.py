@@ -13,6 +13,20 @@ def _beijing_now() -> datetime:
     return datetime.now(_BEIJING)
 
 
+COUNTDOWN_MAX_GAP_S = 0.25
+
+
+def update_countdown_evidence(
+    last_t: float | None, t: float, perc: FramePerception,
+) -> float | None:
+    """Carry countdown evidence through a short gameplay transition only."""
+    if perc.state == GameState.COUNTDOWN:
+        return t
+    if perc.state == GameState.PLAYING and last_t is not None and t - last_t <= COUNTDOWN_MAX_GAP_S:
+        return last_t
+    return None
+
+
 class AutoStartBatch:
     WAIT_S = 90.0
     ROUND_S = 300.0
@@ -26,7 +40,7 @@ class AutoStartBatch:
         self.max_runs = max_runs
         self.completed_runs = 0
         self.playing = False
-        self._saw_countdown = False
+        self._countdown_t: float | None = None
         self._continuous_launch = False
         self._fresh_play_frames = 0
         self._last_fresh_play_t: float | None = None
@@ -52,7 +66,7 @@ class AutoStartBatch:
 
     def interrupt(self, t: float) -> None:
         self._ready_since = None
-        self._saw_countdown = False
+        self._countdown_t = None
         self._continuous_launch = False
         self._fresh_play_frames = 0
         self._last_fresh_play_t = None
@@ -78,6 +92,7 @@ class AutoStartBatch:
             self._round_until = t + self.ROUND_S
             self._wait_until = t + self.WAIT_S
             self._continuous_launch = True
+            self._countdown_t = None
             self._fresh_play_frames = 0
             self._last_fresh_play_t = None
         else:
@@ -94,7 +109,7 @@ class AutoStartBatch:
             if ready:
                 self.playing = False
                 self.completed_runs += 1
-                self._saw_countdown = False
+                self._countdown_t = None
                 self._round_until = None
                 self._wait_until = t + self.WAIT_S
                 if self.completed_runs >= self.max_runs:
@@ -106,13 +121,18 @@ class AutoStartBatch:
                 self._wait_until = None
             return True
 
+        self._countdown_t = update_countdown_evidence(self._countdown_t, t, perc)
         if perc.state == GameState.COUNTDOWN:
-            self._saw_countdown = True
+            # A new countdown also ends any countdown-free confirmation streak.
+            self._fresh_play_frames = 0
+            self._last_fresh_play_t = None
             return True
-        if perc.state in (GameState.LOADING, GameState.SETTLEMENT):
-            self._saw_countdown = False
 
-        visible_play = perc.state == GameState.PLAYING and perc.player.detected and not perc.is_transition
+        normal_play = perc.state == GameState.PLAYING and not perc.is_transition
+        visible_play = normal_play and perc.player.detected
+        countdown_start = visible_play and self._countdown_t is not None
+        if normal_play:
+            self._countdown_t = None
         hp = perc.hp_ratio or 0.0
         if self._continuous_launch and visible_play and perc.player.on_ground and hp >= 0.95:
             last_t = self._last_fresh_play_t
@@ -123,7 +143,7 @@ class AutoStartBatch:
         else:
             self._fresh_play_frames = 0
             self._last_fresh_play_t = None
-        if (self._saw_countdown and visible_play and hp >= 0.80) or self._fresh_play_frames >= self._FRESH_PLAY_FRAMES:
+        if (countdown_start and hp >= 0.80) or self._fresh_play_frames >= self._FRESH_PLAY_FRAMES:
             self.playing = True
             self._wait_until = None
             return True
