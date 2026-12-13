@@ -10,6 +10,8 @@ import re
 import cv2
 import numpy as np
 
+from coinrush.scoring import coin_points
+
 
 FRAME_GAP_S = 0.20
 _BOUNDARY_GAP_S = 1.25
@@ -224,7 +226,7 @@ class RushStats:
             if min(gold, silver) < 0:
                 reason = "non_monotonic_hud"
             else:
-                delta = {"gold": gold, "silver": silver, "coin_point": 2 * gold + silver}
+                delta = {"gold": gold, "silver": silver, "coin_point": coin_points(gold, silver)}
         return {
             "start_s": start[1] if start else None,
             "end_s": end[1] if end else None,
