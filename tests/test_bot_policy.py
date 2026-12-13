@@ -452,7 +452,7 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     )
     assert d_cliff_high.desired_space_down is False
 
-    # 3. Blueprint triggers jump_pickup; >=2 elevated safe coins trigger jump_safe_coins
+    # 3. Blueprint and a positive safe gold route still trigger a tap
     policy.reset()
     bp = Collectible(kind="blueprint", bbox=BBox(530, 390, 552, 415))
     d_bp = policy.step(_ts(2.0, _perc(collectibles=(bp,)), vx=600.0))
@@ -1122,19 +1122,20 @@ def test_policy_scoring_priority_high_chandelier_and_speed_scaled_vital_pickups(
     d_golds = pol.step(_ts(2.00, _perc(chandeliers=(ch_app,), collectibles=high_golds), vx=600.0))
     assert d_golds.state == "JUMP_TAP" and d_golds.reason == "jump_for_chandelier"
 
-    # 2. Speed-scaled vital pickup (chocolate/blueprint) triggers at 175px when vx=850 and 0.10s after landing
+    # At 850 px/s the pickup is in reach, but the early hop leaves no room to
+    # land and jump again before a cliff 210 px ahead.
     pol.reset()
     pol._last_land_t = 2.90
-    choc = Collectible(kind="chocolate", bbox=BBox(600, 440, 640, 480))  # cx=620 -> dx=175
-    cliff_far = CliffSegment(655, 800)  # dx=210 (> 190 vital clear, < 240 shield clear)
-    d_choc = pol.step(_ts(3.00, _perc(cliffs=(cliff_far,), next_cliff_dist_px=210.0, collectibles=(choc,)), vx=850.0))
-    assert d_choc.state == "JUMP_TAP" and d_choc.reason == "jump_pickup"
+    choc = Collectible(kind="chocolate", bbox=BBox(600, 440, 640, 480))
+    cliff = CliffSegment(655, 800)
+    blocked = _perc(cliffs=(cliff,), next_cliff_dist_px=210.0, collectibles=(choc,))
+    assert pol.step(_ts(3.00, blocked, vx=850.0)).reason == "hold_none"
 
-    # Non-vital shield still waits for post_land_ok (0.22s) and 240px cliff clearance
-    pol.reset()
-    pol._last_land_t = 2.90
-    shield = Collectible(kind="shield", bbox=BBox(600, 440, 640, 480))
-    assert pol.step(_ts(3.00, _perc(cliffs=(cliff_far,), next_cliff_dist_px=210.0, collectibles=(shield,)), vx=850.0)).desired_space_down is False
+    # With clear runway the high-value pickup remains available after 0.08 s;
+    # a support pickup needs the longer post-landing window.
+    shield = Collectible(kind="shield", bbox=choc.bbox)
+    assert pol.step(_ts(3.01, _perc(collectibles=(shield,)), vx=850.0)).reason == "hold_none"
+    assert pol.step(_ts(3.02, _perc(collectibles=(choc,)), vx=850.0)).reason == "jump_pickup"
 
 
 def test_policy_idle_survives_509px_running_jitter_and_urgent_cliff_edge_covers_525px() -> None:

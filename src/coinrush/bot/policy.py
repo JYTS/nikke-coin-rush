@@ -8,7 +8,13 @@ from dataclasses import dataclass
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
-from coinrush.vision.types import Chandelier, FramePerception, GameState
+from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState
+
+
+# Nominal ground impulse from the closed-loop model. Both interception and
+# readiness use the same arc, with extra observation frames reserved for safety.
+_GROUND_JUMP_VY_PX_S = -1080.0
+_COIN_SCORE = {"gold_coin": 50, "silver_coin": 5}
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -76,10 +82,13 @@ class BotPolicy:
         bot_cfg: BotConfig | None = None,
         ref_player_x: int = 445,
         rng: random.Random | None = None,
+        *,
+        experimental_rush_routing: bool = False,
     ) -> None:
         self._cfg = bot_cfg if bot_cfg is not None else BotConfig()
         self._ref_x = int(ref_player_x)
         self._rng = rng if rng is not None else random.Random()
+        self._experimental_rush_routing = experimental_rush_routing
         self.reset()
 
     def reset(self) -> None:
@@ -135,6 +144,154 @@ class BotPolicy:
             and not self._has_obstacle_in(p, -25.0, 110.0)
             and not self._has_cliff_in(p, -10.0, 110.0)
         )
+
+    def _pickup_clear(
+        self,
+        ts: TrackedState,
+        ready_s: float,
+        obstacle_lead_px: float,
+        cliff_lead_px: float,
+        min_clear_px: float,
+    ) -> bool:
+        p = ts.perception
+        travel_px = ts.vx_px_s * ready_s
+        obstacle_clear_px = max(min_clear_px, travel_px + obstacle_lead_px)
+        cliff_clear_px = max(min_clear_px, travel_px + cliff_lead_px)
+        return (
+            (p.next_cliff_dist_px is None or p.next_cliff_dist_px > cliff_clear_px)
+            and not self._has_cliff_in(p, -10.0, cliff_clear_px)
+            and not self._has_obstacle_in(p, -10.0, obstacle_clear_px)
+        )
+
+    def _tap_arc_times(self) -> tuple[float, float]:
+        cfg = self._cfg
+        launch_speed = -_GROUND_JUMP_VY_PX_S
+        apex_s = launch_speed / cfg.gravity_px_s2
+        # If terminal velocity is below the launch speed, descent takes longer.
+        speed_deficit = max(0.0, launch_speed - cfg.max_fall_vy_px_s)
+        extra_fall_s = speed_deficit**2 / (2.0 * cfg.gravity_px_s2 * cfg.max_fall_vy_px_s)
+        return apex_s, 2.0 * apex_s + extra_fall_s
+
+    def _pickup_contacts(
+        self, item: Collectible, feet_y: float, vx: float, apex_s: float, flight_s: float
+    ) -> tuple[bool, bool]:
+        # Sweep the character's pickup band across the horizontal contact
+        # interval. The arc reaches its highest point at or nearest the apex.
+        box = item.bbox
+        enter_s = max(0.0, (box.x1 - self._ref_x - 24.0) / vx)
+        leave_s = min(flight_s, (box.x2 - self._ref_x + 24.0) / vx)
+        if enter_s >= leave_s:
+            return False, False
+
+        cfg = self._cfg
+        high_feet_y, _ = predict_ballistic_y(
+            feet_y, _GROUND_JUMP_VY_PX_S, _clamp(apex_s, enter_s, leave_s),
+            cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+        )
+        enter_y, _ = predict_ballistic_y(
+            feet_y, _GROUND_JUMP_VY_PX_S, enter_s, cfg.gravity_px_s2, cfg.max_fall_vy_px_s
+        )
+        leave_y, _ = predict_ballistic_y(
+            feet_y, _GROUND_JUMP_VY_PX_S, leave_s, cfg.gravity_px_s2, cfg.max_fall_vy_px_s
+        )
+        return (
+            box.y1 <= max(enter_y, leave_y) + 8.0 and box.y2 >= high_feet_y - 55.0,
+            box.y1 <= feet_y + 8.0 and box.y2 >= feet_y - 55.0,
+        )
+
+    def _tap_coin_gain(self, ts: TrackedState, feet_y: float, apex_s: float, flight_s: float) -> int:
+        gain = 0
+        has_early_gain = False
+        for item in ts.perception.collectibles:
+            value = _COIN_SCORE.get(item.kind, 0)
+            if not value:
+                continue
+            in_air, on_ground = self._pickup_contacts(item, feet_y, ts.vx_px_s, apex_s, flight_s)
+            if in_air and not on_ground:
+                gain += value
+                dx = item.bbox.cx - self._ref_x
+                if 0.0 < dx <= ts.vx_px_s * apex_s:
+                    has_early_gain = True
+            elif on_ground and not in_air:
+                gain -= value
+        return gain if has_early_gain else 0
+
+    def _pickup_jump(
+        self, ts: TrackedState, dt: float, obs_trigger: float, cliff_trigger: float
+    ) -> str | None:
+        cfg = self._cfg
+        p = ts.perception
+        feet_y = ts.eff_feet_y
+        since_land = ts.t - self._last_land_t
+        if (
+            not ts.grounded or not p.has_ground_under_player or feet_y is None
+            or not p.player.detected or not p.collectibles or since_land < 0.08
+        ):
+            return None
+
+        apex_s, flight_s = self._tap_arc_times()
+        # Keep the normal hazard approach clear until landing can be confirmed
+        # and another tap is available, allowing two observed frame intervals.
+        ready_s = max(flight_s, cfg.jump_cooldown_s) + 2.0 * dt
+        if cfg.jump_for_pickups and self._pickup_clear(
+            ts, ready_s, obs_trigger, cliff_trigger, cfg.pickup_clear_ahead_px
+        ):
+            pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
+            for item in p.collectibles:
+                is_vital = item.kind in ("chocolate", "blueprint")
+                is_support = since_land >= 0.22 and item.kind in ("shield", "magnet")
+                if (
+                    (is_vital or is_support)
+                    and item.bbox.cy < cfg.pickup_max_cy
+                    and cfg.pickup_min_px <= item.bbox.cx - self._ref_x <= pickup_max
+                ):
+                    in_air, on_ground = self._pickup_contacts(item, feet_y, ts.vx_px_s, apex_s, flight_s)
+                    if in_air and not on_ground:
+                        return "jump_pickup"
+
+        if (
+            cfg.jump_for_safe_coins and since_land >= 0.22
+            and not any(120.0 <= ch.dist_px <= 480.0 for ch in ts.valid_chandeliers)
+            and self._pickup_clear(ts, ready_s, obs_trigger, cliff_trigger, cfg.coin_jump_clear_ahead_px)
+            and self._tap_coin_gain(ts, feet_y, apex_s, flight_s) >= _COIN_SCORE["gold_coin"]
+        ):
+            return "jump_safe_coins"
+        return None
+
+    def _rush_coin_jump(self, ts: TrackedState) -> bool:
+        feet_y = ts.eff_feet_y
+        if (
+            not ts.grounded or not ts.perception.has_ground_under_player or feet_y is None
+            or not ts.perception.player.detected or ts.t - self._last_land_t < 0.10
+        ):
+            return False
+
+        apex_s, flight_s = self._tap_arc_times()
+        gain = self._tap_coin_gain(ts, feet_y, apex_s, flight_s)
+        if gain <= 0:
+            return False
+
+        cfg = self._cfg
+        top_y, _ = predict_ballistic_y(
+            feet_y, _GROUND_JUMP_VY_PX_S, apex_s, cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+        )
+        # Estimate the largest visible overhead coin opportunity from one light.
+        # The airborne grapple and its safety checks still decide whether it can be caught.
+        overhead_score = max(
+            (
+                sum(
+                    _COIN_SCORE.get(item.kind, 0)
+                    for item in ts.perception.collectibles
+                    if item.bbox.y2 < top_y - 55.0
+                    and item.bbox.y2 >= ch.bbox.y1
+                    and ch.bbox.x1 <= item.bbox.cx <= ch.bbox.x2 + 0.18 * ts.vx_px_s
+                )
+                for ch in ts.valid_chandeliers
+                if 120.0 <= ch.dist_px <= 420.0
+            ),
+            default=0,
+        )
+        return gain > overhead_score
 
     def step(self, ts: TrackedState) -> ActionDecision:
         cfg = self._cfg
@@ -423,11 +580,12 @@ class BotPolicy:
             ch_lead = ts.vx_px_s * cfg.grapple_approach_lead_s
 
             post_land_ok = (ts.t - self._last_land_t) >= 0.22
-            vital_post_land_ok = (ts.t - self._last_land_t) >= 0.08
             rush_post_land_ok = (ts.t - self._last_land_t) >= 0.10
             reason: str | None = None
             if p.is_rush:
-                if any(
+                if self._experimental_rush_routing and self._rush_coin_jump(ts):
+                    reason = "jump_rush_coins"
+                elif any(
                     (cfg.grapple_min_dist_px + ch_lead + dj)
                     <= ch.dist_px
                     <= (base_grapple_max + ch_lead + dj)
@@ -435,7 +593,8 @@ class BotPolicy:
                 ):
                     reason = "jump_rush_chandelier"
                 elif (
-                    ts.grounded
+                    not self._experimental_rush_routing
+                    and ts.grounded
                     and rush_post_land_ok
                     and not any(120.0 <= ch.dist_px <= 420.0 for ch in ts.valid_chandeliers)
                     and any(
@@ -486,56 +645,8 @@ class BotPolicy:
             ):
                 reason = "jump_for_chandelier"
 
-            if reason is None and not p.is_rush and cfg.jump_for_pickups and ts.grounded:
-                eff_pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
-                has_vital_pickup = vital_post_land_ok and any(
-                    c.kind in ("chocolate", "blueprint")
-                    and 345.0 <= c.bbox.cy < cfg.pickup_max_cy
-                    and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= eff_pickup_max
-                    for c in p.collectibles
-                )
-                if (
-                    has_vital_pickup
-                    and not self._has_obstacle_in(p, -10.0, 190.0)
-                    and not self._has_cliff_in(p, 0.0, 190.0)
-                ):
-                    reason = "jump_pickup"
-                elif post_land_ok:
-                    has_safe_pickup = any(
-                        c.kind in ("shield", "magnet")
-                        and 345.0 <= c.bbox.cy < cfg.pickup_max_cy
-                        and cfg.pickup_min_px <= (c.bbox.cx - self._ref_x) <= eff_pickup_max
-                        for c in p.collectibles
-                    )
-                    if (
-                        has_safe_pickup
-                        and not self._has_obstacle_in(p, 0.0, cfg.pickup_clear_ahead_px)
-                        and not self._has_cliff_in(p, 0.0, cfg.pickup_clear_ahead_px)
-                    ):
-                        reason = "jump_pickup"
-
-            if (
-                reason is None
-                and not p.is_rush
-                and cfg.jump_for_safe_coins
-                and p.has_ground_under_player
-                and ts.grounded
-                and post_land_ok
-            ):
-                elev_coins = sum(
-                    1
-                    for c in p.collectibles
-                    if c.kind in ("gold_coin", "silver_coin")
-                    and 345.0 <= c.bbox.cy < 485.0
-                    and 50.0 <= (c.bbox.cx - self._ref_x) <= 155.0
-                )
-                if (
-                    elev_coins >= 2
-                    and not self._has_obstacle_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
-                    and not self._has_cliff_in(p, -10.0, cfg.coin_jump_clear_ahead_px)
-                    and not any(120.0 <= ch.dist_px <= 480.0 for ch in ts.valid_chandeliers)
-                ):
-                    reason = "jump_safe_coins"
+            if reason is None and not p.is_rush:
+                reason = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
 
             if reason is not None:
                 tap_dur = self._sample_tap_duration()
