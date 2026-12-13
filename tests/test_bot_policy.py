@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -876,6 +877,65 @@ def test_policy_high_alt_emergency_and_blind_cap() -> None:
     assert d_ok.state == "GRAPPLING" and d_ok.reason == "grapple_chandelier"
 
 
+@pytest.mark.parametrize(
+    ("has_ground", "cliff_x", "vy", "is_rush", "should_grapple"),
+    [
+        (False, 400, 1314.0, False, True),
+        (True, 645, 1314.0, False, True),
+        (True, 710, 1314.0, False, False),
+        (False, 400, -400.0, False, False),
+        (False, 400, 1314.0, True, False),
+    ],
+)
+def test_policy_checks_far_ray_during_fast_fall_near_cliff(
+    has_ground: bool, cliff_x: int, vy: float, is_rush: bool, should_grapple: bool,
+) -> None:
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    ch = Chandelier(bbox=BBox(791, 252, 908, 325), anchor_x=849.5, anchor_y=325.0, dist_px=404.5)
+    p = _perc(
+        feet_y=335.0,
+        has_ground=has_ground,
+        cliffs=(CliffSegment(cliff_x, 870),),
+        chandeliers=(ch,),
+        is_rush=is_rush,
+    )
+    p = replace(p, player=replace(p.player, bbox=BBox(425, 292, 465, 335)))
+    tracked = replace(_ts(1.0, p, vx=802.0, grounded=False), vy_px_s=vy)
+
+    decision = policy.step(tracked)
+
+    assert decision.desired_space_down is should_grapple
+    if should_grapple:
+        assert decision.reason == "grapple_chandelier"
+
+
+def test_policy_waits_for_a_catch_with_pullup_room() -> None:
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    far_ch = Chandelier(bbox=BBox(701, 252, 847, 331), anchor_x=774.0, anchor_y=331.0, dist_px=329.0)
+    p = _perc(
+        feet_y=431.0,
+        has_ground=False,
+        cliffs=(CliffSegment(400, 870),),
+        chandeliers=(far_ch,),
+    )
+    p = replace(p, player=replace(p.player, bbox=BBox(425, 378, 465, 431)))
+    falling = replace(_ts(1.0, p, vx=720.0, grounded=False), vy_px_s=602.0)
+
+    assert not policy.step(falling).desired_space_down
+
+    # The next observation has a lower measured fall speed and a closer target.
+    # The claw now reaches it before the player enters the floor band.
+    nearer_ch = Chandelier(bbox=BBox(676, 252, 822, 328), anchor_x=749.0, anchor_y=328.0, dist_px=304.0)
+    p = replace(
+        p,
+        player=replace(p.player, feet_y=432.0, bbox=BBox(425, 393, 465, 432)),
+        chandeliers=(nearer_ch,),
+    )
+    recoverable = replace(_ts(1.03, p, vx=720.0, grounded=False), vy_px_s=280.0)
+
+    assert policy.step(recoverable).reason == "grapple_chandelier"
+
+
 def test_tracker_unground_at_520_captures_liftoff_vy_and_ray_extend_300() -> None:
     cfg = BotConfig(enable_human_jitter=False)
     tracker = PerceptionTracker(cfg, VisionConfig())
@@ -937,7 +997,7 @@ def test_tracker_rush_grounded_and_self_chandelier_ceiling_guards() -> None:
     ts_bleed = tracker.update(2.025, _perc(feet_y=347.0, has_ground=False, chandeliers=(self_ch2,)))
     assert ts_bleed.valid_chandeliers == ()
 
-    # 3. ray_lo stays >= 35.0 even with negative jitter, and high ceiling caps block 345..402px ceiling whiffs
+    # 3. Ray minimum distance stays at 35 px even with negative jitter.
     jit_cfg = BotConfig(enable_human_jitter=True, dist_jitter_px=8.0)
     pol = BotPolicy(jit_cfg, ref_player_x=445, rng=random.Random(0))
     pol._state = "AIRBORNE"
@@ -951,9 +1011,15 @@ def test_tracker_rush_grounded_and_self_chandelier_ceiling_guards() -> None:
     det_pol._state = "AIRBORNE"
     det_pol._jump_release_t = 0.50
     ch_ceil = Chandelier(bbox=BBox(717, 252, 863, 325), anchor_x=790.0, anchor_y=325.0, dist_px=345.0)
-    assert det_pol.step(
-        TrackedState(3.00, _perc(feet_y=343.0, has_ground=False, cliffs=(CliffSegment(400, 860),), chandeliers=(ch_ceil,)), 840.0, 343.0, 1200.0, False, (ch_ceil,))
-    ).desired_space_down is False
+    cliff = (CliffSegment(400, 860),)
+    too_high = _perc(feet_y=295.0, has_ground=False, cliffs=cliff, chandeliers=(ch_ceil,))
+    in_reach = _perc(feet_y=343.0, has_ground=False, cliffs=cliff, chandeliers=(ch_ceil,))
+    # From the first height the claw passes above the target. During the fall it
+    # enters the hitbox before Ade reaches the floor band.
+    high_fall = replace(_ts(3.00, too_high, vx=840.0, grounded=False), vy_px_s=1200.0)
+    lower_fall = replace(_ts(3.04, in_reach, vx=840.0, grounded=False), vy_px_s=1200.0)
+    assert not det_pol.step(high_fall).desired_space_down
+    assert det_pol.step(lower_fall).desired_space_down
 
 
 def test_rush_midair_ground_abort_guard_and_post_jump_grapple_delay() -> None:

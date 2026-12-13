@@ -27,12 +27,14 @@ def _ray_intercepts_chandelier(
     ch: Chandelier,
     cfg: BotConfig,
     max_catch_y: float,
+    *,
+    catch_top_ratio: float = 0.22,
 ) -> bool:
     """Simulate the 45-degree claw trajectory and return True on safe chandelier intercept."""
     x_hand = float(ref_x) + cfg.grapple_hand_dx_px
     ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
     ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
-    y_catch_lo = float(ch.bbox.y1) + 0.22 * ch_h
+    y_catch_lo = float(ch.bbox.y1) + catch_top_ratio * ch_h
     y_catch_hi = float(ch.bbox.y1) + 0.64 * ch_h
     x_pad_l = 0.10 * ch_w
     x_pad_r = 0.12 * ch_w
@@ -328,11 +330,29 @@ class BotPolicy:
                         eff_vy >= 300.0
                         and (ts.t - self._jump_release_t) >= 0.14
                     )
-                    # Cap far grabs near ceiling to prevent claw hitting upper border before chandelier arrives
+                    fast_fall_near_cliff = (
+                        eff_vy >= 600.0
+                        and not ts.grounded
+                        and not p.is_rush
+                        and (
+                            not p.has_ground_under_player
+                            or self._has_cliff_in(p, -40.0, min(260.0, ts.vx_px_s * 0.30))
+                        )
+                    )
+                    # A fast fall can enter the hitbox after release even from high up.
+                    # Check the moving hitbox for the entire claw flight and require room to pull up.
                     high_cap = 335.0 if ts.eff_feet_y < 355.0 else (385.0 if ts.eff_feet_y < 378.0 else math.inf)
-                    eff_ray_hi = min(ray_hi, high_cap)
+                    eff_ray_hi = math.inf if fast_fall_near_cliff else min(ray_hi, high_cap)
                     eff_air_hi = min(hi_ch, high_cap)
                     emergency_hi = min(eff_air_hi, 325.0 + eff_hi_jitter)
+                    ray_y = ts.eff_feet_y
+                    if fast_fall_near_cliff and p.player.bbox is not None:
+                        # The bbox center is steadier than its bottom during a somersault.
+                        upright_feet_y = p.player.bbox.cy + 27.5
+                        ray_y += _clamp(upright_feet_y - ray_y, -20.0, 20.0)
+
+                    ray_max_catch_y = cfg.grapple_safe_catch_y if fast_fall_near_cliff else max_catch_y
+                    catch_top_ratio = 0.12 if fast_fall_near_cliff else 0.22
                     has_target_ch = any(
                         not (ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0)
                         and (
@@ -343,13 +363,14 @@ class BotPolicy:
                                     or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
                                 )
                                 and _ray_intercepts_chandelier(
-                                    ts.eff_feet_y,
+                                    ray_y,
                                     eff_vy,
                                     ts.vx_px_s,
                                     self._ref_x,
                                     ch,
                                     cfg,
-                                    max_catch_y,
+                                    ray_max_catch_y,
+                                    catch_top_ratio=catch_top_ratio,
                                 )
                             )
                         )
