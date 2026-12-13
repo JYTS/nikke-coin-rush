@@ -346,13 +346,18 @@ def cmd_run(
     no_save_runs: bool = False,
     auto_restart: bool = False,
     max_runs: int | None = None,
+    *,
+    auto_start: bool = False,
 ) -> int:
-    """Run live non-blocking auto-play bot with F8 start/pause and F9 stop."""
+    """Run a live session started manually or from a confirmed settlement page."""
     if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
         print(
             "[错误] 自动跑图要求 capture.out_w=1280 且 capture.out_h=720。",
             file=sys.stderr,
         )
+        return 2
+    if auto_start and max_runs not in (None, 1, 2):
+        print("[错误] --auto-start 只允许 --max-runs 1 或 2。", file=sys.stderr)
         return 2
     if max_runs is not None and max_runs < 0:
         print("[错误] --max-runs 不能为负数。", file=sys.stderr)
@@ -374,23 +379,38 @@ def cmd_run(
         bot_cfg = replace(bot_cfg, enable_human_jitter=False)
     if no_save_runs:
         bot_cfg = replace(bot_cfg, save_run_logs=False, save_death_clip=False, save_event_clips=False)
-    if auto_restart:
+    if auto_start:
+        bot_cfg = replace(bot_cfg, auto_restart=True, max_runs=1 if max_runs is None else max_runs)
+    elif auto_restart:
         bot_cfg = replace(bot_cfg, auto_restart=True)
-    if max_runs is not None:
+    if not auto_start and max_runs is not None:
         bot_cfg = replace(bot_cfg, max_runs=max_runs)
 
     toggle_name = cfg.hotkeys.toggle.upper()
     stop_name = cfg.hotkeys.stop.upper()
     print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
-    if bot_cfg.auto_restart:
-        limit_s = f"{bot_cfg.max_runs} 局" if bot_cfg.max_runs > 0 else "不限局数"
-        print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，F8 暂停，F9 急停）。")
-    print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
+    if auto_start:
+        print(
+            f"[自动启动] 请切回《MADE IN RUSH》结算页，等待自动开局，最多 {bot_cfg.max_runs} 局。"
+            f"按 {toggle_name} 暂停或继续，按 {stop_name} 或 Ctrl+C 急停退出。"
+        )
+    else:
+        if bot_cfg.auto_restart:
+            limit_s = f"{bot_cfg.max_runs} 局" if bot_cfg.max_runs > 0 else "不限局数"
+            print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，{toggle_name} 暂停，{stop_name} 急停）。")
+        print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
 
     active_hwnd_box = [target.hwnd]
+    hk = HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop, initially_active=auto_start)
+
+    def can_send_input() -> bool:
+        if auto_start and (not hk.is_active or hk.stop_event.is_set()):
+            return False
+        return active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0]
+
     ctrl = KeyController(
         backend=SendInputKeyBackend(),
-        is_foreground=lambda: active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0],
+        is_foreground=can_send_input,
         humanizer=Humanizer(cfg.humanizer),
         mouse_backend=SendInputMouseBackend(),
     )
@@ -399,7 +419,7 @@ def cmd_run(
     policy = BotPolicy(bot_cfg, ref_player_x=cfg.vision.ref_player_x)
     win_provider = Win32WindowProvider(cfg.window, backend)
 
-    with HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop) as hk:
+    with hk:
         runner = BotRunner(
             capture_source=Capture(),
             window_provider=win_provider,
@@ -412,6 +432,7 @@ def cmd_run(
             active_hwnd_box=active_hwnd_box,
             bot_cfg=bot_cfg,
             debug_window=debug_window,
+            auto_start_target=target if auto_start else None,
         )
         return runner.run()
 
@@ -688,8 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--debug-window", action="store_true", help="显示实时识别与决策调试窗口（会略微降低帧率）")
     run_p.add_argument("--no-jitter", action="store_true", help="关闭拟人随机抖动")
     run_p.add_argument("--no-save-runs", action="store_true", help="关闭结算自动 OCR 汇总与复盘包保存")
+    run_p.add_argument("--auto-start", action="store_true", help="识别前台结算页后直接开局，默认一局，无需按 F8")
     run_p.add_argument("--auto-restart", action="store_true", help="结算页自动点击“重新开始”连跑多局")
-    run_p.add_argument("--max-runs", type=int, default=None, help="配合 --auto-restart 使用，跑满 N 局后自动停止（0=不限）")
+    run_p.add_argument("--max-runs", type=int, default=None, help="--auto-start 仅接受 1 或 2，--auto-restart 接受 0（不限）或正整数")
 
     rep_p = sub.add_parser("run-report", help="离线汇总完整局、可信成绩与结算复核")
     report_window = rep_p.add_mutually_exclusive_group()
@@ -761,6 +783,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             args.no_save_runs,
             args.auto_restart,
             args.max_runs,
+            auto_start=args.auto_start,
         )
     if args.command == "run-report":
         return cmd_run_report(
