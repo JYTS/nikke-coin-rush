@@ -352,7 +352,7 @@ class SimWorld:
 
         if self.t >= wcfg.max_episode_s and not self.done:
             self.done = True
-            self.death_cause = "hp_drained"
+            self.death_cause = "time_limit"
 
     def step(self, dt: float, desired_space_down: bool) -> SimStepResult:
         if self.done:

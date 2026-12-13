@@ -8,11 +8,13 @@ from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
 from coinrush.config import AppConfig, validate_config
 from coinrush.sim import (
+    EpisodeResult,
     NoiseProfile,
     SimChandelier,
     SimCliff,
     SimCollectible,
     SimObstacle,
+    SimSuiteReport,
     SimWorld,
     WorldConfig,
     evaluate_policy_suite,
@@ -25,6 +27,7 @@ from coinrush.sim import (
     simulate_episode,
     tune_bot_config,
 )
+from coinrush.sim.runner import _aggregate_results
 from coinrush.vision.config import VisionConfig
 
 
@@ -53,6 +56,73 @@ def test_sim_world_jump_parabola_and_natural_hp_drain() -> None:
         res = world.step(0.025, False)
     assert res.death_cause == "hp_drained"
     assert res.hp_ratio == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    ("drain", "obstacles", "cause", "hp"),
+    [
+        (1.0, (), "time_limit", 0.75),
+        (4.0, (), "hp_drained", 0.0),
+        (0.0, (SimObstacle("table", 140.0, 145.0, 528.0, 562.0),), "hit_table_hp_zero", 0.0),
+    ],
+)
+def test_sim_world_end_reason_at_time_limit(
+    drain: float, obstacles: tuple[SimObstacle, ...], cause: str, hp: float
+) -> None:
+    world = SimWorld(
+        cliffs=(),
+        obstacles=obstacles,
+        chandeliers=(),
+        world_cfg=WorldConfig(
+            hp_drain_per_s=drain, damage_hp=1.0, max_episode_s=0.25, substep_max_s=0.125
+        ),
+    )
+    assert not world.step(0.125, False).done
+
+    result = world.step(0.125, False)
+    assert result.done
+    assert result.death_cause == cause
+    assert result.hp_ratio == pytest.approx(hp)
+    assert result.t == pytest.approx(0.25)
+    assert world.step(0.125, True) == result
+
+
+def test_sim_report_preserves_historical_survival_and_prefers_longer_runs() -> None:
+    def report(*outcomes: tuple[str, float]) -> SimSuiteReport:
+        results = [
+            EpisodeResult(
+                seed=seed,
+                distance_m=int(duration * 20),
+                duration_s=duration,
+                death_cause=cause,
+                hp_ratio=0.0 if cause == "hp_drained" else 0.5,
+                damage_hits=0,
+                grapple_whiffs=0,
+                jumps=0,
+                grapples=0,
+                coins=0,
+            )
+            for seed, (cause, duration) in enumerate(outcomes)
+        ]
+        return _aggregate_results(results, sim_fps=40.0, noisy=False)
+
+    timeout = ("time_limit", 135.0)
+    late_drain = ("hp_drained", 130.0)
+    early_drain = ("hp_drained", 50.0)
+    cliff = ("fell_in_cliff", 120.0)
+    lethal_hit = ("hit_laser_hp_zero", 100.0)
+    mixed = report(timeout, late_drain, cliff, lethal_hit)
+    assert mixed.hp_drained_count == 1
+    assert mixed.time_limit_count == 1
+    assert mixed.cliff_death_count == 1
+    assert mixed.lethal_hit_count == 1
+    assert mixed.hp_drained_rate == mixed.time_limit_rate == 0.25
+    assert mixed.survival_count == 2
+    assert mixed.survival_rate == 0.5
+    assert report().survival_rate == report().time_limit_rate == 0.0
+    assert score_report(report(timeout, timeout)) > score_report(report(late_drain, late_drain))
+    assert score_report(report(timeout, late_drain)) > score_report(report(timeout, early_drain))
+    assert score_report(report(timeout, cliff)) > score_report(report(timeout, early_drain))
 
 
 def test_sim_world_substeps_catch_chandelier_and_auto_detach() -> None:
@@ -238,7 +308,9 @@ def test_sim_world_cliff_whiff_table_and_noise_dropout_branches() -> None:
     assert spike_world.observe().player.feet_y == pytest.approx(562.0)
 
 
-def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sim_runner_rng_isolation_suite_tuner_and_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     fast_w = WorldConfig(hp_drain_per_s=0.14, max_episode_s=9.0, sim_fps=40.0)
 
     # 1. RNG isolation: toggling enable_human_jitter must leave noise/dt RNG draws identical
@@ -313,7 +385,8 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.Monkey
     for cand_res in tres.top_candidates:
         validate_config(AppConfig(bot=cand_res.bot_cfg))
         expected_adopt = (
-            cand_res.val_report.hp_drained_rate >= tres.base_val_report.hp_drained_rate
+            cand_res.val_report.survival_rate >= tres.base_val_report.survival_rate
+            and cand_res.val_report.avg_duration_s >= tres.base_val_report.avg_duration_s
             and cand_res.val_report.cliff_death_rate <= tres.base_val_report.cliff_death_rate
             and score_report(cand_res.val_report) > score_report(tres.base_val_report)
         )
@@ -321,7 +394,8 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.Monkey
     validate_config(AppConfig(bot=tres.best_cfg))
     if tres.adopted_best:
         assert score_report(tres.best_val_report) > score_report(tres.base_val_report)
-        assert tres.best_val_report.hp_drained_rate >= tres.base_val_report.hp_drained_rate
+        assert tres.best_val_report.survival_rate >= tres.base_val_report.survival_rate
+        assert tres.best_val_report.avg_duration_s >= tres.base_val_report.avg_duration_s
         assert tres.best_val_report.cliff_death_rate <= tres.base_val_report.cliff_death_rate
     else:
         assert tres.best_cfg == base_cfg
@@ -336,6 +410,9 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.Monkey
     assert cli.main(["sim-tune", "--val-episodes", "0"]) == 2
     assert cli.main(["sim-tune", "--fps", "inf"]) == 2
     assert cli.main(["sim-eval", "--episodes", "2", "--seed", "0", "--fps", "40", "--noisy", "--no-jitter"]) == 0
+    eval_output = capsys.readouterr().out
+    for label in ("自然耗血=", "超时=", "坠崖=", "致命碰撞=", "生存（历史口径）=", "均时长=", "终局分布"):
+        assert label in eval_output
     assert (
         cli.main(
             [
@@ -353,6 +430,9 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.Monkey
         )
         == 0
     )
+    tune_output = capsys.readouterr().out
+    for label in ("自然耗血=", "超时=", "坠崖=", "致命碰撞=", "生存（历史口径）=", "均时长="):
+        assert tune_output.count(label) == 2
 
 
 def test_sim_physics_ceiling_arrest_and_scenarios_scaling() -> None:
