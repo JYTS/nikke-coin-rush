@@ -548,6 +548,11 @@ def cmd_run_report(
         f"最高 {value('max_total_score')}"
     )
     print(
+        f"  金银币推算 {summary['coin_breakdown_count']} 局 | "
+        f"金币均值 {value('avg_gold_coins', '.1f')} 枚 | "
+        f"银币均值 {value('avg_silver_coins', '.1f')} 枚"
+    )
+    print(
         f"  自然耗血 {summary['hp_drained_count']}/{summary['death_count']} "
         f"（{value('hp_drained_rate', '.1%')}） | "
         f"坠崖 {summary['cliff_count']}/{summary['death_count']}（{value('cliff_rate', '.1%')}） | "

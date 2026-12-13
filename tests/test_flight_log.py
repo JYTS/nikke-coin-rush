@@ -157,6 +157,8 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     assert [(i.event, i.injected) for i in sess.inputs] == [("down", True), ("up", True)]
     meta = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta["settlement"]["total_score"] == 120520
+    assert meta["settlement"]["gold_coins"] == 561
+    assert meta["settlement"]["silver_coins"] == 334
 
     # Decoupled: save_clip=False, save_csv=True, empty entries
     run_dir2 = save_run_artifacts(
@@ -183,6 +185,9 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     assert rep["records"][1]["selected"]["raw_values"]["total_score"] == 5000
     assert rep["records"][1]["selected"]["confidence"] == "review"
     assert rep["max_total_score"] == 120520
+    assert rep["coin_breakdown_count"] == 1
+    assert rep["avg_gold_coins"] == 561.0
+    assert rep["avg_silver_coins"] == 334.0
 
 
 def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> None:
@@ -208,7 +213,7 @@ def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> No
         entries=ev_entries,
         settlement_canvas=None,
         vision_cfg=vcfg,
-        settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98000"]),
+        settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98020"]),
         death_cause="hp_drained",
         run_stats=stats1,
         save_clip=True,
@@ -242,7 +247,7 @@ def test_save_run_artifacts_with_events_and_summarize_runs(tmp_path: Path) -> No
     assert rep_all["death_count"] == 2
     assert rep_all["cliff_count"] == 1
     assert rep_all["zero_hit_count"] == 0
-    assert rep_all["avg_total_score"] == 98000.0
+    assert rep_all["avg_total_score"] == 98020.0
     assert rep_all["hp_drained_count"] == 1
     assert rep_all["event_runs"] == 1
     assert rep_all["total_damage_hits"] == 1
@@ -312,8 +317,15 @@ def test_read_only_historical_report_preserves_inputs_and_filters_cohorts(
     assert old["recorded"]["distance_m"] is None
     assert old["selected"]["distance_m"] == 1854
     assert old["selected"]["coin_point"] == 3064
+    assert old["selected"]["gold_coins"] == 1108
+    assert old["selected"]["silver_coins"] == 848
     assert old["selected_source"] == "settlement_image"
     assert "missing_timing" in report["records"][3]["completion"]["review_reasons"]
+    assert main(["run-report", "--recordings-dir", str(tmp_path), "--recheck-ocr"]) == 0
+    text_report = capsys.readouterr().out
+    assert "金银币推算 1 局" in text_report
+    assert "金币均值 1108.0 枚" in text_report
+    assert "银币均值 848.0 枚" in text_report
     assert {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()} == before
 
 
@@ -327,7 +339,7 @@ def test_csv_only_artifacts_keep_provenance_and_config_hash(tmp_path: Path) -> N
             entries=[],
             settlement_canvas=None,
             vision_cfg=VisionConfig(),
-            settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98000"]),
+            settlement=parse_ocr_lines(["DIST 800", "COIN 900", "SCORE 98020"]),
             death_cause="hp_drained",
             run_stats={"duration_s": 50, "frames": 1550, "start_observed": index != 2,
                        "config_snapshot": snapshot},
@@ -342,3 +354,41 @@ def test_csv_only_artifacts_keep_provenance_and_config_hash(tmp_path: Path) -> N
     files = list((tmp_path / "run-details").glob("*.json"))
     assert len(files) == 3
     assert all(json.loads(file.read_text(encoding="utf-8"))["run_stats"]["config_snapshot"] for file in files)
+
+
+def test_report_revalidates_legacy_consistent_metadata(tmp_path: Path) -> None:
+    (tmp_path / "runs.csv").write_text(
+        "timestamp,run_dir,distance_m,coin_point,total_score,death_cause,duration_s,frames\n"
+        "1,wrong,1350,2121,191995,hp_drained,73.50,2922\n"
+        "2,ambiguous,1350,2121,181445,hp_drained,73.50,2922\n"
+        "3,reverified,1350,2121,191995,hp_drained,73.50,2922\n",
+        encoding="utf-8",
+    )
+    for name, scores in (
+        ("wrong", [191995]),
+        ("ambiguous", [181445, 181485]),
+        ("reverified", [191995, 181445]),
+    ):
+        run_dir = tmp_path / name
+        run_dir.mkdir()
+        raw = {"distance_m": 1350, "coin_point": 2121, "total_score": scores[0]}
+        (run_dir / "meta.json").write_text(json.dumps({
+            "settlement": {
+                **raw, "raw_values": raw, "confidence": "consistent", "review_reasons": [],
+                "raw_lines": ["1350", "2121", *(f"SCORE {score}" for score in scores)],
+            },
+        }), encoding="utf-8")
+
+    report = summarize_runs(tmp_path)
+    wrong, ambiguous, reverified = report["records"]
+    assert wrong["stored_confidence"] == "consistent"
+    assert wrong["stored_raw_values"]["total_score"] == 191995
+    assert wrong["selected"]["confidence"] == "review"
+    assert wrong["selected"]["review_reasons"] == ["implausible_total_score"]
+    assert ambiguous["selected"]["review_reasons"] == ["conflicting_score_candidates"]
+    assert reverified["selected"]["confidence"] == "consistent"
+    assert reverified["selected"]["raw_values"]["total_score"] == 191995
+    assert reverified["selected"]["gold_coins"] == 896
+    assert reverified["selected"]["silver_coins"] == 329
+    assert report["scores_count"] == report["coin_breakdown_count"] == 1
+    assert report["max_total_score"] == 181445

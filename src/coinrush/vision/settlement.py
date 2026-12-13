@@ -6,13 +6,14 @@ import base64
 import logging
 import re
 import subprocess
-from collections import Counter
 from dataclasses import dataclass
+from itertools import product
 from typing import Protocol, Sequence
 
 import cv2
 import numpy as np
 
+from coinrush.scoring import coin_breakdown
 from coinrush.vision.config import VisionConfig
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,9 @@ try {
 """
 
 
+OcrCandidates = tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
+
+
 @dataclass(frozen=True)
 class SettlementResult:
     distance_m: int | None
@@ -96,6 +100,9 @@ class SettlementResult:
     raw_values: tuple[int | None, int | None, int | None] | None = None
     confidence: str = "unverified"
     review_reasons: tuple[str, ...] = ()
+    gold_coins: int | None = None
+    silver_coins: int | None = None
+    ocr_candidates: OcrCandidates | None = None
 
 
 class OcrBackend(Protocol):
@@ -222,6 +229,10 @@ def _clean_yellow_score(
     return cv2.copyMakeBorder(line, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
 
 
+_OCR_ROW_FIELDS = (0, 1, 2, 2, 2)
+_RETRY_ROW_FIELDS = (*_OCR_ROW_FIELDS, 0, 2)
+
+
 def _ocr_rows(frame_bgr: np.ndarray) -> tuple[np.ndarray, ...]:
     _validate_frame(frame_bgr)
     c_dist = _clean_white_on_black(frame_bgr[395:424, 710:770])
@@ -233,8 +244,17 @@ def _ocr_rows(frame_bgr: np.ndarray) -> tuple[np.ndarray, ...]:
     return c_dist, c_coin, s1, s2, s3
 
 
+def _retry_ocr_rows(
+    frame_bgr: np.ndarray, primary_rows: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, ...]:
+    # A second distance view keeps the whole unit glyph for OCR segmentation.
+    distance = _clean_white_on_black(frame_bgr[399:420, 731:789])
+    score = _clean_yellow_score(frame_bgr[493:523, 540:725], fx=3.0, fy=3.0)
+    return (*primary_rows, distance, score)
+
+
 def build_ocr_strip(frame_bgr: np.ndarray) -> np.ndarray:
-    """Crop, binarize, and stack DISTANCE / COIN POINT / 3-view TOTAL SCORE ROIs."""
+    """Crop, binarize, and stack DISTANCE / COIN POINT / multiple views of TOTAL SCORE."""
     return _stack_rows(_ocr_rows(frame_bgr))
 
 
@@ -267,45 +287,43 @@ def _extract_digits(tail: str, *, distance_units: bool = False) -> int | None:
     return int(mapped.replace(",", ""))
 
 
-def _assess_values(
-    values: tuple[list[int], list[int], list[int]],
+def assess_ocr_candidates(
+    values: Sequence[Sequence[int]],
     lines: Sequence[str],
-    review_reasons: list[str],
+    field_issues: Sequence[str] = (),
 ) -> SettlementResult:
-    distances, coins, scores = values
-    raw = tuple(field[0] if field else None for field in values)
+    """Select a unique OCR combination that satisfies the settlement scoring rules."""
+    distances, coins, scores = (tuple(dict.fromkeys(field)) for field in values)
+    candidates = (distances, coins, scores)
+    raw = tuple(field[0] if field else None for field in candidates)
     distance, coin, score = raw
-    for field, candidates in zip(_FIELDS, values):
-        if not candidates:
-            review_reasons.append(f"missing_{field}")
-    if len(set(distances)) > 1 or len(set(coins)) > 1:
-        review_reasons.append("conflicting_distance_or_coin")
-    if distance is not None and coin is not None and scores:
-        # Approximation observed in saved runs. Use it as a plausibility check,
-        # never as a substitute for the number on the settlement screen.
-        estimate = 100 * distance + 20 * coin
-        tolerance = max(300, 0.12 * estimate)
-        plausible = Counter(s for s in scores if abs(s - estimate) <= tolerance)
-        if plausible:
-            score = min(plausible, key=lambda s: (-plausible[s], abs(s - estimate)))
-            if len(plausible) > 1 and list(plausible.values()).count(plausible[score]) > 1:
-                review_reasons.append("conflicting_score_candidates")
-        else:
-            review_reasons.append("implausible_total_score")
-            repairs = {
-                int("4" + str(s)[1:]) for s in scores if s >= 90_000 and str(s).startswith("9")
-            }
-            near = [s for s in repairs if abs(s - estimate) <= max(300, 0.06 * estimate)]
-            if len(near) == 1:
-                score = near[0]
-                review_reasons.append("inferred_score_correction")
-    elif len(set(scores)) > 1:
-        review_reasons.append("conflicting_score_candidates")
+    reasons = list(field_issues)
+    reasons.extend(f"missing_{field}" for field, options in zip(_FIELDS, candidates) if not options)
+    matches = [
+        (d, c, t, split)
+        for d, c, t in product(*candidates)
+        if (split := coin_breakdown(d, c, t)) is not None
+    ]
+
+    gold = silver = None
+    if len(matches) == 1:
+        distance, coin, score, (candidate_gold, candidate_silver) = matches[0]
+        if not reasons:
+            gold, silver = candidate_gold, candidate_silver
+    else:
+        if not matches and all(candidates):
+            reasons.append("implausible_total_score")
+        if matches:
+            distances, coins, scores = zip(*(match[:3] for match in matches))
+        if len(set(distances)) > 1 or len(set(coins)) > 1:
+            reasons.append("conflicting_distance_or_coin")
+        if len(set(scores)) > 1:
+            reasons.append("conflicting_score_candidates")
 
     return SettlementResult(
         distance, coin, score, tuple(lines), raw,
-        "consistent" if not review_reasons else ("review" if any(values) else "missing"),
-        tuple(review_reasons),
+        "consistent" if not reasons else ("review" if any(candidates) else "missing"),
+        tuple(dict.fromkeys(reasons)), gold, silver, candidates,
     )
 
 
@@ -315,7 +333,7 @@ def assess_stored_values(
     """Preserve historical numbers when the original field evidence is unavailable."""
     values = (distance_m, coin_point, total_score)
     fields = tuple([value] if value is not None and value >= 0 else [] for value in values)
-    return _assess_values(fields, (), ["missing_ocr_evidence"])
+    return assess_ocr_candidates(fields, (), ("missing_ocr_evidence",))
 
 
 def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
@@ -355,7 +373,31 @@ def parse_ocr_lines(lines: Sequence[str]) -> SettlementResult:
         distances.extend(value for _, value, has_unit in unanchored if has_unit)
         if any(not has_unit for _, _, has_unit in unanchored):
             issues.append("ambiguous_field_rows")
-    return _assess_values((distances, coins, scores), lines, issues)
+    return assess_ocr_candidates((distances, coins, scores), lines, issues)
+
+
+def _read_positioned_candidates(
+    ocr: WinRtOcrBackend,
+    rows: tuple[np.ndarray, ...],
+    row_fields: tuple[int, ...],
+) -> tuple[list[list[int]], tuple[str, ...]]:
+    by_field: list[list[int]] = [[], [], []]
+    ok, buf = cv2.imencode(".png", _stack_rows(rows))
+    if not ok:
+        return by_field, ()
+
+    positioned = ocr.recognize_png_with_rows(buf.tobytes())
+    cuts = np.cumsum([row.shape[0] for row in rows])
+    for y, line in sorted(positioned, key=lambda item: item[0]):
+        if not 0 <= y < cuts[-1]:
+            continue
+        idx = int(np.searchsorted(cuts, y, side="right"))
+        field = row_fields[idx]
+        label = _FIELD_LABEL.match(line)
+        value = _extract_digits(line[label.end():] if label else line, distance_units=field == 0)
+        if value is not None:
+            by_field[field].append(value)
+    return by_field, tuple(line for _, line in positioned)
 
 
 def read_settlement(
@@ -364,26 +406,18 @@ def read_settlement(
 ) -> SettlementResult:
     """Read settlement values from a 1280x720 BGR frame using the OCR row coordinates."""
     rows = _ocr_rows(frame_bgr)
-    ok, buf = cv2.imencode(".png", _stack_rows(rows))
-    if not ok:
-        return parse_ocr_lines(())
     ocr = backend if backend is not None else WinRtOcrBackend()
     if not isinstance(ocr, WinRtOcrBackend):
-        return parse_ocr_lines(ocr.recognize_png(buf.tobytes()))
+        ok, buf = cv2.imencode(".png", _stack_rows(rows))
+        return parse_ocr_lines(ocr.recognize_png(buf.tobytes()) if ok else ())
 
-    positioned = ocr.recognize_png_with_rows(buf.tobytes())
-    cuts = np.cumsum([row.shape[0] for row in rows])
-    by_row: list[list[int]] = [[] for _ in rows]
-    for y, line in positioned:
-        idx = int(np.searchsorted(cuts, y, side="right"))
-        label = _FIELD_LABEL.match(line)
-        value = _extract_digits(line[label.end():] if label else line, distance_units=idx == 0)
-        if idx < len(rows) and value is not None and value not in by_row[idx]:
-            by_row[idx].append(value)
-    issues = ["conflicting_ocr_row"] if any(len(row) > 1 for row in by_row) else []
-    distances, coins, *scores = by_row
-    return _assess_values(
-        (distances, coins, [value for row in scores for value in row]),
-        [line for _, line in positioned],
-        issues,
+    candidates, lines = _read_positioned_candidates(ocr, rows, _OCR_ROW_FIELDS)
+    result = assess_ocr_candidates(candidates, lines)
+    retry_reasons = ("missing_distance_m", "missing_coin_point", "missing_total_score", "implausible_total_score")
+    if result.confidence != "review" or not any(reason in retry_reasons for reason in result.review_reasons):
+        return result
+
+    extra, extra_lines = _read_positioned_candidates(ocr, _retry_ocr_rows(frame_bgr, rows), _RETRY_ROW_FIELDS)
+    return assess_ocr_candidates(
+        [primary + retry for primary, retry in zip(candidates, extra)], lines + extra_lines,
     )
