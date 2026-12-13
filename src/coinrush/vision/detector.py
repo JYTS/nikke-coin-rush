@@ -22,7 +22,7 @@ from coinrush.vision.types import (
 _KERNEL_5X5 = np.ones((5, 5), np.uint8)
 _KERNEL_7X7 = np.ones((7, 7), np.uint8)
 _KERNEL_9X9 = np.ones((9, 9), np.uint8)
-_KERNEL_LASER = np.ones((3, 15), np.uint8)
+_KERNEL_LASER = np.ones((5, 15), np.uint8)
 _KERNEL_CHANDELIER = np.ones((15, 25), np.uint8)
 
 
@@ -579,16 +579,15 @@ class VisionDetector:
         body_colors = cv2.bitwise_or(hair, skin)
         outline = (roi[:, :, 2] <= 32).astype(np.uint8) * 255
         outline_dil = cv2.dilate(outline, _KERNEL_5X5)
-        player_mask = cv2.bitwise_and(body_colors, outline_dil)
-
-        # Subtract lasers & coins overlapping player band
+        # Subtract lasers & coins overlapping player band before outline gating
+        clean_body = body_colors.copy()
         for lb in laser_bboxes:
             lx1 = max(0, lb.x1 - roi_x0)
             lx2 = min(roi.shape[1], lb.x2 - roi_x0)
             ly1 = max(0, lb.y1 - py1)
             ly2 = min(roi.shape[0], lb.y2 - py1)
             if lx2 > lx1 and ly2 > ly1:
-                player_mask[ly1:ly2, lx1:lx2] = 0
+                clean_body[ly1:ly2, lx1:lx2] = 0
         for item in collectibles:
             cb = item.bbox
             cx1 = max(0, cb.x1 - roi_x0)
@@ -596,7 +595,7 @@ class VisionDetector:
             cy1 = max(0, cb.y1 - py1)
             cy2 = min(roi.shape[0], cb.y2 - py1)
             if cx2 > cx1 and cy2 > cy1:
-                player_mask[cy1:cy2, cx1:cx2] = 0
+                clean_body[cy1:cy2, cx1:cx2] = 0
 
         # Suppress tutorial TAP/HOLD white-red / white-cyan popups
         pure_white = cv2.inRange(roi, (0, 0, 238), (180, 30, 255))
@@ -608,7 +607,9 @@ class VisionDetector:
             _KERNEL_5X5,
         )
         tut_mask = cv2.bitwise_and(pure_white, tut_accent)
-        player_mask[tut_mask > 0] = 0
+        clean_body[tut_mask > 0] = 0
+
+        player_mask = cv2.bitwise_and(clean_body, outline_dil)
 
         # Green eyes bonus (excluding lasers)
         eyes = cv2.inRange(roi, (52, 60, 65), (85, 255, 255))
@@ -620,26 +621,29 @@ class VisionDetector:
             if lx2 > lx1 and ly2 > ly1:
                 eyes[ly1:ly2, lx1:lx2] = 0
 
-        clustered = cv2.morphologyEx(player_mask, cv2.MORPH_CLOSE, _KERNEL_5X5)
-        contours, _ = cv2.findContours(clustered, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        def _pick_player_bbox(mask: np.ndarray, *, max_w: int, min_h: int, max_h: int, min_area: float) -> BBox | None:
+            clustered = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _KERNEL_5X5)
+            contours, _ = cv2.findContours(clustered, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            picked: BBox | None = None
+            best_score = -1.0
+            for cnt in contours:
+                x, y, w, h = cv2.boundingRect(cnt)
+                area = cv2.contourArea(cnt)
+                if not (16 <= w <= max_w and min_h <= h <= max_h and area >= min_area):
+                    continue
+                eye_px = int(cv2.countNonZero(eyes[y : y + h, x : x + w]))
+                score = area + 6.0 * eye_px
+                if score > best_score:
+                    best_score = score
+                    picked = BBox(
+                        roi_x0 + x,
+                        py1 + y,
+                        roi_x0 + x + w,
+                        py1 + y + h,
+                    )
+            return picked
 
-        best_bbox: BBox | None = None
-        best_score = -1.0
-        for cnt in contours:
-            x, y, w, h = cv2.boundingRect(cnt)
-            area = cv2.contourArea(cnt)
-            if not (16 <= w <= 90 and 20 <= h <= 135 and area >= 150):
-                continue
-            eye_px = int(cv2.countNonZero(eyes[y : y + h, x : x + w]))
-            score = area + 6.0 * eye_px
-            if score > best_score:
-                best_score = score
-                best_bbox = BBox(
-                    roi_x0 + x,
-                    py1 + y,
-                    roi_x0 + x + w,
-                    py1 + y + h,
-                )
+        best_bbox = _pick_player_bbox(player_mask, max_w=90, min_h=20, max_h=135, min_area=150)
 
         if best_bbox is None:
             # Secondary fallback when heavily occluded or blinking: green eyes cluster
@@ -658,6 +662,13 @@ class VisionDetector:
                             min(roi_x0 + roi.shape[1], roi_x0 + x + w + 14),
                             min(py1 + roi.shape[0], py1 + y + h + 20),
                         )
+
+        if best_bbox is None:
+            # Tertiary fallback for post-damage blinking / bright coin aura where dark outline fades
+            soft_outline = (roi[:, :, 2] <= 120).astype(np.uint8) * 255
+            soft_dil = cv2.dilate(soft_outline, _KERNEL_5X5)
+            soft_mask = cv2.bitwise_and(clean_body, soft_dil)
+            best_bbox = _pick_player_bbox(soft_mask, max_w=85, min_h=22, max_h=115, min_area=160)
 
         if best_bbox is None:
             return PlayerState(detected=False, bbox=None, feet_y=None, on_ground=False, shielded=False)
