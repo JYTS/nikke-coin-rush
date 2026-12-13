@@ -287,6 +287,20 @@ class VisionDetector:
         col_has_floor = (carpet.mean(axis=0) >= 0.25).astype(np.uint8).reshape(1, w)
         closed = cv2.morphologyEx(col_has_floor, cv2.MORPH_CLOSE, self._floor_close_kernel).ravel()
 
+        # Bridge narrow interior dropouts (<75px, e.g. heal/shield aura over floor) while
+        # preserving edge-entering/exiting cliffs (>= min_cliff_width) at viewport borders.
+        min_interior_cliff = max(cfg.min_cliff_width, 75)
+        in_gap = False
+        gap_start = 0
+        for i, val in enumerate(closed):
+            if val == 0 and not in_gap:
+                in_gap = True
+                gap_start = i
+            elif val != 0 and in_gap:
+                if gap_start > 0 and (i - gap_start) < min_interior_cliff:
+                    closed[gap_start:i] = 1
+                in_gap = False
+
         # Check ground under player
         rel_ref = cfg.ref_player_x - x_start
         p1 = max(0, rel_ref - 18)

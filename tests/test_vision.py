@@ -296,3 +296,28 @@ def test_rush_mode_and_golden_transition_flash() -> None:
     assert res_rush.obstacles == ()
     assert res_rush.cliffs == ()
     assert res_rush.has_ground_under_player is True
+
+
+def test_vision_bridges_narrow_interior_heal_aura_dropouts_preserving_edge_cliffs() -> None:
+    det = VisionDetector()
+    frame = _blank_frame()
+    _draw_hud(frame, hp_frac=0.8)
+    # Carpet x=372..874, leaving a 34px real edge cliff at the right border (874..908)
+    _draw_floor(frame, [(372, 874)])
+    # Translucent green heal aura occluding 46px directly over floor under player (422..468)
+    cv2.rectangle(frame, (422, 560), (468, 580), (145, 208, 162), -1)
+    _draw_player(frame, cx=445, cy=528, with_eyes=True, shield=False)
+
+    res = det.analyze(frame)
+    assert res.has_ground_under_player is True
+    assert len(res.cliffs) == 1
+    assert res.cliffs[0].x1 >= 870
+
+    # Real wide interior cliff (>= 75px) must still be detected cleanly
+    wide = _blank_frame()
+    _draw_hud(wide, hp_frac=0.8)
+    _draw_floor(wide, [(372, 600), (750, 908)])
+    _draw_player(wide, cx=445, cy=528, with_eyes=True, shield=False)
+    res_wide = det.analyze(wide)
+    assert res_wide.has_ground_under_player is True
+    assert any(c.x1 >= 595 and c.x2 <= 755 for c in res_wide.cliffs)
