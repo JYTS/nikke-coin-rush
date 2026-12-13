@@ -86,12 +86,25 @@ def test_classify_death_all_causes_and_ignores_game_over_pending() -> None:
     ]
     assert classify_death(e_table) == "hit_table_hp_zero"
 
-    # 5. HP drained naturally
+    # 5. HP drained naturally (both on ground and mid-swing over a cliff)
     e_drain = [
         _entry(5.0, hp=0.05, has_ground=True),
         _entry(5.04, hp=0.01, has_ground=True),
     ]
     assert classify_death(e_drain) == "hp_drained"
+
+    e_swing_drain_1 = _entry(9.96, hp=0.01, has_ground=False, cliffs=(CliffSegment(372, 908),), bot_state="GRAPPLING", space_down=True)
+    e_swing_drain_2 = _entry(10.0, hp=0.007, has_ground=False, cliffs=(CliffSegment(372, 908),), bot_state="GRAPPLING", space_down=True)
+    e_swing_drain_2 = TraceEntry(
+        t=e_swing_drain_2.t,
+        pf_bgr=e_swing_drain_2.pf_bgr,
+        perception=e_swing_drain_2.perception,
+        ts=TrackedState(10.0, e_swing_drain_2.perception, 800.0, 479.0, 0.0, False, ()),
+        decision=e_swing_drain_2.decision,
+        space_down=True,
+        grab_ms=4.5,
+    )
+    assert classify_death([e_swing_drain_1, e_swing_drain_2]) == "hp_drained"
 
     # 6. Sharp HP drop without detected obstacle -> hit_obstacle_hp_zero; empty -> unknown
     e_sharp = [
