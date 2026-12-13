@@ -532,12 +532,15 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert policy.step(_ts(3.00, _perc(collectibles=(ceil1, ceil2)), vx=600.0)).desired_space_down is False
     assert policy.step(_ts(3.10, _perc(collectibles=(ceil_bp,)), vx=600.0)).desired_space_down is False
 
-    # 4. jump_rush_coins yields when chandelier is in [120, 500] and waits 0.22s after landing
+    # 4. jump_rush_coins yields when chandelier is in [120, 420] and waits 0.10s after landing
     policy.reset()
     rush_coin = Collectible(kind="gold_coin", bbox=BBox(520, 410, 550, 440))
     ch_rush = Chandelier(bbox=BBox(795, 210, 895, 290), anchor_x=845.0, anchor_y=290.0, dist_px=400.0)
     assert policy.step(_ts(4.00, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush,), is_rush=True), vx=600.0)).desired_space_down is False
-    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
+    ch_rush_far = Chandelier(bbox=BBox(845, 210, 945, 290), anchor_x=895.0, anchor_y=290.0, dist_px=450.0)
+    policy._last_land_t = 4.05
+    assert policy.step(_ts(4.10, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush_far,), is_rush=True), vx=600.0)).desired_space_down is False
+    assert policy.step(_ts(4.16, _perc(collectibles=(rush_coin,), chandeliers=(ch_rush_far,), is_rush=True), vx=600.0)).reason == "jump_rush_coins"
 
     # 5. hit_ground_abort over a laser stays AIRBORNE and does not fire JUMP_TAP on next tick
     policy.reset()
