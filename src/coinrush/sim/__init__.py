@@ -10,6 +10,16 @@ from coinrush.sim.physics import (
     SimWorld,
     WorldConfig,
 )
+from coinrush.sim.runner import (
+    EpisodeResult,
+    SimSuiteReport,
+    TuneCandidateResult,
+    TuneResult,
+    evaluate_policy_suite,
+    score_report,
+    simulate_episode,
+    tune_bot_config,
+)
 from coinrush.sim.scenarios import (
     ScenarioTrack,
     generate_scenario,
@@ -20,6 +30,7 @@ from coinrush.sim.scenarios import (
 )
 
 __all__ = [
+    "EpisodeResult",
     "NoiseProfile",
     "ScenarioTrack",
     "SimChandelier",
@@ -27,11 +38,18 @@ __all__ = [
     "SimCollectible",
     "SimObstacle",
     "SimStepResult",
+    "SimSuiteReport",
     "SimWorld",
+    "TuneCandidateResult",
+    "TuneResult",
     "WorldConfig",
+    "evaluate_policy_suite",
     "generate_scenario",
     "make_chained_chandelier_scenario",
     "make_cliff_chandelier_scenario",
     "make_flat_safe_scenario",
     "make_laser_chandelier_scenario",
+    "score_report",
+    "simulate_episode",
+    "tune_bot_config",
 ]

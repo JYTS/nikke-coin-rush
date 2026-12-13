@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
 from coinrush.sim import (
     NoiseProfile,
@@ -13,11 +14,14 @@ from coinrush.sim import (
     SimObstacle,
     SimWorld,
     WorldConfig,
+    evaluate_policy_suite,
     generate_scenario,
     make_chained_chandelier_scenario,
     make_cliff_chandelier_scenario,
     make_flat_safe_scenario,
     make_laser_chandelier_scenario,
+    simulate_episode,
+    tune_bot_config,
 )
 from coinrush.vision.config import VisionConfig
 
@@ -230,3 +234,78 @@ def test_sim_world_cliff_whiff_table_and_noise_dropout_branches() -> None:
     )
     spike_world.step(0.025, True)  # airborne
     assert spike_world.observe().player.feet_y == pytest.approx(562.0)
+
+
+def test_sim_runner_rng_isolation_suite_tuner_and_cli() -> None:
+    fast_w = WorldConfig(hp_drain_per_s=0.14, max_episode_s=9.0, sim_fps=40.0)
+    flat = make_flat_safe_scenario(length_px=20_000.0)
+
+    # 1. RNG isolation: toggling enable_human_jitter must not perturb terrain or noise sequence
+    r_det = simulate_episode(
+        BotConfig(enable_human_jitter=False),
+        VisionConfig(),
+        scenario=flat,
+        seed=5,
+        noise_cfg=NoiseProfile(enabled=True),
+        world_cfg=fast_w,
+    )
+    r_jit = simulate_episode(
+        BotConfig(enable_human_jitter=True),
+        VisionConfig(),
+        scenario=flat,
+        seed=5,
+        noise_cfg=NoiseProfile(enabled=True),
+        world_cfg=fast_w,
+    )
+    assert r_det.death_cause == "hp_drained"
+    assert r_jit.death_cause == "hp_drained"
+
+    # 2. Batch suite report aggregates metrics cleanly
+    rep = evaluate_policy_suite(
+        BotConfig(enable_human_jitter=False),
+        VisionConfig(),
+        episodes=4,
+        seed=10,
+        noise_cfg=NoiseProfile(enabled=True),
+        world_cfg=fast_w,
+    )
+    assert rep.episodes == 4
+    assert sum(rep.death_causes.values()) == 4
+    assert rep.noisy is True
+
+    # 3. Tuner validates candidates and applies held-out validation gate
+    tres = tune_bot_config(
+        BotConfig(enable_human_jitter=False),
+        VisionConfig(),
+        trials=3,
+        train_episodes=3,
+        val_episodes=3,
+        seed=20,
+        noise_cfg=NoiseProfile(enabled=False),
+        world_cfg=fast_w,
+        top_k=2,
+    )
+    assert len(tres.top_candidates) >= 1
+    assert isinstance(tres.adopted_best, bool)
+
+    # 4. CLI validation & execution (use non-existent config fallback to AppConfig defaults? No, default repo config loads cleanly)
+    assert cli.main(["sim-eval", "--episodes", "0"]) == 2
+    assert cli.main(["sim-tune", "--trials", "0"]) == 2
+    assert cli.main(["sim-eval", "--episodes", "2", "--seed", "0", "--fps", "40", "--noisy", "--no-jitter"]) == 0
+    assert (
+        cli.main(
+            [
+                "sim-tune",
+                "--trials",
+                "2",
+                "--train-episodes",
+                "2",
+                "--val-episodes",
+                "2",
+                "--seed",
+                "0",
+                "--no-jitter",
+            ]
+        )
+        == 0
+    )

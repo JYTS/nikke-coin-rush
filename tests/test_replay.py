@@ -106,6 +106,8 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
         "bot-eval",
         "run",
         "run-report",
+        "sim-eval",
+        "sim-tune",
     }
     assert cli_main(["replay", "recordings/missing", "--speed", "0"]) == 2
 

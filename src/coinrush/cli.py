@@ -7,7 +7,7 @@ import logging
 import sys
 import time
 import tomllib
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -32,6 +32,7 @@ from coinrush.recorder import (
     Win32WindowProvider,
 )
 from coinrush.replay import run_replay
+from coinrush.sim import NoiseProfile, WorldConfig, evaluate_policy_suite, tune_bot_config
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
@@ -412,6 +413,90 @@ def cmd_run(
         return runner.run()
 
 
+def cmd_sim_eval(
+    cfg: AppConfig,
+    episodes: int,
+    seed: int,
+    fps: float,
+    noisy: bool,
+    no_jitter: bool,
+) -> int:
+    """Run closed-loop 2D simulation evaluation over procedural tracks."""
+    if episodes <= 0 or fps <= 0:
+        print("[错误] --episodes 和 --fps 必须大于 0。", file=sys.stderr)
+        return 2
+    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    rep = evaluate_policy_suite(
+        bot_cfg=bot_cfg,
+        vision_cfg=cfg.vision,
+        episodes=episodes,
+        seed=seed,
+        noise_cfg=NoiseProfile(enabled=noisy),
+        world_cfg=WorldConfig(sim_fps=fps),
+    )
+    print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
+    print(
+        f"  自然耗血结束: {rep.hp_drained_count}/{rep.episodes} ({rep.hp_drained_rate * 100:.1f}%) | "
+        f"坠崖: {rep.cliff_death_count} ({rep.cliff_death_rate * 100:.1f}%) | 致命碰撞: {rep.lethal_hit_count}"
+    )
+    print(
+        f"  距离: avg={rep.avg_distance_m:.1f}m min={rep.min_distance_m}m max={rep.max_distance_m}m | "
+        f"均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
+    )
+    print(f"  死因分布: {rep.death_causes}")
+    return 0
+
+
+def cmd_sim_tune(
+    cfg: AppConfig,
+    trials: int,
+    train_episodes: int,
+    val_episodes: int,
+    seed: int,
+    fps: float,
+    noisy: bool,
+    no_jitter: bool,
+) -> int:
+    """Run offline closed-loop BotConfig parameter search with held-out validation."""
+    if trials <= 0 or train_episodes <= 0 or val_episodes <= 0 or fps <= 0:
+        print("[错误] --trials, --train-episodes, --val-episodes, --fps 必须大于 0。", file=sys.stderr)
+        return 2
+    bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
+    res = tune_bot_config(
+        base_cfg=bot_cfg,
+        vision_cfg=cfg.vision,
+        trials=trials,
+        train_episodes=train_episodes,
+        val_episodes=val_episodes,
+        seed=seed,
+        noise_cfg=NoiseProfile(enabled=noisy),
+        world_cfg=WorldConfig(sim_fps=fps),
+    )
+    bv = res.base_val_report
+    wv = res.best_val_report
+    print(
+        f"=== 离线调参 ({trials} trials | train={train_episodes} val={val_episodes} | "
+        f"{fps:.0f} FPS noisy={noisy}) ==="
+    )
+    print(
+        f"  基线验证集: 自然耗血={bv.hp_drained_rate * 100:.1f}% 坠崖={bv.cliff_death_rate * 100:.1f}% "
+        f"均距={bv.avg_distance_m:.1f}m 均受伤={bv.avg_damage_hits:.2f} 均空钩={bv.avg_grapple_whiffs:.2f}"
+    )
+    print(
+        f"  推荐验证集: 自然耗血={wv.hp_drained_rate * 100:.1f}% 坠崖={wv.cliff_death_rate * 100:.1f}% "
+        f"均距={wv.avg_distance_m:.1f}m 均受伤={wv.avg_damage_hits:.2f} 均空钩={wv.avg_grapple_whiffs:.2f} "
+        f"| adopted={res.adopted_best}"
+    )
+    if res.adopted_best:
+        diffs = {
+            f.name: getattr(res.best_cfg, f.name)
+            for f in fields(bot_cfg)
+            if getattr(res.best_cfg, f.name) != getattr(bot_cfg, f.name)
+        }
+        print(f"  差异参数: {diffs}")
+    return 0
+
+
 def cmd_run_report(cfg: AppConfig, last_n: int | None = None) -> int:
     """Print aggregate statistics from runs.csv and event metadata."""
     if last_n is not None and last_n <= 0:
@@ -490,6 +575,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     rep_p = sub.add_parser("run-report", help="汇总 runs.csv 与事件黑匣子失误统计")
     rep_p.add_argument("--last", type=int, default=None, help="仅统计最近 N 局")
+
+    se_p = sub.add_parser("sim-eval", help="在 2D 闭环物理模拟器中批量评估当前策略")
+    se_p.add_argument("--episodes", type=int, default=30, help="仿真局数（默认 30）")
+    se_p.add_argument("--seed", type=int, default=0, help="随机种子（默认 0）")
+    se_p.add_argument("--fps", type=float, default=40.0, help="仿真帧率（默认 40）")
+    se_p.add_argument("--noisy", action="store_true", help="开启翻滚/遮挡/帧率抖动噪声模型")
+    se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
+
+    st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
+    st_p.add_argument("--trials", type=int, default=24, help="候选参数采样数量（默认 24）")
+    st_p.add_argument("--train-episodes", type=int, default=12, help="训练局数（默认 12）")
+    st_p.add_argument("--val-episodes", type=int, default=20, help="留出验证局数（默认 20）")
+    st_p.add_argument("--seed", type=int, default=0, help="随机种子（默认 0）")
+    st_p.add_argument("--fps", type=float, default=40.0, help="仿真帧率（默认 40）")
+    st_p.add_argument("--noisy", action="store_true", help="开启噪声模型")
+    st_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
     return parser
 
 
@@ -531,6 +632,19 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         )
     if args.command == "run-report":
         return cmd_run_report(cfg, args.last)
+    if args.command == "sim-eval":
+        return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter)
+    if args.command == "sim-tune":
+        return cmd_sim_tune(
+            cfg,
+            args.trials,
+            args.train_episodes,
+            args.val_episodes,
+            args.seed,
+            args.fps,
+            args.noisy,
+            args.no_jitter,
+        )
 
     parser.print_help(sys.stderr)
     return 2
