@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import sys
 import time
 import tomllib
@@ -422,8 +423,8 @@ def cmd_sim_eval(
     no_jitter: bool,
 ) -> int:
     """Run closed-loop 2D simulation evaluation over procedural tracks."""
-    if episodes <= 0 or fps <= 0:
-        print("[错误] --episodes 和 --fps 必须大于 0。", file=sys.stderr)
+    if episodes <= 0 or not math.isfinite(fps) or fps <= 0:
+        print("[错误] --episodes 和 --fps 必须为有限正数。", file=sys.stderr)
         return 2
     bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
     rep = evaluate_policy_suite(
@@ -458,8 +459,8 @@ def cmd_sim_tune(
     no_jitter: bool,
 ) -> int:
     """Run offline closed-loop BotConfig parameter search with held-out validation."""
-    if trials <= 0 or train_episodes <= 0 or val_episodes <= 0 or fps <= 0:
-        print("[错误] --trials, --train-episodes, --val-episodes, --fps 必须大于 0。", file=sys.stderr)
+    if trials <= 0 or train_episodes <= 0 or val_episodes <= 0 or not math.isfinite(fps) or fps <= 0:
+        print("[错误] --trials, --train-episodes, --val-episodes 和 --fps 必须为有限正数。", file=sys.stderr)
         return 2
     bot_cfg = replace(cfg.bot, enable_human_jitter=False) if no_jitter else cfg.bot
     res = tune_bot_config(

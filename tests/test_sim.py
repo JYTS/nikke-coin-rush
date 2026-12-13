@@ -6,6 +6,7 @@ import pytest
 
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
+from coinrush.config import AppConfig, validate_config
 from coinrush.sim import (
     NoiseProfile,
     SimChandelier,
@@ -20,6 +21,7 @@ from coinrush.sim import (
     make_cliff_chandelier_scenario,
     make_flat_safe_scenario,
     make_laser_chandelier_scenario,
+    score_report,
     simulate_episode,
     tune_bot_config,
 )
@@ -236,29 +238,50 @@ def test_sim_world_cliff_whiff_table_and_noise_dropout_branches() -> None:
     assert spike_world.observe().player.feet_y == pytest.approx(562.0)
 
 
-def test_sim_runner_rng_isolation_suite_tuner_and_cli() -> None:
+def test_sim_runner_rng_isolation_suite_tuner_and_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     fast_w = WorldConfig(hp_drain_per_s=0.14, max_episode_s=9.0, sim_fps=40.0)
-    flat = make_flat_safe_scenario(length_px=20_000.0)
 
-    # 1. RNG isolation: toggling enable_human_jitter must not perturb terrain or noise sequence
+    # 1. RNG isolation: toggling enable_human_jitter must leave noise/dt RNG draws identical
+    observed_dts: list[float] = []
+    orig_step = SimWorld.step
+
+    def _spy_step(self: SimWorld, dt: float, desired_space_down: bool):
+        observed_dts.append(round(dt, 9))
+        return orig_step(self, dt, desired_space_down)
+
+    monkeypatch.setattr(SimWorld, "step", _spy_step)
+    hazard_track = make_cliff_chandelier_scenario(cliff_x1=360.0, cliff_w=280.0, ch_offset_from_cliff_x1=190.0)
     r_det = simulate_episode(
         BotConfig(enable_human_jitter=False),
         VisionConfig(),
-        scenario=flat,
+        scenario=hazard_track,
         seed=5,
-        noise_cfg=NoiseProfile(enabled=True),
+        noise_cfg=NoiseProfile(enabled=True, somersault_curl_px=12.0, dropout_prob=0.05),
         world_cfg=fast_w,
     )
+    dts_det = list(observed_dts)
+    observed_dts.clear()
     r_jit = simulate_episode(
         BotConfig(enable_human_jitter=True),
         VisionConfig(),
-        scenario=flat,
+        scenario=hazard_track,
         seed=5,
-        noise_cfg=NoiseProfile(enabled=True),
+        noise_cfg=NoiseProfile(enabled=True, somersault_curl_px=12.0, dropout_prob=0.05),
         world_cfg=fast_w,
     )
-    assert r_det.death_cause == "hp_drained"
-    assert r_jit.death_cause == "hp_drained"
+    dts_jit = list(observed_dts)
+    n_cmp = min(len(dts_det), len(dts_jit))
+    assert n_cmp >= 20
+    assert dts_det[:n_cmp] == dts_jit[:n_cmp]
+    assert r_det == simulate_episode(
+        BotConfig(enable_human_jitter=False),
+        VisionConfig(),
+        scenario=hazard_track,
+        seed=5,
+        noise_cfg=NoiseProfile(enabled=True, somersault_curl_px=12.0, dropout_prob=0.05),
+        world_cfg=fast_w,
+    )
+    monkeypatch.undo()
 
     # 2. Batch suite report aggregates metrics cleanly
     rep = evaluate_policy_suite(
@@ -273,9 +296,10 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli() -> None:
     assert sum(rep.death_causes.values()) == 4
     assert rep.noisy is True
 
-    # 3. Tuner validates candidates and applies held-out validation gate
+    # 3. Tuner validates candidates and enforces held-out validation gate
+    base_cfg = BotConfig(enable_human_jitter=False)
     tres = tune_bot_config(
-        BotConfig(enable_human_jitter=False),
+        base_cfg,
         VisionConfig(),
         trials=3,
         train_episodes=3,
@@ -286,11 +310,31 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli() -> None:
         top_k=2,
     )
     assert len(tres.top_candidates) >= 1
-    assert isinstance(tres.adopted_best, bool)
+    for cand_res in tres.top_candidates:
+        validate_config(AppConfig(bot=cand_res.bot_cfg))
+        expected_adopt = (
+            cand_res.val_report.hp_drained_rate >= tres.base_val_report.hp_drained_rate
+            and cand_res.val_report.cliff_death_rate <= tres.base_val_report.cliff_death_rate
+            and score_report(cand_res.val_report) > score_report(tres.base_val_report)
+        )
+        assert cand_res.adopted is expected_adopt
+    validate_config(AppConfig(bot=tres.best_cfg))
+    if tres.adopted_best:
+        assert score_report(tres.best_val_report) > score_report(tres.base_val_report)
+        assert tres.best_val_report.hp_drained_rate >= tres.base_val_report.hp_drained_rate
+        assert tres.best_val_report.cliff_death_rate <= tres.base_val_report.cliff_death_rate
+    else:
+        assert tres.best_cfg == base_cfg
 
-    # 4. CLI validation & execution (use non-existent config fallback to AppConfig defaults? No, default repo config loads cleanly)
+    # 4. CLI validation (including 0 / inf / nan fps) & execution
     assert cli.main(["sim-eval", "--episodes", "0"]) == 2
+    assert cli.main(["sim-eval", "--fps", "0"]) == 2
+    assert cli.main(["sim-eval", "--fps", "inf"]) == 2
+    assert cli.main(["sim-eval", "--fps", "nan"]) == 2
     assert cli.main(["sim-tune", "--trials", "0"]) == 2
+    assert cli.main(["sim-tune", "--train-episodes", "0"]) == 2
+    assert cli.main(["sim-tune", "--val-episodes", "0"]) == 2
+    assert cli.main(["sim-tune", "--fps", "inf"]) == 2
     assert cli.main(["sim-eval", "--episodes", "2", "--seed", "0", "--fps", "40", "--noisy", "--no-jitter"]) == 0
     assert (
         cli.main(
