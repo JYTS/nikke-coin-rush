@@ -218,8 +218,10 @@ class BotPolicy:
             hit_ground_abort = (
                 hold_elapsed >= 0.06
                 and ts.grounded
+                and ts.eff_feet_y is not None
+                and ts.eff_feet_y >= 520.0
                 and (
-                    (p.player.detected and ts.eff_feet_y is not None and ts.eff_feet_y >= 560.0)
+                    (p.player.detected and ts.eff_feet_y >= 560.0)
                     or not self._has_cliff_in(p, -20.0, 140.0)
                 )
             )
@@ -261,6 +263,13 @@ class BotPolicy:
         ):
             self._state = "IDLE"
             self._last_land_t = ts.t
+        elif (
+            self._state == "IDLE"
+            and not ts.grounded
+            and ts.eff_feet_y is not None
+            and ts.eff_feet_y < 515.0
+        ):
+            self._state = "AIRBORNE"
 
         dj = self._latched_dist_jitter_px
 

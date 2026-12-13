@@ -22,7 +22,7 @@ class BotConfig:
     cliff_jump_min_px: float = 55.0
     cliff_jump_max_px: float = 80.0
     jump_cooldown_s: float = 0.22
-    grapple_after_jump_min_s: float = 0.055
+    grapple_after_jump_min_s: float = 0.105
     grapple_release_cooldown_s: float = 0.075
     grapple_approach_lead_s: float = 0.16
     grapple_min_dist_px: float = 165.0

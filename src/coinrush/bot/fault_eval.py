@@ -27,6 +27,7 @@ class FaultCaseResult:
     self_chandelier_grapples: int = 0
     false_interior_cliffs: int = 0
     missed_cliff_jumps: int = 0
+    midair_jump_taps: int = 0
     rush_stuck: bool = False
     rush_grounded_frames: int = 0
     rush_floor_band_frames: int = 0
@@ -40,6 +41,7 @@ class FaultCaseResult:
             self.self_chandelier_grapples == 0
             and self.false_interior_cliffs == 0
             and self.missed_cliff_jumps == 0
+            and self.midair_jump_taps == 0
             and not self.rush_stuck
         )
 
@@ -68,6 +70,10 @@ class FaultEvalReport:
     @property
     def total_missed_cliff_jumps(self) -> int:
         return sum(c.missed_cliff_jumps for c in self.cases)
+
+    @property
+    def total_midair_jump_taps(self) -> int:
+        return sum(c.midair_jump_taps for c in self.cases)
 
     @property
     def total_rush_stuck(self) -> int:
@@ -202,7 +208,18 @@ def _replay_clip(
         ):
             latest_cliff_edge_t = t
 
-        # 4. Track RUSH floor-band groundedness & action count (detect running in place on RUSH floor)
+        # 4. Catch ground-jump commands emitted while clearly airborne (burns mid-air grapple charge)
+        if (
+            dec.state == "JUMP_TAP"
+            and prev_state == "IDLE"
+            and dec.reason in ("jump_rush_chandelier", "jump_rush_coins", "jump_for_chandelier", "jump_obstacle", "jump_cliff")
+            and not ts.grounded
+            and ts.eff_feet_y is not None
+            and ts.eff_feet_y < 515.0
+        ):
+            result.midair_jump_taps += 1
+
+        # 5. Track RUSH floor-band groundedness & action count (detect running in place on RUSH floor)
         if perc.is_rush and not perc.is_transition:
             result.rush_frames += 1
             if ts.eff_feet_y is not None and ts.eff_feet_y >= (vision_cfg.floor_surface_y - 67.0):
@@ -229,6 +246,8 @@ def _replay_clip(
         notes.append(f"self_ch={result.self_chandelier_grapples}")
     if result.false_interior_cliffs > 0:
         notes.append(f"false_cliff={result.false_interior_cliffs}")
+    if result.midair_jump_taps > 0:
+        notes.append(f"midair_jump={result.midair_jump_taps}")
     result.note = ", ".join(notes) if notes else "ok"
     return result
 

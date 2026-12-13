@@ -562,6 +562,7 @@ def cmd_fault_eval(
         f"  自检假吊灯出爪={report.total_self_chandelier_grapples} | "
         f"光效假悬崖={report.total_false_interior_cliffs} | "
         f"悬崖漏跳={report.total_missed_cliff_jumps} | "
+        f"空中误起跳={report.total_midair_jump_taps} | "
         f"RUSH原地跑={report.total_rush_stuck}"
     )
     if report.failed_cases:

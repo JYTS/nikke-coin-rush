@@ -73,6 +73,7 @@ def test_fault_eval_passes_on_clean_synthetic_cases_and_detects_rush_stuck(tmp_p
     assert report_ok.total_cases == 2
     assert report_ok.total_rush_stuck == 0
     assert report_ok.total_missed_cliff_jumps == 0
+    assert report_ok.total_midair_jump_taps == 0
 
     # Raising grounded_y_min above RUSH standing feet (~537) simulates ground lock -> caught cleanly
     report_fail = evaluate_fault_bank(
