@@ -97,3 +97,42 @@ def test_fault_eval_cli_invocation_and_argument_validation(tmp_path: Path) -> No
     _write_jpg(run_dir / "frames" / "000000.jpg", f)
     _write_trace(run_dir / "bot_trace.csv", [0.0])
     assert cli.main(["fault-eval", str(run_dir), "--no-jitter"]) == 0
+
+
+def test_fault_eval_skips_corrupt_frames_and_catches_late_missed_cliff(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-20261213-000003"
+    (run_dir / "meta.json").parent.mkdir(parents=True, exist_ok=True)
+    (run_dir / "meta.json").write_text(json.dumps({"death_cause": "fell_in_cliff"}), encoding="utf-8")
+
+    # Early obstacle triggers JUMP_TAP at t=0.00..0.09, then a corrupt/wrong-shape frame is skipped,
+    # then cliff approaches at t=1.20 without a fresh evade (e.g. jump_cooldown_s=5.0 prevents 2nd jump)
+    for k in range(3):
+        f = _blank_frame()
+        _draw_hud(f, hp_frac=0.8)
+        _draw_floor(f, [(372, 908)])
+        _draw_player(f, cx=445, cy=528, with_eyes=True, shield=False)
+        cv2.rectangle(f, (530, 530), (575, 560), (25, 30, 210), -1)  # early table obstacle
+        _write_jpg(run_dir / "frames" / f"{k:06d}.jpg", f)
+
+    # Corrupt byte frame + wrong-resolution frame -> must be skipped safely without crashing
+    (run_dir / "frames" / "000003.jpg").write_bytes(b"not-a-jpeg")
+    small = np.zeros((100, 100, 3), dtype=np.uint8)
+    _write_jpg(run_dir / "frames" / "000004.jpg", small)
+
+    f_cliff = _blank_frame()
+    _draw_hud(f_cliff, hp_frac=0.8)
+    _draw_floor(f_cliff, [(372, 480)])  # cliff edge at +35px ahead of 445
+    _draw_player(f_cliff, cx=445, cy=528, with_eyes=True, shield=False)
+    _write_jpg(run_dir / "frames" / "000005.jpg", f_cliff)
+
+    _write_trace(run_dir / "bot_trace.csv", [0.00, 0.03, 0.06, 0.50, 0.80, 1.20])
+
+    # Long cooldown prevents jumping at the 2nd hazard: early obstacle jump MUST NOT mask it
+    report = evaluate_fault_bank(
+        [run_dir],
+        BotConfig(jump_cooldown_s=5.0, enable_human_jitter=False),
+        VisionConfig(),
+        seed=0,
+    )
+    assert report.passed is False
+    assert report.total_missed_cliff_jumps == 1

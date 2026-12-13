@@ -80,12 +80,15 @@ class FaultEvalReport:
 
 def _read_bgr_image(path: Path) -> np.ndarray | None:
     try:
-        data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
-    except OSError:
+        raw = path.read_bytes()
+        if not raw:
+            return None
+        img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, cv2.error):
         return None
-    if data.size == 0:
+    if img is None or img.shape != (720, 1280, 3) or img.dtype != np.uint8:
         return None
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    return img
 
 
 def _load_timestamps(trace_csv: Path, count: int, fallback_fps: float) -> list[float]:
@@ -107,10 +110,12 @@ def _load_timestamps(trace_csv: Path, count: int, fallback_fps: float) -> list[f
     return ts[:count]
 
 
-def _is_self_chandelier(ch: Chandelier, vcfg: VisionConfig) -> bool:
+def _is_self_chandelier(ch: Chandelier, vcfg: VisionConfig, eff_feet_y: float | None) -> bool:
     ch_w = ch.bbox.x2 - ch.bbox.x1
     narrow_self = (
-        ch.bbox.x1 > (vcfg.playfield_x1 + 8)
+        eff_feet_y is not None
+        and eff_feet_y < 395.0
+        and ch.bbox.x1 > (vcfg.playfield_x1 + 8)
         and ch_w < 110
         and abs(ch.dist_px) < 50.0
     )
@@ -141,8 +146,8 @@ def _replay_clip(
 
     result = FaultCaseResult(case_id=case_id, kind=kind, frames=len(frame_paths))
     prev_state = "IDLE"
-    jumped_in_clip = False
-    had_cliff_edge_window = False
+    last_evade_t: float | None = None
+    latest_cliff_edge_t: float | None = None
     notes: list[str] = []
 
     for img_path, t in zip(frame_paths, times):
@@ -153,8 +158,8 @@ def _replay_clip(
         ts = tracker.update(t, perc)
         dec = policy.step(ts)
 
-        if dec.state == "JUMP_TAP":
-            jumped_in_clip = True
+        if dec.state in ("JUMP_TAP", "GRAPPLING"):
+            last_evade_t = t
 
         # 1. Check narrow interior false cliffs in normal mode
         if not perc.is_rush and not perc.is_transition:
@@ -179,7 +184,7 @@ def _replay_clip(
                 )
             )
             has_real_target = any(
-                not _is_self_chandelier(ch, vision_cfg) and ch.dist_px >= 35.0
+                not _is_self_chandelier(ch, vision_cfg, ts.eff_feet_y) and ch.dist_px >= 35.0
                 for ch in ts.valid_chandeliers
             )
             if leaked_self or not has_real_target:
@@ -192,7 +197,7 @@ def _replay_clip(
             and perc.next_cliff_dist_px is not None
             and 0.0 <= perc.next_cliff_dist_px <= 55.0
         ):
-            had_cliff_edge_window = True
+            latest_cliff_edge_t = t
 
         # 4. Track RUSH floor-band groundedness & action count (detect running in place on RUSH floor)
         if perc.is_rush and not perc.is_transition:
@@ -206,9 +211,10 @@ def _replay_clip(
 
         prev_state = dec.state
 
-    if kind == "death_tail" and death_cause == "fell_in_cliff" and had_cliff_edge_window and not jumped_in_clip:
-        result.missed_cliff_jumps += 1
-        notes.append("missed_cliff_jump")
+    if kind == "death_tail" and death_cause == "fell_in_cliff" and latest_cliff_edge_t is not None:
+        if last_evade_t is None or (latest_cliff_edge_t - last_evade_t) > 0.25:
+            result.missed_cliff_jumps += 1
+            notes.append("missed_cliff_jump")
 
     if result.rush_floor_band_frames >= 15:
         grounded_rate = result.rush_grounded_frames / result.rush_floor_band_frames
