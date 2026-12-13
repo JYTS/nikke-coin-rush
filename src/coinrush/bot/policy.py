@@ -32,8 +32,8 @@ def _ray_intercepts_chandelier(
     x_hand = float(ref_x) + cfg.grapple_hand_dx_px
     ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
     ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
-    y_catch_lo = float(ch.bbox.y1) + 0.12 * ch_h
-    y_catch_hi = float(ch.bbox.y1) + 0.65 * ch_h
+    y_catch_lo = float(ch.bbox.y1) + 0.22 * ch_h
+    y_catch_hi = float(ch.bbox.y1) + 0.64 * ch_h
     x_pad_l = 0.10 * ch_w
     x_pad_r = 0.12 * ch_w
     step_s = 0.005
@@ -88,6 +88,7 @@ class BotPolicy:
         self._grapple_start_t = -math.inf
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
+        self._prev_ts_t: float | None = None
         self._latched_hold_jitter_s = 0.0
         self._latched_dist_jitter_px = self._sample_dist_jitter()
 
@@ -129,13 +130,21 @@ class BotPolicy:
     def _safe_below(self, p: FramePerception) -> bool:
         return (
             p.has_ground_under_player
-            and not self._has_obstacle_in(p, -40.0, 90.0)
-            and not self._has_cliff_in(p, -40.0, 90.0)
+            and not self._has_obstacle_in(p, -25.0, 110.0)
+            and not self._has_cliff_in(p, -10.0, 110.0)
         )
 
     def step(self, ts: TrackedState) -> ActionDecision:
         cfg = self._cfg
         p = ts.perception
+        prev_t = self._prev_ts_t
+        self._prev_ts_t = ts.t
+        dt_step = _clamp(ts.t - prev_t, 0.008, 0.05) if prev_t is not None else (1.0 / max(20.0, float(cfg.target_fps)))
+        eff_vy = (
+            min(cfg.max_fall_vy_px_s, ts.vy_px_s + 0.5 * cfg.gravity_px_s2 * min(dt_step, 0.04))
+            if (self._state != "GRAPPLING" and not ts.grounded and ts.vy_px_s != 0.0)
+            else ts.vy_px_s
+        )
 
         if p.state != GameState.PLAYING:
             self.reset()
@@ -149,7 +158,7 @@ class BotPolicy:
             max(cfg.grapple_max_dist_px, 345.0),
             cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
         )
-        fall_lead_px = max(0.0, ts.vy_px_s - 400.0) * cfg.grapple_vy_lead_s
+        fall_lead_px = max(0.0, eff_vy - 400.0) * cfg.grapple_vy_lead_s
         air_grapple_max = min(max(base_grapple_max, 345.0), base_grapple_max + fall_lead_px)
 
         # 1. Active jump tap hold
@@ -173,6 +182,12 @@ class BotPolicy:
             hit_max = hold_elapsed >= cfg.grapple_max_hold_s
             hit_uncond_cap = hold_elapsed >= (target_hold_s + 0.12)
             hit_target_safe = hold_elapsed >= target_hold_s and safe_below
+            hit_passed_safe = (
+                hold_elapsed >= 0.14
+                and safe_below
+                and any(-110.0 <= ch.dist_px <= -15.0 for ch in ts.valid_chandeliers)
+                and not any(-15.0 < ch.dist_px <= 220.0 for ch in ts.valid_chandeliers)
+            )
             has_high_collectible_ahead = any(
                 c.bbox.cy < 380.0 and 0.0 <= (c.bbox.cx - self._ref_x) <= 160.0
                 for c in p.collectibles
@@ -199,9 +214,15 @@ class BotPolicy:
                 and ts.eff_feet_y is not None
                 and ts.eff_feet_y <= 360.0
                 and ts.vy_px_s >= 350.0
-                and no_ch_under
             )
-            hit_ground_abort = hold_elapsed >= cfg.grapple_min_hold_s and ts.grounded
+            hit_ground_abort = (
+                hold_elapsed >= 0.06
+                and ts.grounded
+                and (
+                    (p.player.detected and ts.eff_feet_y is not None and ts.eff_feet_y >= 560.0)
+                    or not self._has_cliff_in(p, -20.0, 140.0)
+                )
+            )
             handoff_hi = air_grapple_max + ts.vx_px_s * max(cfg.grapple_release_cooldown_s, 0.12) + 40.0
             chain_min_hold_s = min(target_hold_s, max(cfg.grapple_min_hold_s, 350.0 / ts.vx_px_s))
             hit_chain_handoff = (
@@ -213,6 +234,7 @@ class BotPolicy:
                 hit_max
                 or hit_uncond_cap
                 or hit_target_safe
+                or hit_passed_safe
                 or hit_ceiling_safe
                 or hit_launched
                 or hit_post_apex_fall
@@ -248,13 +270,18 @@ class BotPolicy:
             and (ts.t - self._jump_release_t) >= cfg.grapple_after_jump_min_s
             and (ts.t - self._grapple_release_t) >= cfg.grapple_release_cooldown_s
         ):
+            eff_min_player_y = (
+                min(cfg.grapple_min_player_y, 270.0)
+                if (not p.has_ground_under_player and eff_vy > 200.0)
+                else cfg.grapple_min_player_y
+            )
             eff_max_player_y = (
                 max(cfg.grapple_max_player_y, 555.0)
                 if not p.has_ground_under_player
                 else cfg.grapple_max_player_y
             )
             height_ok = ts.eff_feet_y is None or (
-                cfg.grapple_min_player_y <= ts.eff_feet_y <= eff_max_player_y
+                eff_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
             if height_ok:
                 emergency_catch = ts.vy_px_s > 600.0 or not p.has_ground_under_player
@@ -267,28 +294,42 @@ class BotPolicy:
                 else:
                     max_catch_y = (
                         max(cfg.grapple_safe_catch_y, 560.0)
-                        if not p.has_ground_under_player
+                        if (
+                            not p.has_ground_under_player
+                            or self._has_cliff_in(p, -40.0, 260.0)
+                            or self._has_laser_in(p, -30.0, 180.0)
+                        )
                         else cfg.grapple_safe_catch_y
                     )
-                    ray_hi = cfg.grapple_ray_max_dist_px + eff_hi_jitter
+                    ray_hi = (
+                        cfg.grapple_ray_max_dist_px
+                        + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
+                        + eff_hi_jitter
+                    )
+                    ray_lo = (
+                        min(lo_ch, 15.0 + eff_lo_jitter)
+                        if (ts.eff_feet_y < 430.0 or not p.has_ground_under_player)
+                        else lo_ch
+                    )
                     in_window_emergency = (
-                        ts.vy_px_s > 600.0
+                        (eff_vy > 600.0 and (ts.eff_feet_y + 0.12 * eff_vy) >= 510.0)
                         or (not p.has_ground_under_player and ts.eff_feet_y >= 450.0)
                     )
                     allow_ray_extend = (
-                        ts.vy_px_s >= 450.0
+                        eff_vy >= 340.0
                         and (ts.t - self._jump_release_t) >= 0.14
                     )
+                    emergency_hi = min(hi_ch, 325.0 + eff_hi_jitter)
                     has_target_ch = any(
-                        (in_window_emergency and lo_ch <= ch.dist_px <= hi_ch)
+                        (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
                         or (
                             (
-                                lo_ch <= ch.dist_px <= hi_ch
+                                ray_lo <= ch.dist_px <= hi_ch
                                 or (allow_ray_extend and hi_ch < ch.dist_px <= ray_hi)
                             )
                             and _ray_intercepts_chandelier(
                                 ts.eff_feet_y,
-                                ts.vy_px_s,
+                                eff_vy,
                                 ts.vx_px_s,
                                 self._ref_x,
                                 ch,
@@ -316,8 +357,16 @@ class BotPolicy:
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
 
         # 5. Ground / edge jump check (never override AIRBORNE over a laser)
+        urgent_cliff_edge = bool(
+            p.player.detected
+            and p.has_ground_under_player
+            and p.next_cliff_dist_px is not None
+            and 0.0 <= p.next_cliff_dist_px <= 30.0
+            and ts.eff_feet_y is not None
+            and ts.eff_feet_y >= 560.0
+        )
         if (
-            (self._state == "IDLE" or ts.grounded)
+            (self._state == "IDLE" or ts.grounded or urgent_cliff_edge)
             and not (self._state == "AIRBORNE" and over_laser)
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
