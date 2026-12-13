@@ -514,8 +514,9 @@ def cmd_run_report(
     recheck_ocr: bool = False,
     json_output: bool = False,
     show_review: bool = False,
+    show_timing: bool = False,
 ) -> int:
-    """Print run quality, score statistics, and the optional review queue."""
+    """Print run quality, score statistics, and optional timing and review details."""
     for option, count in (("--last", last_n), ("--first", first_n)):
         if count is not None and count <= 0:
             print(f"[错误] {option} 必须大于 0。", file=sys.stderr)
@@ -560,6 +561,34 @@ def cmd_run_report(
             f"空钩 {summary['total_grapple_whiffs']} 次（{summary['grapple_whiff_runs']} 局） | "
             f"进 RUSH {summary['total_rush_entries']} 次（{summary['rush_runs']} 局）"
         )
+    if show_timing:
+        for record in summary["records"]:
+            run_id = record["run_dir"] or record["timestamp"]
+            timing = record["frame_timing"]
+            if timing is None:
+                print(f"  帧耗时 {run_id} | 无有效样本")
+                continue
+            source = "终局片段" if timing["source"] == "terminal_trace" else "运行期观测"
+            fps = timing["effective_fps"]
+            fps_s = f"{fps:.1f}" if fps is not None else "-"
+            slow = timing["slow_frame_count"]
+            threshold = timing["slow_frame_threshold_ms"]
+            slow_s = f"{slow} 帧（间隔 > {threshold:.1f} ms）" if slow is not None else "-"
+            print(f"  帧耗时 {run_id}（{source}）| 有效 FPS {fps_s} | 慢帧 {slow_s}")
+            metrics = []
+            for label, key in (
+                ("帧间隔", "frame_interval_ms"), ("抓图", "grab_ms"),
+                ("识别", "infer_ms"), ("决策至输入", "decision_to_input_ms"),
+            ):
+                metric = timing[key]
+                if metric is None:
+                    metrics.append(f"{label} -")
+                    continue
+                count = metric["count"]
+                sample_count = metric["sample_count"]
+                samples = f"{count} 样本" if count == sample_count else f"抽样 {sample_count}/{count}"
+                metrics.append(f"{label} {metric['p50_ms']:.1f}/{metric['p95_ms']:.1f} ms（{samples}）")
+            print(f"    P50/P95 | {' | '.join(metrics)}")
     if show_review:
         for record in summary["records"]:
             selected = record["selected"]
@@ -697,6 +726,7 @@ def build_parser() -> argparse.ArgumentParser:
     report_window.add_argument("--first", type=int, help="仅统计最早 N 局，复现历史批次")
     rep_p.add_argument("--recordings-dir", type=Path, help="读取指定录制目录，默认使用配置")
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
+    rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
@@ -766,6 +796,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_run_report(
             cfg, args.last, first_n=args.first, recordings_dir=args.recordings_dir,
             recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
+            show_timing=args.timing,
         )
     if args.command == "fault-eval":
         return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)

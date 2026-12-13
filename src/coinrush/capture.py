@@ -132,6 +132,7 @@ class Capture:
         return sct
 
     def close_thread(self) -> None:
+        self._local.playfield_bgr = None
         sct = getattr(self._local, "sct", None)
         if sct is not None:
             try:
@@ -257,8 +258,6 @@ class Capture:
             logger.warning("局部截图失败（可能处于锁屏/UAC/桌面切换状态）: %s", exc)
             return None
 
-        bgr = cv2.cvtColor(np.asarray(raw), cv2.COLOR_BGRA2BGR)
-
         key = (out_h, out_w, x1, x2)
         canvas = getattr(self._local, "canvas", None)
         if canvas is None or getattr(self._local, "canvas_key", None) != key:
@@ -276,9 +275,17 @@ class Capture:
         if was_clipped or dx1 != x1 or dx2 != x2 or dy1 != 0 or dy2 != out_h:
             canvas[:, x1:x2] = 0
 
-        dst_w = dx2 - dx1
-        dst_h = dy2 - dy1
-        if bgr.shape[1] != dst_w or bgr.shape[0] != dst_h:
-            bgr = cv2.resize(bgr, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
-        canvas[dy1:dy2, dx1:dx2] = bgr
+        dst = canvas[dy1:dy2, dx1:dx2]
+        bgra = np.asarray(raw)
+        if bgra.shape[:2] == dst.shape[:2]:
+            cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR, dst=dst)
+        else:
+            # Keep the original three-channel interpolation and overwrite the scratch
+            # image on every grab. Resizing directly into the canvas avoids a copy.
+            bgr = getattr(self._local, "playfield_bgr", None)
+            if bgr is None or bgr.shape[:2] != bgra.shape[:2]:
+                bgr = np.empty((*bgra.shape[:2], 3), dtype=np.uint8)
+                self._local.playfield_bgr = bgr
+            cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR, dst=bgr)
+            cv2.resize(bgr, (dst.shape[1], dst.shape[0]), dst=dst, interpolation=cv2.INTER_LINEAR)
         return canvas

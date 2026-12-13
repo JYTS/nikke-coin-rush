@@ -22,6 +22,7 @@ from coinrush.bot.flight_log import (
     classify_death,
     save_run_artifacts,
 )
+from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
@@ -138,6 +139,7 @@ class BotRunner:
         run_frames = 0
         run_grab_ms = 0.0
         run_infer_ms = 0.0
+        run_timing = RunTiming(bcfg.target_fps) if save_enabled else None
         prev_state = "IDLE"
         game_over_pending_frames = 0
         pending_settlement = False
@@ -161,7 +163,7 @@ class BotRunner:
 
         def _reset_run_stats() -> None:
             nonlocal in_run, run_start_t, run_start_observed, last_playing_t, run_jumps, run_grapples
-            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state
+            nonlocal run_max_vx, run_frames, run_grab_ms, run_infer_ms, prev_state, run_timing
             nonlocal game_over_pending_frames, pending_settlement, pending_settlement_t0, last_settlement_canvas
             nonlocal run_damage_hits, run_grapple_whiffs, run_rush_entries
             nonlocal dmg_consec, last_non_normal_t, last_dmg_event_t, last_whiff_event_t, last_rush_event_t
@@ -176,6 +178,8 @@ class BotRunner:
             run_frames = 0
             run_grab_ms = 0.0
             run_infer_ms = 0.0
+            if run_timing is not None:
+                run_timing = RunTiming(bcfg.target_fps)
             prev_state = "IDLE"
             game_over_pending_frames = 0
             pending_settlement = False
@@ -293,6 +297,8 @@ class BotRunner:
                 "avg_infer_ms": run_infer_ms / max(1, run_frames),
                 "config_snapshot": {"bot": asdict(bcfg), "vision": asdict(vcfg)},
             }
+            if run_timing is not None:
+                stats["frame_timing"] = run_timing.summary()
             if run_frames > 0 or s_canvas is not None:
                 completed_runs += 1
             _reset_run_stats()
@@ -377,9 +383,13 @@ class BotRunner:
                     now_t = time.perf_counter()
                     perc = terminal_guard.update(now_t, self._detector.analyze(canvas))
                     if self._hk.stop_event.is_set() or not self._hk.is_active:
+                        if run_timing is not None:
+                            run_timing.intervals.break_sequence()
                         continue
 
                     last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
+                    if run_timing is not None and not last_frame_playing:
+                        run_timing.intervals.break_sequence()
 
                     # Finalize previous run before recording confirmed gameplay on early restart.
                     if pending_settlement and not perc.is_transition and perc.state in (
@@ -396,6 +406,11 @@ class BotRunner:
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
 
+                    # Time the tracking, policy and dispatch path only for actual SPACE input samples.
+                    decision_t0 = (
+                        time.perf_counter() if run_timing is not None and last_frame_playing else None
+                    )
+                    input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
                     dec: ActionDecision = self._policy.step(ts)
 
@@ -408,8 +423,13 @@ class BotRunner:
                             _interrupt_observation()
                             self._hk.stop_event.wait(0.05)
                             continue
+                        input_sent = True
                     elif not dec.desired_space_down and is_down:
-                        self._ctrl.up("space")
+                        input_sent = self._ctrl.up("space")
+
+                    if run_timing is not None and decision_t0 is not None:
+                        input_ms = (time.perf_counter() - decision_t0) * 1000.0 if input_sent else None
+                        run_timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
 
