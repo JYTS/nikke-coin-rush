@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from statistics import median
 from typing import Sequence
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -308,6 +309,24 @@ def _write_meta(path: Path, meta: dict) -> None:
     path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def save_pickup_observation(out_root: Path, reason: str, evidence: dict) -> None:
+    """Persist an abandoned observation without adding a row to the score report."""
+    directory = out_root / "run-observations"
+    directory.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc)
+    path = directory / f"{now:%Y%m%dT%H%M%S%f}-{uuid4().hex}.json"
+    pending = path.with_suffix(".tmp")
+    try:
+        _write_meta(pending, {
+            "timestamp": now.isoformat(),
+            "ended_by": reason,
+            "run_stats": {"pickup_evidence": evidence},
+        })
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def save_run_artifacts(
     out_root: Path,
     entries: Sequence[TraceEntry],
@@ -507,7 +526,35 @@ def _trace_timing(run_dir: Path, stats: dict) -> dict | None:
     }
 
 
-def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None) -> dict:
+def _pickup_evidence(meta: dict, stats: dict) -> dict:
+    evidence = stats.get("pickup_evidence")
+    if isinstance(evidence, dict):
+        return evidence
+    events = meta.get("events")
+    starts = {
+        t for event in events if isinstance(event, dict) and event.get("kind") == "rush_entry"
+        and (t := _nonnegative_number(event.get("run_t"))) is not None
+    } if isinstance(events, list) else set()
+    return {
+        "source": "historical_rush_entry" if starts else "unavailable",
+        "items": None,
+        "tracks": None,
+        "rush": {
+            "reported_entry_count": _opt_int(stats.get("rush_entries")),
+            "observed_entry_count": len(starts) if starts else None,
+            "omitted_rounds": None,
+            "rounds": [
+                {"start_s": t, "end_s": None, "duration_s": None, "delta": None,
+                 "unknown_reason": "historical_entry_only"}
+                for t in sorted(starts)
+            ],
+        },
+    }
+
+
+def _review_row(
+    out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None, *, include_pickups: bool = False,
+) -> dict:
     directory = (row.get("run_dir") or "").strip()
     timestamp = (row.get("timestamp") or "").strip()
     run_dir = out_root / directory if directory else None
@@ -593,6 +640,7 @@ def _review_row(out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None 
         "grapple_whiffs": _opt_int(stats.get("grapple_whiffs")),
         "rush_entries": _opt_int(stats.get("rush_entries")),
         "frame_timing": frame_timing,
+        **({"pickup_evidence": _pickup_evidence(meta, stats)} if include_pickups else {}),
     }
 
 
@@ -606,6 +654,7 @@ def summarize_runs(
     *,
     first_n: int | None = None,
     recheck_ocr: bool = False,
+    include_pickups: bool = False,
 ) -> dict:
     """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
     out_root = Path(out_root)
@@ -631,10 +680,29 @@ def summarize_runs(
         rows = rows[-last_n:]
     if first_n is not None:
         rows = rows[:first_n]
+    extras = {}
+    if include_pickups:
+        observations = []
+        for path in sorted((out_root / "run-observations").glob("*.json")):
+            meta = _read_meta(path)
+            stats = meta.get("run_stats")
+            if isinstance(stats, dict) and isinstance(stats.get("pickup_evidence"), dict):
+                observations.append({
+                    "timestamp": meta.get("timestamp"), "ended_by": meta.get("ended_by"),
+                    "pickup_evidence": stats["pickup_evidence"],
+                })
+        if last_n is not None and last_n > 0:
+            observations = observations[-last_n:]
+        if first_n is not None:
+            observations = observations[:first_n]
+        extras["unfinished_pickup_observations"] = observations
     if not rows:
-        return {"count": 0, "records": []}
+        return {"count": 0, "records": [], **extras}
 
-    records = [_review_row(out_root, row, recheck_ocr, meta) for row, meta in rows]
+    records = [
+        _review_row(out_root, row, recheck_ocr, meta, include_pickups=include_pickups)
+        for row, meta in rows
+    ]
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
     ranked = [r["selected"] for r in complete if r["selected"]["confidence"] == "consistent"]
     dists = [r["distance_m"] for r in ranked]
@@ -686,4 +754,5 @@ def summarize_runs(
         "total_rush_entries": sum(rush),
         "avg_rush_entries": _mean(rush),
         "records": records,
+        **extras,
     }
