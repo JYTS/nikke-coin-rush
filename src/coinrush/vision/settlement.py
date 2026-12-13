@@ -138,7 +138,7 @@ def is_settlement_ready(
     frame_bgr: np.ndarray,
     vision_cfg: VisionConfig | None = None,
 ) -> bool:
-    """Return True when orange '重新开始', dark '返回', and black score rows are all visible."""
+    """Return True when TOTAL SCORE, DISTANCE/COIN rows, '返回', and '重新开始' are visible."""
     _validate_frame(frame_bgr)
     _ = vision_cfg
     roi = frame_bgr[600:670, 640:790]
@@ -146,13 +146,22 @@ def is_settlement_ready(
     orange = cv2.inRange(hsv, (8, 160, 160), (24, 255, 255))
     if int(cv2.countNonZero(orange)) < 1800:
         return False
-    ret_roi = frame_bgr[615:660, 505:630]
-    ret_dark = float((cv2.cvtColor(ret_roi, cv2.COLOR_BGR2GRAY) < 85).mean())
-    if ret_dark < 0.45:
+    # Check button interior vertically (612..642) to avoid false matches on card bottom border (>=645)
+    ret_roi = frame_bgr[612:642, 512:635]
+    ret_dark = float((cv2.cvtColor(ret_roi, cv2.COLOR_BGR2GRAY) < 100).mean())
+    if ret_dark < 0.40:
         return False
     rows_roi = frame_bgr[395:458, 500:780]
     rows_dark = float((cv2.cvtColor(rows_roi, cv2.COLOR_BGR2GRAY) < 45).mean())
-    return rows_dark >= 0.55
+    if rows_dark < 0.55:
+        return False
+    tot_roi = frame_bgr[468:532, 495:785]
+    tot_dark = float((cv2.cvtColor(tot_roi, cv2.COLOR_BGR2GRAY) < 85).mean())
+    if tot_dark < 0.12:
+        return False
+    score_hsv = cv2.cvtColor(frame_bgr[493:523, 540:725], cv2.COLOR_BGR2HSV)
+    score_yel = int(cv2.countNonZero(cv2.inRange(score_hsv, (14, 90, 150), (40, 255, 255))))
+    return score_yel >= 150
 
 
 def _clean_white_on_black(roi_bgr: np.ndarray) -> np.ndarray:
