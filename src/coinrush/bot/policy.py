@@ -267,7 +267,7 @@ class BotPolicy:
             self._state == "IDLE"
             and not ts.grounded
             and ts.eff_feet_y is not None
-            and ts.eff_feet_y < 515.0
+            and ts.eff_feet_y < 470.0
         ):
             self._state = "AIRBORNE"
 
@@ -377,9 +377,12 @@ class BotPolicy:
             p.player.detected
             and p.has_ground_under_player
             and p.next_cliff_dist_px is not None
-            and 0.0 <= p.next_cliff_dist_px <= 30.0
+            and 0.0 <= p.next_cliff_dist_px <= 45.0
             and ts.eff_feet_y is not None
-            and ts.eff_feet_y >= 560.0
+            and (
+                ts.eff_feet_y >= 555.0
+                or (ts.eff_feet_y >= 520.0 and abs(ts.vy_px_s) <= 250.0)
+            )
         )
         if (
             (self._state == "IDLE" or ts.grounded or urgent_cliff_edge)

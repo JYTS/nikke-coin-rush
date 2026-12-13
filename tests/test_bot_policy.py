@@ -1069,3 +1069,50 @@ def test_policy_scoring_priority_high_chandelier_and_speed_scaled_vital_pickups(
     pol._last_land_t = 2.90
     shield = Collectible(kind="shield", bbox=BBox(600, 440, 640, 480))
     assert pol.step(_ts(3.00, _perc(cliffs=(cliff_far,), next_cliff_dist_px=210.0, collectibles=(shield,)), vx=850.0)).desired_space_down is False
+
+
+def test_policy_idle_survives_509px_running_jitter_and_urgent_cliff_edge_covers_525px() -> None:
+    cfg = BotConfig(enable_human_jitter=False)
+    pol = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+
+    # 1. Single-frame ground-running jitter y=509 (>=470) must NOT flip IDLE -> AIRBORNE
+    d_jit = pol.step(
+        TrackedState(
+            1.00,
+            _perc(feet_y=509.0, has_ground=True, cliffs=(CliffSegment(579, 800),), next_cliff_dist_px=134.0),
+            734.0,
+            509.0,
+            0.0,
+            False,
+            (),
+        )
+    )
+    assert d_jit.state == "IDLE"
+    d_jump = pol.step(
+        TrackedState(
+            1.05,
+            _perc(feet_y=530.0, has_ground=True, cliffs=(CliffSegment(514, 800),), next_cliff_dist_px=69.0),
+            734.0,
+            530.0,
+            0.0,
+            False,
+            (),
+        )
+    )
+    assert d_jump.state == "JUMP_TAP" and d_jump.reason == "jump_cliff"
+
+    # 2. Even if AIRBORNE at y=526 with low |vy| <= 250 near cliff edge (nc=34 <= 45), urgent_cliff_edge jumps!
+    pol2 = BotPolicy(cfg, ref_player_x=445, rng=random.Random(0))
+    pol2._state = "AIRBORNE"
+    d_urg = pol2.step(
+        TrackedState(
+            2.00,
+            _perc(feet_y=526.0, detected=True, has_ground=True, cliffs=(CliffSegment(479, 700),), next_cliff_dist_px=34.0),
+            750.0,
+            526.0,
+            50.0,
+            False,
+            (),
+        )
+    )
+    assert d_urg.state == "JUMP_TAP" and d_urg.reason == "jump_cliff"

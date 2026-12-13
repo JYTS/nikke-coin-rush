@@ -215,7 +215,7 @@ def _replay_clip(
             and dec.reason in ("jump_rush_chandelier", "jump_rush_coins", "jump_for_chandelier", "jump_obstacle", "jump_cliff")
             and not ts.grounded
             and ts.eff_feet_y is not None
-            and ts.eff_feet_y < 515.0
+            and ts.eff_feet_y < 470.0
         ):
             result.midair_jump_taps += 1
 
