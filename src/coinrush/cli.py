@@ -34,7 +34,7 @@ from coinrush.recorder import (
     Win32WindowProvider,
 )
 from coinrush.replay import run_replay
-from coinrush.sim import NoiseProfile, WorldConfig, evaluate_policy_suite, tune_bot_config
+from coinrush.sim import NoiseProfile, SimSuiteReport, WorldConfig, evaluate_policy_suite, tune_bot_config
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
@@ -415,6 +415,16 @@ def cmd_run(
         return runner.run()
 
 
+def _format_sim_outcomes(rep: SimSuiteReport) -> str:
+    return (
+        f"自然耗血={rep.hp_drained_count}/{rep.episodes} ({rep.hp_drained_rate * 100:.1f}%) | "
+        f"超时={rep.time_limit_count}/{rep.episodes} ({rep.time_limit_rate * 100:.1f}%) | "
+        f"坠崖={rep.cliff_death_count} ({rep.cliff_death_rate * 100:.1f}%) | "
+        f"致命碰撞={rep.lethal_hit_count} | "
+        f"生存（历史口径）={rep.survival_count}/{rep.episodes} ({rep.survival_rate * 100:.1f}%)"
+    )
+
+
 def cmd_sim_eval(
     cfg: AppConfig,
     episodes: int,
@@ -437,15 +447,12 @@ def cmd_sim_eval(
         world_cfg=WorldConfig(sim_fps=fps),
     )
     print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
-    print(
-        f"  自然耗血结束: {rep.hp_drained_count}/{rep.episodes} ({rep.hp_drained_rate * 100:.1f}%) | "
-        f"坠崖: {rep.cliff_death_count} ({rep.cliff_death_rate * 100:.1f}%) | 致命碰撞: {rep.lethal_hit_count}"
-    )
+    print(f"  {_format_sim_outcomes(rep)}")
     print(
         f"  距离: avg={rep.avg_distance_m:.1f}m min={rep.min_distance_m}m max={rep.max_distance_m}m | "
-        f"均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
+        f"均时长={rep.avg_duration_s:.2f}s 均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
     )
-    print(f"  死因分布: {rep.death_causes}")
+    print(f"  终局分布: {rep.death_causes}")
     return 0
 
 
@@ -480,15 +487,13 @@ def cmd_sim_tune(
         f"=== 离线调参 ({trials} trials | train={train_episodes} val={val_episodes} | "
         f"{fps:.0f} FPS noisy={noisy}) ==="
     )
-    print(
-        f"  基线验证集: 自然耗血={bv.hp_drained_rate * 100:.1f}% 坠崖={bv.cliff_death_rate * 100:.1f}% "
-        f"均距={bv.avg_distance_m:.1f}m 均受伤={bv.avg_damage_hits:.2f} 均空钩={bv.avg_grapple_whiffs:.2f}"
-    )
-    print(
-        f"  推荐验证集: 自然耗血={wv.hp_drained_rate * 100:.1f}% 坠崖={wv.cliff_death_rate * 100:.1f}% "
-        f"均距={wv.avg_distance_m:.1f}m 均受伤={wv.avg_damage_hits:.2f} 均空钩={wv.avg_grapple_whiffs:.2f} "
-        f"| adopted={res.adopted_best}"
-    )
+    for label, report in (("基线验证集", bv), ("推荐验证集", wv)):
+        print(f"  {label} {_format_sim_outcomes(report)}")
+        print(
+            f"    均时长={report.avg_duration_s:.2f}s 均距={report.avg_distance_m:.1f}m "
+            f"均受伤={report.avg_damage_hits:.2f} 均空钩={report.avg_grapple_whiffs:.2f}"
+        )
+    print(f"  adopted={res.adopted_best}")
     if res.adopted_best:
         diffs = {
             f.name: getattr(res.best_cfg, f.name)

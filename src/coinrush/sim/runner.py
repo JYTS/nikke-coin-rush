@@ -46,6 +46,23 @@ class SimSuiteReport:
     avg_grapple_whiffs: float
     death_causes: dict[str, int]
 
+    @property
+    def time_limit_count(self) -> int:
+        return self.death_causes.get("time_limit", 0)
+
+    @property
+    def time_limit_rate(self) -> float:
+        return self.time_limit_count / max(1, self.episodes)
+
+    @property
+    def survival_count(self) -> int:
+        """Historical count of episodes ending without a fall or lethal hit."""
+        return self.hp_drained_count + self.time_limit_count
+
+    @property
+    def survival_rate(self) -> float:
+        return self.survival_count / max(1, self.episodes)
+
 
 @dataclass(frozen=True)
 class TuneCandidateResult:
@@ -197,10 +214,12 @@ def evaluate_policy_suite(
     return _aggregate_results(results, sim_fps=wcfg.sim_fps, noisy=ncfg.enabled)
 
 
-def score_report(rep: SimSuiteReport) -> tuple[float, float, float, float, float]:
-    """Lexicographic objective: maximize hp_drained, minimize cliff deaths/hits/whiffs, then distance."""
+def score_report(rep: SimSuiteReport) -> tuple[float, ...]:
+    """Rank longer lives before the historical survival and safety metrics."""
     return (
-        rep.hp_drained_rate,
+        rep.time_limit_rate,
+        rep.avg_duration_s,
+        rep.survival_rate,
         -rep.cliff_death_rate,
         -rep.avg_damage_hits,
         -rep.avg_grapple_whiffs,
@@ -272,7 +291,7 @@ def tune_bot_config(
         if cand is not None:
             candidates.append(cand)
 
-    scored_train: list[tuple[tuple[float, float, float, float, float], BotConfig, SimSuiteReport]] = []
+    scored_train: list[tuple[tuple[float, ...], BotConfig, SimSuiteReport]] = []
     for cand in candidates:
         rep = evaluate_policy_suite(
             cand,
@@ -300,7 +319,8 @@ def tune_bot_config(
             tracks=val_tracks,
         )
         ok_adopt = (
-            val_rep.hp_drained_rate >= base_val.hp_drained_rate
+            val_rep.survival_rate >= base_val.survival_rate
+            and val_rep.avg_duration_s >= base_val.avg_duration_s
             and val_rep.cliff_death_rate <= base_val.cliff_death_rate
             and score_report(val_rep) > score_report(base_val)
         )
