@@ -8,6 +8,8 @@ import pytest
 
 from coinrush.vision.settlement import (
     WinRtOcrBackend,
+    _ocr_rows,
+    _retry_ocr_rows,
     build_ocr_strip,
     is_settlement_ready,
     parse_ocr_lines,
@@ -108,11 +110,12 @@ def test_parse_ocr_lines_unanchored_positional_and_winrt_error_paths(
     res_mv = parse_ocr_lines(["402", "451", "SCORE ", "SCORE 98915", "SCORE H8Y15"])
     assert (res_mv.distance_m, res_mv.coin_point, res_mv.total_score) == (402, 451, 48415)
 
-    # Leading stylized '4' misread as '9' across all SCORE views (429755 -> 929755) auto-corrects via est
+    # A plausible digit substitution is still unsupported by these OCR readings.
     res_94 = parse_ocr_lines(["3191", "5371", "SCORE 929755", "SCORE 929755"])
-    assert res_94.total_score == 429755
+    assert res_94.total_score == 929755
+    assert res_94.confidence == "review"
 
-    # Missing coin_point still rejects implausibly small SCORE (< dist*95) and picks plausible candidate
+    # Keep the parsed score in the review record when a field is missing.
     res_nc = parse_ocr_lines(["1012", "SCORE )362'-15", "SCORE 136295"])
     assert res_nc.total_score == 136295
 
@@ -155,12 +158,13 @@ def test_fails_closed_on_ambiguous_fields_and_unproven_score_repairs() -> None:
     assert "implausible_total_score" in corrupt.review_reasons
 
     corrected = parse_ocr_lines(["3191", "5371", "SCORE 929755", "SCORE 929755"])
-    assert corrected.total_score == 429755
+    assert corrected.total_score == 929755
     assert corrected.raw_values == (3191, 5371, 929755)
-    assert "inferred_score_correction" in corrected.review_reasons
+    assert corrected.review_reasons == ("implausible_total_score",)
+    assert corrected.gold_coins is corrected.silver_coins is None
     assert corrected.confidence == "review"
 
-    disagree = parse_ocr_lines(["1074", "1560", "SCORE 133230", "SCORE 138280"])
+    disagree = parse_ocr_lines(["1074", "1560", "SCORE 133240", "SCORE 133240", "SCORE 138280"])
     assert "conflicting_score_candidates" in disagree.review_reasons
     assert disagree.confidence == "review"
 
@@ -168,13 +172,61 @@ def test_fails_closed_on_ambiguous_fields_and_unproven_score_repairs() -> None:
 def test_winrt_coordinates_keep_coin_row_when_distance_is_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    outputs = iter(("194\t3064\n300\tSCORE 245040\n440\t245040\n", ""))
+
     def recognize(*_args, **_kwargs):
-        return subprocess.CompletedProcess(
-            "powershell", 0, stdout="194\t3064\n300\tSCORE 245040\n440\t245040\n",
-        )
+        return subprocess.CompletedProcess("powershell", 0, stdout=next(outputs))
 
     monkeypatch.setattr(subprocess, "run", recognize)
     result = read_settlement(np.zeros((720, 1280, 3), dtype=np.uint8))
     assert result.raw_lines == ("3064", "SCORE 245040", "245040")
     assert (result.distance_m, result.coin_point, result.total_score) == (None, 3064, 245040)
     assert result.review_reasons == ("missing_distance_m",)
+
+
+def test_exact_rules_select_unique_ocr_combination_and_preserve_raw() -> None:
+    result = parse_ocr_lines([
+        "DIST 1360", "DIST 1363", "COIN 2274", "COIN 2273",
+        "SCORE 183935", "SCORE 183935", "SCORE 183985",
+    ])
+    assert result.confidence == "consistent"
+    assert (result.distance_m, result.coin_point, result.total_score) == (1363, 2273, 183985)
+    assert (result.gold_coins, result.silver_coins) == (908, 457)
+    assert result.raw_values == (1360, 2274, 183935)
+    assert result.ocr_candidates == ((1360, 1363), (2274, 2273), (183935, 183985))
+
+    disagreement = parse_ocr_lines(["DIST 100", "DIST 102", "COIN 101", "SCORE 12105"])
+    assert disagreement.confidence == "review"
+    assert disagreement.review_reasons == ("conflicting_distance_or_coin",)
+    assert disagreement.gold_coins is disagreement.silver_coins is None
+
+
+def test_winrt_uses_supplemental_crop_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    starts = np.cumsum([0, *(row.shape[0] for row in _retry_ocr_rows(frame, _ocr_rows(frame)))])
+    supplemental = [(5, "3191*"), (6, "SCORE H29755")]
+    primary = "194\t5371\n300\tSCORE 929755\n"
+    retry = "".join(f"{starts[row] + 5}\t{line}\n" for row, line in supplemental)
+    outputs = iter((primary, retry))
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess(
+        "powershell", 0, stdout=next(outputs),
+    ))
+
+    result = read_settlement(frame)
+    assert result.confidence == "consistent"
+    assert (result.distance_m, result.coin_point, result.total_score) == (3191, 5371, 429755)
+    assert result.raw_values == (3191, 5371, 929755)
+    assert (result.gold_coins, result.silver_coins) == (2095, 1181)
+    assert next(outputs, None) is None
+
+
+def test_winrt_keeps_first_pass_when_readings_already_validate(monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs = iter(("55\t1828\n194\t2513\n300\tSCORE 234885\n",))
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess(
+        "powershell", 0, stdout=next(outputs),
+    ))
+
+    result = read_settlement(np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert result.total_score == 234885
+    assert result.confidence == "consistent"
+    assert (result.gold_coins, result.silver_coins) == (988, 537)
