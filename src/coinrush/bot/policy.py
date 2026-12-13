@@ -271,13 +271,21 @@ class BotPolicy:
                         else cfg.grapple_safe_catch_y
                     )
                     ray_hi = cfg.grapple_ray_max_dist_px + eff_hi_jitter
-                    low_cliff_emergency = (
-                        (not p.has_ground_under_player and ts.eff_feet_y >= 450.0)
-                        or (ts.vy_px_s > 900.0 and ts.eff_feet_y >= 380.0)
+                    in_window_emergency = (
+                        ts.vy_px_s > 600.0
+                        or (not p.has_ground_under_player and ts.eff_feet_y >= 450.0)
+                    )
+                    allow_ray_extend = (
+                        ts.vy_px_s >= 450.0
+                        and (ts.t - self._jump_release_t) >= 0.14
                     )
                     has_target_ch = any(
-                        (
-                            lo_ch <= ch.dist_px <= ray_hi
+                        (in_window_emergency and lo_ch <= ch.dist_px <= hi_ch)
+                        or (
+                            (
+                                lo_ch <= ch.dist_px <= hi_ch
+                                or (allow_ray_extend and hi_ch < ch.dist_px <= ray_hi)
+                            )
                             and _ray_intercepts_chandelier(
                                 ts.eff_feet_y,
                                 ts.vy_px_s,
@@ -288,7 +296,6 @@ class BotPolicy:
                                 max_catch_y,
                             )
                         )
-                        or (low_cliff_emergency and lo_ch <= ch.dist_px <= hi_ch)
                         for ch in ts.valid_chandeliers
                     )
                 if has_target_ch:

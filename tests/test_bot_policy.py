@@ -406,17 +406,45 @@ def test_policy_over_laser_airborne_guard_fall_lead_blueprint_and_safe_coins() -
     policy.step(_ts(1.50, _perc(obstacles=(laser,)), vx=852.0))
     policy.step(_ts(1.60, _perc(feet_y=450.0, obstacles=(laser,)), vx=852.0, grounded=False))
     ch_fast = Chandelier(bbox=BBox(725, 252, 871, 325), anchor_x=798.0, anchor_y=325.0, dist_px=353.0)
+    # 1) 0.084s right after tap_release with noisy vy=-16 must NOT fire at dist=328 (worth=True via laser)
+    ch_post_jump = Chandelier(bbox=BBox(700, 252, 846, 320), anchor_x=773.0, anchor_y=320.0, dist_px=328.0)
+    d_post_jump = policy.step(
+        TrackedState(1.684, _perc(feet_y=476.7, has_ground=False, obstacles=(laser,), chandeliers=(ch_post_jump,)), 670.1, 476.7, -16.2, False, (ch_post_jump,))
+    )
+    assert d_post_jump.desired_space_down is False
+    # 2) Independent dt < 0.14 guard: even when vy=706 >= 450 and ray hits, dist=353 stays blocked before 0.14s
+    d_early_dt = policy.step(
+        TrackedState(1.684, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
+    )
+    assert d_early_dt.desired_space_down is False
+    # 3) Independent vy < 450 guard: even at dt=0.16 >= 0.14 when ray hits, vy=200 < 450 stays blocked at dist=328
+    d_slow_vy = policy.step(
+        TrackedState(1.76, _perc(feet_y=476.7, has_ground=False, obstacles=(laser,), chandeliers=(ch_post_jump,)), 670.1, 476.7, 200.0, False, (ch_post_jump,))
+    )
+    assert d_slow_vy.desired_space_down is False
+    # 4) Both dt >= 0.14 and vy >= 450 satisfied: ray_hi extension fires early at dist=353
     d_fast = policy.step(
-        TrackedState(1.68, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
+        TrackedState(1.76, _perc(feet_y=380.0, obstacles=(laser,), chandeliers=(ch_fast,)), 852.0, 380.0, 706.0, False, (ch_fast,))
     )
     assert d_fast.desired_space_down is True
     assert d_fast.reason == "grapple_chandelier"
+
+    # Fast-fall within C15 [lo_ch, hi_ch] (y=376, vy=1212, dist=301) must fire immediately without 380px veto
+    policy.reset()
+    policy.step(_ts(1.78, _perc(next_cliff_dist_px=60.0), vx=742.4))
+    policy.step(_ts(1.88, _perc(feet_y=450.0, has_ground=False), vx=742.4, grounded=False))
+    cliff_high = CliffSegment(x1=360, x2=900)
+    ch_ff = Chandelier(bbox=BBox(673, 252, 819, 324), anchor_x=746.0, anchor_y=324.0, dist_px=301.0)
+    d_ff = policy.step(
+        TrackedState(2.04, _perc(feet_y=376.0, has_ground=False, cliffs=(cliff_high,), chandeliers=(ch_ff,)), 742.4, 376.0, 1212.0, False, (ch_ff,))
+    )
+    assert d_ff.desired_space_down is True
+    assert d_ff.reason == "grapple_chandelier"
 
     # High-altitude open cliff (y=330, vy=0, has_ground=False) must NOT bypass 2D ray via emergency fallback
     policy.reset()
     policy.step(_ts(1.80, _perc(next_cliff_dist_px=60.0), vx=700.0))
     policy.step(_ts(1.90, _perc(feet_y=400.0, has_ground=False), vx=700.0, grounded=False))
-    cliff_high = CliffSegment(x1=360, x2=900)
     ch_early = Chandelier(bbox=BBox(635, 252, 781, 325), anchor_x=708.0, anchor_y=325.0, dist_px=240.0)
     d_cliff_high = policy.step(
         TrackedState(1.98, _perc(feet_y=330.0, has_ground=False, cliffs=(cliff_high,), chandeliers=(ch_early,)), 700.0, 330.0, 0.0, False, (ch_early,))
