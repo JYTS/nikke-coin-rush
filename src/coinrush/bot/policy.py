@@ -217,12 +217,10 @@ class BotPolicy:
                 cfg.grapple_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
             if height_ok:
-                lo_ch = cfg.grapple_min_dist_px + dj
-                eff_hi_jitter = (
-                    max(0.0, dj)
-                    if (ts.vy_px_s > 600.0 or not p.has_ground_under_player)
-                    else dj
-                )
+                emergency_catch = ts.vy_px_s > 600.0 or not p.has_ground_under_player
+                eff_lo_jitter = min(0.0, dj) if emergency_catch else dj
+                eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
+                lo_ch = cfg.grapple_min_dist_px + eff_lo_jitter
                 hi_ch = air_grapple_max + eff_hi_jitter
                 has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
                 if has_target_ch:

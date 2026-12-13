@@ -557,6 +557,21 @@ def test_policy_c12_hit_launched_and_ground_abort_and_jump_guards() -> None:
     assert d_jit.desired_space_down is True
     assert d_jit.reason == "grapple_chandelier"
 
+    # Symmetric check: positive dist jitter (+8 -> unguarded lo_ch=173) must not shrink lo_ch below 165 over open cliff
+    class _MaxRng(random.Random):
+        def uniform(self, a: float, b: float) -> float:
+            return b
+
+    max_policy = BotPolicy(jit_cfg, ref_player_x=445, rng=_MaxRng(0))
+    max_policy.step(_ts(9.00, _perc(next_cliff_dist_px=60.0), vx=840.0))
+    assert max_policy.step(_ts(9.10, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,)), vx=840.0, grounded=False)).reason == "tap_release"
+    ch_near = Chandelier(bbox=BBox(563, 210, 663, 290), anchor_x=613.0, anchor_y=290.0, dist_px=168.0)
+    d_near = max_policy.step(
+        TrackedState(9.18, _perc(feet_y=450.0, has_ground=False, cliffs=(cliff,), chandeliers=(ch_near,)), 840.0, 450.0, 200.0, False, (ch_near,))
+    )
+    assert d_near.desired_space_down is True
+    assert d_near.reason == "grapple_chandelier"
+
 
 def test_tracker_multiframe_vx_anchor_eliminates_sub_48ms_aliasing() -> None:
     cfg = BotConfig(default_vx_px_s=500.0, min_vx_px_s=420.0, vx_ema_alpha=0.5)
