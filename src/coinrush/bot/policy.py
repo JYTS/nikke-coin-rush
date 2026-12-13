@@ -284,7 +284,7 @@ class BotPolicy:
                 eff_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
             if height_ok:
-                emergency_catch = ts.vy_px_s > 600.0 or not p.has_ground_under_player
+                emergency_catch = eff_vy > 600.0 or not p.has_ground_under_player
                 eff_lo_jitter = min(0.0, dj) if emergency_catch else dj
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
                 lo_ch = cfg.grapple_min_dist_px + eff_lo_jitter
