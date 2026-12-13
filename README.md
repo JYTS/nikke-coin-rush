@@ -45,9 +45,55 @@ $env:PYTHONPATH = "src"
 .venv\Scripts\python run.py run --auto-start
 ```
 
-默认跑一局，加 `--max-runs 2` 可预设两局。脚本只在游戏处于前台并识别到可重开的结算页时点击，每局只点击一次。点击后通过倒计时和实际游玩画面确认开局，漏看倒计时时也可用连续的近满血落地画面确认。默认 `F8` 暂停或继续，`F9` 急停。局中暂停或失焦后可继续当前局，结算后结束批次。
+默认跑一局，加 `--max-runs 2` 可预设两局。脚本只在游戏处于前台并识别到可重开的结算页时点击，每局只点击一次。点击后通过倒计时和实际游玩画面确认开局，漏看倒计时时也可用连续的近满血落地画面确认。默认 `F8` 暂停或继续，`F9` 急停。局中按 F8 暂停或失焦后，可以恢复当前局，该局结算后即结束批次。运行顺利时，脚本在达到预设局数后结束批次。每版实机成绩验证安排 1～2 局，先用历史记录做独立回放。
 
-自动启动的开局窗口为北京时间 00:00 至 03:55。等待结算页、开局确认或恢复各最多 90 秒，暂停期间等待计时照常。每局从点击起最多 5 分钟，到当天 04:00 松键退出。普通 `run` 仍通过 `F8` 启动。
+自动启动要求距北京时间当天 04:00 至少还有 5 分钟才会开新局。临近 04:00 时结束本轮验证。等待结算页、开局确认或恢复各最多 90 秒，暂停期间等待计时照常。每局从点击起最多 5 分钟，到当天 04:00 松键退出。普通 `run` 仍通过 `F8` 启动。
+
+## 离线回归
+
+在待验证的工作树根目录运行。独立工作树可将 `$py` 指向已有虚拟环境的 Python。pytest 会按项目配置加载当前工作树的 `src`，`run.py` 也从本工作树加载源码。
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -m pytest -q
+if ($LASTEXITCODE -ne 0) { throw 'pytest failed' }
+
+# 固定种子 0～39 的标准生存对照
+foreach ($simArgs in @(
+    ,@('--fps', '40', '--no-jitter')
+    ,@('--fps', '40', '--no-jitter', '--noisy')
+    ,@('--fps', '30', '--noisy')
+    ,@('--fps', '40', '--noisy')
+)) {
+    & $py run.py sim-eval --episodes 40 --seed 0 @simArgs
+    if ($LASTEXITCODE -ne 0) { throw 'survival simulation failed' }
+}
+
+# 可复跑的留出组，种子 73000～73039，带噪声和默认策略抖动
+foreach ($fps in 30, 40, 16.5) {
+    & $py run.py sim-eval --scoring --episodes 40 --seed 73000 --fps $fps --noisy
+    if ($LASTEXITCODE -ne 0) { throw 'scoring simulation failed' }
+}
+```
+
+单测使用合成帧、Fake 后端与临时目录。对照仿真时固定种子、帧率、噪声和策略抖动设置。标准生存组记录 HP 耗尽、到达时限、坠崖、致命碰撞与平均存活时长。收益组另记估算分数的均值、中位数和拾取统计。仿真命令成功退出表示计算完成，新旧策略的变化需要按同组指标比较。
+
+### 可选的历史录制回归
+
+已有历史录制时，可以独立运行以下只读命令。示例以 2026 年 12 月 14 日的固定批次为准，复核时可按已有数据调整截止日期和局数。
+
+```powershell
+& $py run.py fault-eval --no-jitter --through 20261214-024255
+& $py run.py run-report --first 68 --recheck-ocr --review
+& $py run.py run-report --last 10 --timing --pickups
+```
+
+- `fault-eval --through` 从配置的录制目录筛选跑局，包含截止时刻。复跑时核对有效样本、有效帧、缺失或损坏数据、故障计数和终局输入。命令遇到回归失败、空样本或全部不可用时返回非零。
+- `run-report --recheck-ocr` 只读重识别已有结算图。`--review` 列出待复核项，`--first` 和 `--last` 分别选择最早和最近的批次。
+- `--timing` 报告逐局帧耗时 P50/P95、有效 FPS 和慢帧。`--pickups` 显示拾取证据、逐轮 RUSH 收益和中断记录。旧录制缺少观测时按未知处理。
+- 若录制位于另一目录，给 `run-report` 添加 `--recordings-dir`。给 `fault-eval` 使用 `run.py --config <配置路径> fault-eval ...`，将配置副本的 `[recording].dir` 指向录制目录。录制数据可以留在原处。
+
+基线及实机快照见[项目进度](docs/PROJECT_PROGRESS.md)。专题说明见[拾取路线](docs/SCORE_ROUTING.md)、[道具和 RUSH 观测](docs/PICKUP_EVIDENCE.md)、[急坠测速与抓灯](docs/FALL_SPEED_WINDOW.md)及[计分仿真模型](src/coinrush/sim/SCORING.md)。
 
 ## 录制说明（人工游玩采样）
 
