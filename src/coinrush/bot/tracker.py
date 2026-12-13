@@ -203,7 +203,12 @@ class PerceptionTracker:
         self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
 
-        land_y_min = max(cfg.grounded_y_min, 520.0) if self._was_grounded else max(cfg.grounded_y_min, 542.0)
+        if perception.is_rush:
+            land_y_min = cfg.grounded_y_min
+        elif self._was_grounded:
+            land_y_min = max(cfg.grounded_y_min, 520.0)
+        else:
+            land_y_min = max(cfg.grounded_y_min, 542.0)
         raw_grounded = bool(
             perception.has_ground_under_player
             and eff_feet_y is not None
@@ -250,9 +255,19 @@ class PerceptionTracker:
         else:
             vy_px_s = self._vy_ema
 
-        # 4. Filter false chandeliers near somersaulting Ade unless matched to prior valid track
+        # 4. Filter false chandeliers near somersaulting Ade (unclipped narrow self-bleed or unmatched)
         valid_chandeliers: list[Chandelier] = []
         for ch in perception.chandeliers:
+            ch_w = ch.bbox.x2 - ch.bbox.x1
+            narrow_self_bleed = (
+                ch.bbox.x1 > (vcfg.playfield_x1 + 8)
+                and ch_w < 110
+                and abs(ch.dist_px) < 50.0
+                and eff_feet_y is not None
+                and eff_feet_y < 395.0
+            )
+            if narrow_self_bleed:
+                continue
             near_high_ade = (
                 ch.dist_px < 90.0
                 and eff_feet_y is not None
