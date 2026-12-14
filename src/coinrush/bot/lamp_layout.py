@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
+from coinrush.bot.lamp_flight import ReleaseFlightObserver
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, GameState
@@ -276,8 +277,11 @@ class LampObserver:
         self._omitted_encounters = 0
         self._last_t: float | None = None
         self._last_vx = 0.0
+        self._release_flight = ReleaseFlightObserver(vision)
 
-    def observe(self, ts: TrackedState, reason: str, space_pressed: bool) -> None:
+    def observe(
+        self, ts: TrackedState, reason: str, space_pressed: bool, *, space_released: bool = False,
+    ) -> None:
         p = ts.perception
         if p.state != GameState.PLAYING or p.is_transition or p.is_rush:
             self.interrupt("transition" if p.is_transition else "rush" if p.is_rush else p.state.value)
@@ -323,10 +327,16 @@ class LampObserver:
             self._lamps(scene, ts)
             self._cover(scene, ts)
             self._freeze(scene, ts)
-            if crossed:
-                self._finish("crossed", None)
+        self._release_flight.observe(
+            ts, reason, space_pressed=space_pressed, space_released=space_released,
+            over_cliff=(scene is not None and scene.kind == "cliff" and scene.saw_void
+                        and not p.has_ground_under_player),
+        )
+        if scene is not None and crossed:
+            self._finish("crossed", None)
 
     def interrupt(self, reason: str) -> None:
+        self._release_flight.interrupt(reason)
         self._finish("interrupted", reason)
         self._last_t = None
         self._last_vx = 0.0
@@ -344,6 +354,7 @@ class LampObserver:
         return {
             "schema_version": SCHEMA_VERSION, "encounters": deepcopy(records),
             "omitted_encounters": omitted,
+            "release_flight": deepcopy(self._release_flight.summary()),
         }
 
     def _start(self, ts: TrackedState) -> _Scene | None:
@@ -572,6 +583,8 @@ class LampObserver:
 
     def _finish(self, outcome: str, reason: str | None) -> None:
         if self._scene is not None:
+            if self._scene.kind == "cliff":
+                self._release_flight.interrupt(reason or "scene_end")
             record = self._record(self._scene, outcome, reason)
             if record is not None:
                 if len(self._records) < _MAX_ENCOUNTERS:

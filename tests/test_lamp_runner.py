@@ -148,9 +148,9 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
             self.calls = []
             observers.append(self)
 
-        def observe(self, tracked, reason, space_pressed):
+        def observe(self, tracked, reason, space_pressed, *, space_released=False):
             self.calls.append(("observe", reason, space_pressed))
-            super().observe(tracked, reason, space_pressed)
+            super().observe(tracked, reason, space_pressed, space_released=space_released)
 
         def interrupt(self, reason):
             self.calls.append(("interrupt", reason))
@@ -252,7 +252,7 @@ def test_lamp_recording_can_be_disabled_in_config(tmp_path):
 
 def test_lamp_observer_failure_preserves_input_and_key_release(monkeypatch, tmp_path):
     class BrokenObserver(lamp_layout.LampObserver):
-        def observe(self, *_args):
+        def observe(self, *_args, **_kwargs):
             raise RuntimeError("synthetic observer failure")
 
     monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")

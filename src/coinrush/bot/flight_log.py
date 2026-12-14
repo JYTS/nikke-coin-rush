@@ -25,6 +25,7 @@ import numpy as np
 
 from coinrush import __version__
 from coinrush.bot.frame_timing import FrameIntervals
+from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.policy import ActionDecision, _overlaps_rel
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -596,7 +597,7 @@ def _pickup_evidence(meta: dict, stats: dict) -> dict:
     }
 
 
-def _lamp_evidence(stats: dict) -> dict | None:
+def _lamp_evidence(stats: dict, *, include_flight: bool = False) -> dict | None:
     evidence = stats.get("lamp_evidence")
     if not isinstance(evidence, dict):
         return None
@@ -608,19 +609,22 @@ def _lamp_evidence(stats: dict) -> dict | None:
         not isinstance(entry, dict) or entry.get("kind") not in ("cliff", "laser") for entry in encounters
     ):
         return None
+    if include_flight and "release_flight" in evidence:
+        return {**evidence, "release_flight": read_release_flight(evidence["release_flight"])}
     return evidence
 
 
 def lamp_encounter_counts(encounters: list[dict]) -> dict[str, int]:
     """Summarize predictions, observations and crossing outcomes independently."""
     predicted = [entry for entry in encounters if entry.get("prediction") == "multi"]
+    verifiable = [entry for entry in predicted if not entry.get("first_lamp_conflict")]
     crossed = sum(entry.get("outcome") == "crossed" for entry in encounters)
     return {
         "encounters": len(encounters),
         "predicted_multi": len(predicted),
         "observed_multi": sum(entry.get("observed") == "multi" for entry in encounters),
-        "matched_multi": sum(entry.get("observed") == "multi" for entry in predicted),
-        "predicted_multi_observed_single": sum(entry.get("observed") == "single" for entry in predicted),
+        "matched_multi": sum(entry.get("observed") == "multi" for entry in verifiable),
+        "predicted_multi_observed_single": sum(entry.get("observed") == "single" for entry in verifiable),
         "crossed": crossed,
         "unconfirmed": len(encounters) - crossed,
         "interrupted": sum(entry.get("outcome") == "interrupted" for entry in encounters),
@@ -721,7 +725,7 @@ def _review_row(
                     selected, source = recheck, "settlement_image"
 
     completion = _completion(stats, selected)
-    lamps = _lamp_evidence(stats) if include_lamps or include_lamp_counts else None
+    lamps = _lamp_evidence(stats, include_flight=include_lamps) if include_lamps or include_lamp_counts else None
     frame_timing = stats.get("frame_timing")
     if not isinstance(frame_timing, dict):
         frame_timing = _trace_timing(run_dir, stats) if run_dir is not None else None
@@ -819,7 +823,7 @@ def summarize_runs(
             info = {"timestamp": meta.get("timestamp"), "ended_by": meta.get("ended_by")}
             if include_pickups and isinstance(stats.get("pickup_evidence"), dict):
                 unfinished["pickup"].append({**info, "pickup_evidence": stats["pickup_evidence"]})
-            if include_lamps and (evidence := _lamp_evidence(stats)) is not None:
+            if include_lamps and (evidence := _lamp_evidence(stats, include_flight=True)) is not None:
                 unfinished["lamp"].append({**info, "lamp_evidence": evidence})
         for kind, enabled in (("pickup", include_pickups), ("lamp", include_lamps)):
             if enabled:
@@ -828,6 +832,8 @@ def summarize_runs(
                     observations = observations[-last_n:]
                 extras[f"unfinished_{kind}_observations"] = observations[:first_n]
     if not rows:
+        if include_lamps:
+            extras["lamp_release_flight"] = release_flight_metrics(())
         return {
             "count": 0,
             "records": [],
@@ -850,6 +856,10 @@ def summarize_runs(
         if cached_lamp_counts:
             record["lamp_counts"] = clip_lamp_counts.get(row["run_dir"])
         records.append(record)
+    if include_lamps:
+        extras["lamp_release_flight"] = release_flight_metrics(
+            (record["lamp_evidence"] or {}).get("release_flight") for record in records
+        )
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
     ranked = [r["selected"] for r in records if is_ranked_run(r)]
     dists = [r["distance_m"] for r in ranked]

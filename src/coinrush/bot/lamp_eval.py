@@ -15,6 +15,7 @@ from statistics import median
 from coinrush.bot.config import BotConfig
 from coinrush.bot.fault_eval import _load_trace, _read_bgr_image, discover_run_dirs
 from coinrush.bot.flight_log import _csv_only_meta
+from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.lamp_layout import (
     MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, MAX_SCENE_MS, SCHEMA_VERSION,
     LampFeature, LampObserver, LampSample, recommend,
@@ -66,7 +67,7 @@ def _meta(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _saved_encounters(meta: dict) -> tuple[list[dict], int] | None:
+def _saved_encounters(meta: dict) -> tuple[list[dict], int, dict | None] | None:
     stats = meta.get("run_stats")
     evidence = stats.get("lamp_evidence") if isinstance(stats, dict) else None
     if (not isinstance(evidence, dict) or type(evidence.get("schema_version")) is not int
@@ -93,7 +94,10 @@ def _saved_encounters(meta: dict) -> tuple[list[dict], int] | None:
     except (ValueError, OverflowError, RecursionError):
         return None
     omitted = evidence.get("omitted_encounters", 0)
-    return (rows, omitted) if type(omitted) is int and omitted >= 0 else None
+    if type(omitted) is not int or omitted < 0:
+        return None
+    flight = read_release_flight(evidence["release_flight"]) if "release_flight" in evidence else None
+    return rows, omitted, flight
 
 
 def _numeric(value: object) -> float | None:
@@ -105,7 +109,7 @@ def _numeric(value: object) -> float | None:
 
 
 def _tail_encounters(run: Path, detector: VisionDetector, vision: VisionConfig, bot: BotConfig,
-                     library: tuple[LampSample, ...]) -> tuple[list[dict], int, int, int]:
+                     library: tuple[LampSample, ...]) -> tuple[dict, int, int]:
     trace = _load_trace(run / "bot_trace.csv")
     tracker = PerceptionTracker(bot, vision)
     terminal = TerminalStateGuard(bot.target_fps)
@@ -136,12 +140,14 @@ def _tail_encounters(run: Path, detector: VisionDetector, vision: VisionConfig, 
         if recorded_vx is not None and bot.min_vx_px_s <= recorded_vx <= bot.max_vx_px_s:
             ts = replace(ts, vx_px_s=recorded_vx)
         down = row.get("space_down")
-        observer.observe(ts, row.get("reason") or "", down == "1" and prev_down == "0")
+        observer.observe(
+            ts, row.get("reason") or "", down == "1" and prev_down == "0",
+            space_released=down == "0" and prev_down == "1",
+        )
         prev_down = down
         used += 1
     observer.interrupt("tail_end")
-    summary = observer.summary()
-    return summary["encounters"], used, skipped, summary["omitted_encounters"]
+    return observer.summary(), used, skipped
 
 
 def _feature(row: dict) -> LampFeature | None:
@@ -246,13 +252,23 @@ def evaluate_lamps(root: Path, vision: VisionConfig, bot: BotConfig, *,
         for run in batch:
             saved = _saved_encounters(_meta(run.meta))
             used = skipped = 0
+            flight_used = flight_skipped = 0
             if saved is not None:
-                encounters, omitted = saved
+                encounters, omitted, flight = saved
                 rows = [_reevaluate(row, earlier) for row in encounters]
                 source = "digital"
+                flight_source = "digital" if flight is not None else "unavailable"
+                if flight is None and run.clip is not None:
+                    tail, flight_used, flight_skipped = _tail_encounters(run.clip, detector, vision, bot, ())
+                    if flight_used:
+                        flight = tail["release_flight"]
+                        flight_source = "tail"
             elif run.clip is not None:
-                rows, used, skipped, omitted = _tail_encounters(run.clip, detector, vision, bot, earlier)
+                tail, used, skipped = _tail_encounters(run.clip, detector, vision, bot, earlier)
+                rows, omitted = tail["encounters"], tail["omitted_encounters"]
                 source = "tail" if used else "unavailable"
+                flight, flight_source = (tail["release_flight"] if used else None), source
+                flight_used, flight_skipped = used, skipped
             else:
                 continue
             samples = [sample for row in rows if (sample := _sample(run.run_id, row)) is not None]
@@ -260,6 +276,8 @@ def evaluate_lamps(root: Path, vision: VisionConfig, bot: BotConfig, *,
                 "run_id": run.run_id, "source": source, "earlier_runs": len({row.run_id for row in earlier}),
                 "frames_used": used, "frames_skipped": skipped, "samples": len(samples),
                 "encounters": rows, "omitted_encounters": omitted,
+                "release_flight": flight, "release_flight_source": flight_source,
+                "release_flight_frames_used": flight_used, "release_flight_frames_skipped": flight_skipped,
             })
             training.extend(samples)
     all_rows = [row for report in reports for row in report["encounters"]]
@@ -268,6 +286,7 @@ def evaluate_lamps(root: Path, vision: VisionConfig, bot: BotConfig, *,
         "sources": dict(Counter(report["source"] for report in reports)),
         "omitted_encounters": sum(report["omitted_encounters"] for report in reports),
         "training_samples": len(training), "training_runs": len({sample.run_id for sample in training}),
+        "release_flight": release_flight_metrics(report["release_flight"] for report in reports),
         **{kind: _metrics([row for row in all_rows if row["kind"] == kind]) for kind in ("cliff", "laser")},
     }, tuple(training)
 

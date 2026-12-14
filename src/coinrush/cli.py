@@ -23,6 +23,7 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
 from coinrush.bot.flight_log import lamp_encounter_counts, lamp_omitted_encounters, summarize_runs
+from coinrush.bot.lamp_flight import release_flight_metrics
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import PerceptionTracker
@@ -635,6 +636,26 @@ def _print_pickup_report(summary: dict) -> None:
         _print_pickup_evidence(label, observation["pickup_evidence"])
 
 
+def _print_release_flight(metrics: dict, *, label: str, indent: str) -> None:
+    print(
+        f"{indent}{label} | 有记录 {metrics['available_records']}，缺记录 {metrics['missing_records']} | "
+        f"可评分 {metrics['scored_events']} 次（{metrics['scored_samples']} 帧），"
+        f"样本不足 {metrics['insufficient_samples']}，拒判 {metrics['refused_events']}，"
+        f"跟踪中 {metrics['pending_events']}，省略 {metrics['omitted_events']}，无效 {metrics['invalid_entries']}"
+    )
+    if metrics["scored_events"]:
+        wins = metrics["wins"]
+        print(
+            f"{indent}  按次等权平均绝对误差  固定初速 {metrics['fixed_mae_px']:.1f} px，"
+            f"按高度 {metrics['height_mae_px']:.1f} px | "
+            f"固定初速胜 {wins['fixed']}，按高度胜 {wins['height']}，持平 {wins['tie']}"
+        )
+    for caption, key in (("拒判", "refusals"), ("结束原因", "stop_reasons")):
+        if metrics[key]:
+            counts = "、".join(f"{name} {count}" for name, count in sorted(metrics[key].items()))
+            print(f"{indent}  {caption} {counts}")
+
+
 def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: bool = False) -> None:
     terminal = " | 终局疑似坠崖" if suspected_fall else ""
     if evidence is None:
@@ -666,9 +687,12 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
             f"，预测未知 {len(entries) - predicted} | "
             f"确认通过 {counts['crossed']}，未确认 {counts['unconfirmed']}（中断 {counts['interrupted']}）"
         )
+    if "release_flight" in evidence:
+        _print_release_flight(release_flight_metrics([evidence["release_flight"]]), label="松爪高度", indent="    ")
 
 
 def _print_lamp_report(summary: dict) -> None:
+    _print_release_flight(summary["lamp_release_flight"], label="结算记录松爪高度", indent="  ")
     for record in summary["records"]:
         _print_lamp_evidence(
             record["run_dir"] or record["timestamp"], record["lamp_evidence"],
@@ -980,6 +1004,7 @@ def cmd_lamp_eval(
                 print(f"  提前量中位数 {scene['lead_median_ms']:.1f} ms，"
                       f"绝对误差中位数 {scene['error_median_ms']:.1f} ms，"
                       f"最大 {scene['error_max_ms']:.1f} ms")
+    _print_release_flight(report["release_flight"], label="跨崖松爪高度", indent="  ")
     if export is not None:
         print(f"已导出吊灯库到 {export}")
     return 0
@@ -1038,12 +1063,12 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
-    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯遭遇、预测核对与通过证据")
+    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯遭遇、松爪高度与通过证据")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
 
-    lamp_p = sub.add_parser("lamp-eval", help="按局顺序回测跨崖吊灯提示及下一盏灯首次可见时间")
+    lamp_p = sub.add_parser("lamp-eval", help="按局顺序回测跨崖吊灯提示、后灯可见时间与松爪高度")
     lamp_p.add_argument("--recordings-dir", type=Path, help="录制目录，默认使用配置")
     lamp_p.add_argument("--through", help="纳入截至指定本地时间的跑局（YYYYMMDD-HHMMSS）")
     lamp_p.add_argument("--last", type=int, help="仅使用所选范围内最近 N 局")
