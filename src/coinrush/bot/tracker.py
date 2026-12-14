@@ -19,6 +19,7 @@ class TrackedState:
     vy_px_s: float
     grounded: bool
     valid_chandeliers: tuple[Chandelier, ...]
+    floor_y: float = VisionConfig().floor_surface_y
 
 
 def predict_ballistic_y(
@@ -317,4 +318,5 @@ class PerceptionTracker:
             vy_px_s=vy_px_s,
             grounded=grounded,
             valid_chandeliers=tuple(valid_chandeliers),
+            floor_y=vcfg.floor_surface_y,
         )

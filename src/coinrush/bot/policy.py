@@ -257,6 +257,11 @@ class BotPolicy:
         ):
             return None, None
 
+        # Once grounded, the floor defines the launch and standing pickup bands.
+        # Retain the existing launch choices near lamps, where another jump
+        # could open an optional airborne grapple.
+        if not any(ch.bbox.x2 >= self._ref_x for ch in p.chandeliers):
+            feet_y = ts.floor_y
         apex_s, flight_s = self._tap_arc_times()
         # Keep the normal hazard approach clear until landing can be confirmed
         # and another tap is available, allowing two observed frame intervals.
