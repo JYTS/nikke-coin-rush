@@ -1456,3 +1456,28 @@ def test_slow_swing_turn_above_the_floor_is_not_a_settled_short_pose() -> None:
     ]
     decisions = _approach_swing_obstacle([(*sample, "laser") for sample in samples])
     assert all(d.reason == "grapple_hold" for d in decisions[4:])
+
+
+
+def test_short_stationary_pose_can_release_and_jump_with_low_center() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (540, 134, 517.5),
+        (545, 112, 517.5), (545, 100, 517.5), (545, 80, 517.5),
+        (545, 60, 517.5), (545, 43, 517.5),
+    ]
+    observations = [(*sample, "table" if i > 3 else "laser") for i, sample in enumerate(samples)]
+    decisions = _approach_swing_obstacle(observations)
+    assert decisions[11].reason == "grapple_release"
+    assert decisions[12].reason == "jump_obstacle"
+
+
+def test_short_stationary_pose_can_wobble_between_pixels_at_60_fps() -> None:
+    tracker = PerceptionTracker()
+    for index in range(8):
+        p = _perc(feet_y=549.0)
+        center = 524 if index % 2 else 526
+        box = BBox(425, 2 * center - 549, 465, 549)
+        p = replace(p, player=replace(p.player, bbox=box))
+        ts = tracker.update(index / 60.0, p)
+        assert ts.floor_contact == (index == 7)

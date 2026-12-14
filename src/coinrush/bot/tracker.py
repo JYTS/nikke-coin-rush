@@ -75,7 +75,7 @@ class PerceptionTracker:
         self._last_feet_t: float | None = None
         self._last_player_center_y: float | None = None
         self._last_player_center_vy: float | None = None
-        self._floor_pose: tuple[float, float, int] | None = None
+        self._floor_pose: tuple[float, float, float, int] | None = None
         self._floor_pose_missed = False
         self._floor_pose_confirmed = False
         self._standing_center_y: float | None = None
@@ -318,26 +318,25 @@ class PerceptionTracker:
                 pose = self._floor_pose
                 stable_s = 0.0
                 pose_age_limit_s = 0.085 if self._floor_pose_missed else 0.070
-                if (
-                    pose is not None and 0.008 <= sample_age <= pose_age_limit_s
-                    and abs(center_y - pose[1]) <= 3.0
-                ):
-                    stable_s = t - pose[0]
-                    if abs(player_box.h - pose[2]) <= 4:
-                        floor_pose_age_s = stable_s
-                else:
-                    self._floor_pose = (t, center_y, player_box.h)
+                if pose is not None and 0.008 <= sample_age <= pose_age_limit_s:
+                    pose_t, pose_min_y, pose_max_y, pose_height = pose
+                    center_min = min(center_y, pose_min_y)
+                    center_max = max(center_y, pose_max_y)
+                    # Bound travel over the entire window. A turning swing
+                    # can drift to both sides of one sample, while a running
+                    # contour can wobble between adjacent pixels at high FPS.
+                    if center_max - center_min <= 2.5:
+                        stable_s = t - pose_t
+                        self._floor_pose = (pose_t, center_min, center_max, pose_height)
+                        if abs(player_box.h - pose_height) <= 4:
+                            floor_pose_age_s = stable_s
+                if stable_s == 0.0:
+                    self._floor_pose = (t, center_y, center_y, player_box.h)
                     self._floor_pose_confirmed = False
                 self._floor_pose_missed = False
 
                 full_height_contact = abs(raw_y - floor_y) <= 2.0
-                # A slow turn at the bottom of the swing can look stationary
-                # for several frames while the body is well above standing.
-                settled_floor_pose = (
-                    stable_s >= 0.105
-                    and center_y >= standing_center_y - 16.0
-                    and prior_center_y is not None and abs(center_y - prior_center_y) <= 90.0 * sample_age
-                )
+                settled_floor_pose = stable_s >= 0.105
                 floor_contact = (
                     self._floor_pose_confirmed or settled_floor_pose
                     or (full_height_contact and continuing_fall and center_y >= standing_center_y - 1.0)
