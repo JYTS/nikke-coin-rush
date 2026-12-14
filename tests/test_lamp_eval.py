@@ -90,6 +90,20 @@ def test_legacy_tail_uses_jpegs_and_trace_without_writing_recordings(tmp_path):
     assert list(frames.iterdir()) == [image]
 
 
+def test_damaged_digital_summary_cannot_poison_later_runs(tmp_path):
+    candidates = [
+        episode(), {**episode(), "refusal": ["invalid"], "feature": None},
+        episode(actual_ms=1e308), episode(),
+    ]
+    for i, row in enumerate(candidates):
+        path = tmp_path / "runs" / f"run-20261215-00000{i}"
+        save_evidence(path / "meta.json", [row])
+    report, library = evaluate_lamps(tmp_path, VisionConfig(), BotConfig())
+    assert [row["source"] for row in report["runs"]] == ["digital", "unavailable", "unavailable", "digital"]
+    assert report["runs"][-1]["earlier_runs"] == 1
+    assert len(library) == 2
+
+
 def test_cli_exports_versioned_library_and_does_not_overwrite(tmp_path, capsys):
     root = tmp_path / "录制"
     path = root / "runs" / "run-20261215-000000" / "meta.json"

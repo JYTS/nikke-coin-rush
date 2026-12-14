@@ -18,6 +18,7 @@ DEFAULT_LIBRARY_PATH = Path(__file__).resolve().parents[3] / "build" / "lamp-lay
 SCHEMA_VERSION = 1
 MAX_LIBRARY_SAMPLES = 2048
 MAX_LIBRARY_BYTES = 4 * 1024 * 1024
+MAX_SCENE_MS = 8000
 _MAX_COIN_COMPARISONS = 160
 _MAX_ENCOUNTERS = 256
 _MAX_PRESSES = 64
@@ -26,7 +27,6 @@ _LAMP_WIDTH = 146.0
 _MIN_LAMP_SPACING = 105.0
 _PREDICTION_DISTANCE = 275.0
 _MAX_FRAME_GAP = 0.15
-_MAX_SCENE_S = 8.0
 _CELL_X, _CELL_Y = 19.35, 38.65
 _COIN_GRID_Y0 = 206
 _COIN_GRID_Y_ROWS = 10
@@ -100,7 +100,7 @@ class LampSample:
             raise ValueError("invalid lamp sample")
         if observed == "multi":
             next_ms, next_px = _number(next_ms), _number(next_px)
-            if not 0 < next_ms <= _MAX_SCENE_S * 1000 or not _MIN_LAMP_SPACING <= next_px <= 10_000:
+            if not 0 < next_ms <= MAX_SCENE_MS or not _MIN_LAMP_SPACING <= next_px <= 10_000:
                 raise ValueError("invalid next lamp geometry or timing")
         elif next_ms is not None or next_px is not None:
             raise ValueError("single lamp sample has next lamp evidence")
@@ -295,6 +295,10 @@ class LampObserver:
         else:
             scene.travel += dt * (self._last_vx + vx) / 2
         self._last_t = ts.t
+        self._last_vx = vx
+        if scene is not None and self._ms(ts.t - scene.start_t) > MAX_SCENE_MS:
+            self._finish("interrupted", "scene_timeout")
+            return
         if scene is not None:
             if space_pressed:
                 if len(scene.presses) < _MAX_PRESSES:
@@ -311,9 +315,6 @@ class LampObserver:
                   and p.has_ground_under_player
                   and scene.origin - scene.travel < self._vision.ref_player_x - 50):
                 self._finish("interrupted", "void_unconfirmed")
-            elif ts.t - scene.start_t > _MAX_SCENE_S:
-                self._finish("interrupted", "scene_timeout")
-        self._last_vx = vx
 
     def interrupt(self, reason: str) -> None:
         self._finish("interrupted", reason)

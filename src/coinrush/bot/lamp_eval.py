@@ -16,7 +16,7 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.fault_eval import _load_trace, _read_bgr_image, discover_run_dirs
 from coinrush.bot.flight_log import _csv_only_meta
 from coinrush.bot.lamp_layout import (
-    MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, SCHEMA_VERSION,
+    MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, MAX_SCENE_MS, SCHEMA_VERSION,
     LampFeature, LampObserver, LampSample, recommend,
 )
 from coinrush.bot.tracker import PerceptionTracker
@@ -82,9 +82,11 @@ def _saved_encounters(meta: dict) -> tuple[list[dict], int] | None:
                 or row.get("observed") not in ("multi", "single", "unknown")
                 or row.get("outcome") not in ("crossed", "interrupted", "unknown")):
             return None
+        if row.get("refusal") is not None and not isinstance(row["refusal"], str):
+            return None
         for key in ("actual_next_ms", "cutoff_ms"):
             value = row.get(key)
-            if value is not None and (type(value) not in (float, int) or _numeric(value) is None or value < 0):
+            if value is not None and (type(value) not in (float, int) or not 0 <= value <= MAX_SCENE_MS):
                 return None
     try:
         json.dumps(rows, allow_nan=False)
