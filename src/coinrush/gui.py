@@ -329,6 +329,7 @@ class Console:
             run_row, textvariable=self.rounds, state="readonly", width=4,
             values=tuple(map(str, MANUAL_ROUNDS)), style="Rounds.TCombobox",
         )
+        self.round_picker.bind("<MouseWheel>", self._wheel_round_picker)
         self.round_picker.pack(side="left", padx=(0, self.px(12)))
         self.option_widgets.append(self.round_picker)
         save = ttk.Checkbutton(run_row, text="保存局报", variable=self.save, style="Options.TCheckbutton")
@@ -466,6 +467,10 @@ class Console:
         self.tabs.select(self.history_page)
         self.tree.selection_set(str(index))
         self.tree.see(str(index))
+
+    def _wheel_round_picker(self, event) -> str:
+        self._wheel(event)
+        return "break"
 
     def _wheel(self, event) -> None:
         page = self.root.nametowidget(self.tabs.select())

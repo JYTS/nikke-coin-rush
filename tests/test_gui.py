@@ -320,6 +320,12 @@ def _exercise_hidden_console(tmp_path, scale):
         assert picker.cget("values") == tuple(str(value) for value in range(1, 21))
         assert picker.get() == "1"
         picker.current(1)
+        ui.tabs.select(ui.control_page)
+        root.update()
+        canvas = ui.control_page.canvas
+        canvas.yview_moveto(0)
+        picker.event_generate("<MouseWheel>", delta=-120)
+        assert picker.get() == "2" and canvas.yview()[0] > 0
         manual_mode.invoke()
         assert picker.get() == "2"
         auto_mode.invoke()
