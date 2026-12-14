@@ -1068,9 +1068,15 @@ def build_parser() -> argparse.ArgumentParser:
     from coinrush.sim import lamp_routes
 
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
-    lr_p.add_argument("--case", choices=[case.name for case in lamp_routes.CASES], help="仅运行指定场景")
+    lr_p.add_argument(
+        "--case", choices=[case.name for case in (*lamp_routes.CASES, lamp_routes.LONG_CASE)],
+        help="仅运行指定场景，long-5 需要 --height-study",
+    )
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
-    lr_p.add_argument("--launch", type=int, choices=lamp_routes.LAUNCH_SPEEDS, help="仅运行指定的固定上抛速度")
+    lr_p.add_argument(
+        "--launch", type=int, choices=(*lamp_routes.LAUNCH_SPEEDS, lamp_routes.HEIGHT_STUDY_EXTRA_LAUNCH),
+        help="仅运行指定的固定上抛速度，905 需要 --height-study",
+    )
     lr_p.add_argument("--height-study", action="store_true", help="比较固定上抛和高度相关上抛下的双次松手")
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
@@ -1096,8 +1102,10 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
 
     if args.command == "lamp-routes":
-        from coinrush.sim.lamp_routes import show_comparison
+        from coinrush.sim.lamp_routes import HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, show_comparison
 
+        if not args.height_study and (args.case == LONG_CASE.name or args.launch == HEIGHT_STUDY_EXTRA_LAUNCH):
+            parser.error("lamp-routes 的 --case long-5 和 --launch 905 仅用于 --height-study")
         return show_comparison(args.case, args.seed, args.launch, args.json, height_study=args.height_study)
 
     try:

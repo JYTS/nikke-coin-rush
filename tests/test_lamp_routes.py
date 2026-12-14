@@ -308,6 +308,51 @@ def test_height_study_cli_pairs_same_seeds_across_models(capsys) -> None:
     assert "height-3500-235" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("option", [("--case", "long-5"), ("--launch", "905")])
+def test_long_case_and_905_require_height_study(option, capsys) -> None:
+    with pytest.raises(SystemExit) as error:
+        main(["lamp-routes", *option])
+    assert error.value.code == 2
+    assert "仅用于 --height-study" in capsys.readouterr().err
+
+
+def test_long_case_is_not_in_the_default_height_study(capsys) -> None:
+    assert main(["lamp-routes", "--height-study", "--json", "--seed", "1200"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert len(report["cases"]) == report["case_seed_pairs"] == 7
+    assert "long-5" not in {case["name"] for case in report["cases"]}
+    assert [model["launch_speed_px_s"] for model in report["models"] if model["kind"] == "fixed"] == [520, 735, 810]
+
+
+def test_long_case_counts_landing_only_past_fifth_lamp_and_far_edge(monkeypatch, capsys) -> None:
+    worlds = []
+
+    class ObservedWorld(SimWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            worlds.append(self)
+
+    monkeypatch.setattr(lab, "SimWorld", ObservedWorld)
+    args = ["lamp-routes", "--height-study", "--json", "--case", "long-5", "--launch", "905", "--seed", "1200"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cases"] == [{
+        "name": "long-5", "first_lead_px": 80, "offsets_px": [0, 449, 913, 1368, 1825],
+        "fps": 41, "speed_px_s": 865, "lag_ms": 24, "detach_dist_px": 105, "laser": None,
+    }]
+    assert [model["name"] for model in report["models"]] == ["fixed-905", "height-3500-235", "height-4400-225"]
+    result = report["groups"][0]["results"][0]["routes"]["double_release"]
+    assert result["outcome"] == "landed"
+    assert result["caught_lamps"] == [1, 2, 4, 5]
+    assert worlds[2].world_x > 2825 and worlds[2].on_ground
+
+    monkeypatch.setattr(lab, "_MAX_EPISODE_S", 3.1)
+    before_shore = lab._simulate(lab.LONG_CASE, 905, 1200, "double_release")
+    assert before_shore.caught_lamps == (1, 2, 4, 5)
+    assert 2605 < worlds[-1].world_x < 2825 and not worlds[-1].on_ground
+    assert before_shore.outcome == "time_limit"
+
+
 def test_height_model_is_not_passed_to_the_policy(monkeypatch) -> None:
     traces = []
     worlds = []

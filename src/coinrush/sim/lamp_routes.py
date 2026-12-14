@@ -27,6 +27,7 @@ from coinrush.vision.types import Chandelier, GameState
 ROUTES = ("baseline", "early_release", "reserve_far")
 DEFAULT_SEEDS = (1200, 1201, 1202, 2401, 2402)
 LAUNCH_SPEEDS = (520, 735, 810)
+HEIGHT_STUDY_EXTRA_LAUNCH = 905
 _HEIGHT_ROUTES = ("baseline", "early_release", "double_release")
 _RELEASE_TRAVEL_CUTS_PX = (105, 180)
 _RELEASE_HEIGHTS = ((3500, 235), (4400, 225))  # Gravity and body-center apex.
@@ -60,6 +61,7 @@ CASES = (
     RouteCase("wide-39", 105, (0, 531, 1030), 39, 850, 32, 105),
     RouteCase("b-laser", 107, (0, 436, 884), 35, 800, 24, 95, SimObstacle("laser", 1370, 1420, 375, 390)),
 )
+LONG_CASE = RouteCase("long-5", 80, (0, 449, 913, 1368, 1825), 41, 865, 24, 105)
 
 
 @dataclass(frozen=True)
@@ -500,7 +502,8 @@ def _show_height_study(report: dict) -> None:
 def show_comparison(
     case_name: str | None, seeds: Sequence[int] | None, launch: int | None, as_json: bool, *, height_study: bool = False,
 ) -> int:
-    cases = CASES if case_name is None else tuple(case for case in CASES if case.name == case_name)
+    available_cases = (*CASES, LONG_CASE) if height_study else CASES
+    cases = CASES if case_name is None else tuple(case for case in available_cases if case.name == case_name)
     seeds = DEFAULT_SEEDS if seeds is None else seeds
     launch_speeds = LAUNCH_SPEEDS if launch is None else (launch,)
     report = compare_height_study(cases, seeds, launch_speeds) if height_study else compare(cases, seeds, launch_speeds)
