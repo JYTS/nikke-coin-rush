@@ -67,6 +67,32 @@ def _border_dark_frac(v_plane: np.ndarray, x: int, y: int, w: int, h: int, pad: 
     return float((ring <= 35).mean())
 
 
+def _has_joined_table_pattern(
+    drape_band: np.ndarray,
+    *,
+    clipped_left: bool,
+    clipped_right: bool,
+) -> bool:
+    # The raw mask has a dense red drape under each tabletop, about 39px apart.
+    # A wide, solid red band has no distinct drapes.
+    drape_columns = np.count_nonzero(drape_band, axis=0) >= 8
+    edges = np.flatnonzero(np.diff(drape_columns, prepend=False, append=False))
+    centers = [
+        (start + end) // 2
+        for start, end in edges.reshape(-1, 2)
+        if 6 <= end - start <= 20
+    ]
+    if len(centers) < 2:
+        return False
+
+    # Ensure the drapes span the contour. At a playfield edge a drape may be cut off.
+    return (
+        centers[0] <= (44 if clipped_left else 36)
+        and drape_band.shape[1] - centers[-1] <= (44 if clipped_right else 36)
+        and all(35 <= right - left <= 43 for left, right in zip(centers, centers[1:]))
+    )
+
+
 class TerminalStateGuard:
     """Require a visible player on consecutive gameplay frames after possible death."""
 
@@ -460,12 +486,21 @@ class VisionDetector:
             t_contours, _ = cv2.findContours(red_closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for cnt in t_contours:
                 x, y, w, h = cv2.boundingRect(cnt)
-                area = cv2.contourArea(cnt)
-                if 28 <= w <= 95 and 18 <= h <= 65 and area >= 150:
-                    bbox = BBox(x_start + x, ty1 + y, x_start + x + w, ty1 + y + h)
-                    obstacles.append(
-                        Obstacle(kind="table", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
+                if w < 28 or not 18 <= h <= 65 or cv2.contourArea(cnt) < 150:
+                    continue
+                if w > 95 and (
+                    ty1 + y > 536
+                    or not _has_joined_table_pattern(
+                        red[543 - ty1 : 556 - ty1, x : x + w],
+                        clipped_left=(x == 0),
+                        clipped_right=(x + w == pw),
                     )
+                ):
+                    continue
+                bbox = BBox(x_start + x, ty1 + y, x_start + x + w, ty1 + y + h)
+                obstacles.append(
+                    Obstacle(kind="table", bbox=bbox, dist_px=float(bbox.x1 - cfg.ref_player_x))
+                )
 
         obstacles.sort(key=lambda o: o.bbox.x1)
         return tuple(obstacles), laser_bboxes

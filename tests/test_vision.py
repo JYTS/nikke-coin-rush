@@ -6,6 +6,9 @@ import cv2
 import numpy as np
 import pytest
 
+from coinrush.bot.config import BotConfig
+from coinrush.bot.policy import BotPolicy
+from coinrush.bot.tracker import PerceptionTracker
 from coinrush.config import AppConfig, load_config, validate_config
 from coinrush.vision import GameState, VisionConfig, VisionDetector
 
@@ -144,6 +147,72 @@ def test_ground_cliffs_immune_to_gold_dome_and_detects_obstacles_chandeliers_coi
     assert c_kinds.count("silver_coin") == 1
     assert "shield" in c_kinds
     assert "magnet" in c_kinds
+
+
+def _draw_grouped_tables(frame: np.ndarray, x: int) -> None:
+    red = (25, 30, 210)
+    # The tabletops touch after closing. Each has its own red drape below the top.
+    for offset, width in ((0, 38), (39, 38), (78, 44)):
+        left = x + offset
+        cv2.rectangle(frame, (left, 533), (left + width - 1, 542), red, -1)
+        drape = np.array(
+            [(left + 19, 542), (left + 30, 542), (left + 30, 560), (left + 22, 555)],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(frame, drape, red)
+
+
+@pytest.mark.parametrize("x", [585, 347, 810])
+def test_detects_grouped_tables_including_playfield_edge_crops(x: int) -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(372, 908)])
+    _draw_grouped_tables(frame, x)
+
+    det = VisionDetector()
+    table, = det.analyze(frame).obstacles
+    assert table.kind == "table"
+    assert (table.bbox.x1, table.bbox.x2) == (max(372, x), min(908, x + 122))
+    assert table.dist_px == table.bbox.x1 - det.config.ref_player_x
+
+
+def test_grouped_table_detection_triggers_existing_obstacle_jump() -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(372, 908)])
+    _draw_player(frame, 445, 528)
+    det = VisionDetector()
+    bot_cfg = BotConfig(enable_human_jitter=False)
+    tracker = PerceptionTracker(bot_cfg, det.config)
+    policy = BotPolicy(bot_cfg, ref_player_x=det.config.ref_player_x)
+    clear = det.analyze(frame)
+    for t in (0.0, 0.02, 0.04):
+        assert not policy.step(tracker.update(t, clear)).desired_space_down
+
+    _draw_grouped_tables(frame, 585)
+    decision = policy.step(tracker.update(0.06, det.analyze(frame)))
+    assert decision.reason == "jump_obstacle"
+    assert decision.desired_space_down
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [("carpet", []), ("background_band", []), ("laser_stanchions", ["laser"])],
+)
+def test_wide_red_non_tables_do_not_create_table_obstacles(kind: str, expected: list[str]) -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(372, 908)])
+    red = (25, 30, 210)
+    if kind == "carpet":
+        cv2.rectangle(frame, (520, 565), (680, 582), red, -1)
+    elif kind == "background_band":
+        cv2.rectangle(frame, (530, 528), (655, 557), red, -1)
+    else:
+        _draw_grouped_tables(frame, 530)
+        cv2.rectangle(frame, (528, 525), (653, 531), (60, 235, 60), -1)
+
+    assert [o.kind for o in VisionDetector().analyze(frame).obstacles] == expected
 
 
 def test_player_somersault_without_eyes_and_shield_ring_vs_partial_cyan() -> None:
