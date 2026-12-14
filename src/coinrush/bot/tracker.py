@@ -331,12 +331,19 @@ class PerceptionTracker:
                 self._floor_pose_missed = False
 
                 full_height_contact = abs(raw_y - floor_y) <= 2.0
+                # A slow turn at the bottom of the swing can look stationary
+                # for several frames while the body is well above standing.
+                settled_floor_pose = (
+                    stable_s >= 0.105
+                    and center_y >= standing_center_y - 16.0
+                    and prior_center_y is not None and abs(center_y - prior_center_y) <= 90.0 * sample_age
+                )
                 floor_contact = (
-                    self._floor_pose_confirmed or stable_s >= 0.105
+                    self._floor_pose_confirmed or settled_floor_pose
                     or (full_height_contact and continuing_fall and center_y >= standing_center_y - 1.0)
                 )
                 self._floor_pose_confirmed = floor_contact
-                if full_height_contact and (self._prev_t is None or stable_s >= 0.105):
+                if full_height_contact and (self._prev_t is None or settled_floor_pose):
                     self._standing_center_y = center_y
 
                 # Near the floor, a fresh downwards trajectory can reserve the

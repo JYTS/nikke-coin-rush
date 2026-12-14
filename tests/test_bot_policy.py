@@ -1444,3 +1444,15 @@ def test_slow_pullup_lands_and_rejumps_between_two_lasers_with_short_oscillating
     assert between_lasers_jumps == 1
     assert world.damage_hits == 0
     assert world.death_cause == "time_limit"
+
+
+
+def test_slow_swing_turn_above_the_floor_is_not_a_settled_short_pose() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 213, None), (475, 198, None), (510, 182, None), (520, 168, 507.0),
+        (522, 154, 511.0), (531, 139, 514.0), (None, 124, None), (531, 108, 514.0),
+        (542, 93, 512.0), (526, 78, 509.0),
+    ]
+    decisions = _approach_swing_obstacle([(*sample, "laser") for sample in samples])
+    assert all(d.reason == "grapple_hold" for d in decisions[4:])
