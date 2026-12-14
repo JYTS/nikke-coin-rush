@@ -26,6 +26,8 @@ _KERNEL_9X9 = np.ones((9, 9), np.uint8)
 _KERNEL_LASER = np.ones((5, 15), np.uint8)
 _KERNEL_CHANDELIER = np.ones((15, 25), np.uint8)
 _SHIELD_RADIUS_PX = 62
+_SHIELD_MIN_CENTER_Y = 329
+_SHIELD_MAX_CENTER_Y = 485
 _SHIELD_TEMPLATE_CENTER = _SHIELD_RADIUS_PX + 3
 _SHIELD_TEMPLATE_SIZE = _SHIELD_TEMPLATE_CENTER * 2 + 1
 _SHIELD_TEMPLATE = cv2.circle(
@@ -255,10 +257,13 @@ class VisionDetector:
             laser_bboxes=laser_bboxes,
             collectibles=collectibles,
         )
-        if state == GameState.PLAYING and not has_ground_under_player and chandeliers and player.bbox is not None:
-            shield_y = self._shield_center_y(pf_hsv, ox, player.bbox)
-            if shield_y is not None:
-                player = replace(player, shield_center_y=shield_y)
+        if state == GameState.PLAYING and not has_ground_under_player and chandeliers:
+            shield_y, unboxed_y = self._shield_centers(
+                pf_hsv, ox, player.bbox,
+                allow_unboxed=any(cl.x1 <= cfg.ref_player_x < cl.x2 for cl in cliffs),
+            )
+            if shield_y is not None or unboxed_y is not None:
+                player = replace(player, shield_center_y=shield_y, unboxed_shield_center_y=unboxed_y)
 
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return FramePerception(
@@ -817,26 +822,53 @@ class VisionDetector:
             shielded=shielded,
         )
 
-    def _shield_center_y(self, pf_hsv: np.ndarray, ox: int, bbox: BBox) -> float | None:
-        """Localize the upper shield arc even when the lower arc is occluded."""
-        if not 329 <= bbox.cy <= 485:
-            return None
+    def _shield_centers(
+        self, pf_hsv: np.ndarray, ox: int, bbox: BBox | None, *, allow_unboxed: bool,
+    ) -> tuple[float | None, float | None]:
+        cy = round(bbox.cy) if bbox is not None and _SHIELD_MIN_CENTER_Y <= bbox.cy <= _SHIELD_MAX_CENTER_Y else None
+        if cy is None and not allow_unboxed:
+            return None, None
+
         cx = self._cfg.ref_player_x - ox
-        cy = round(bbox.cy)
         x1, x2 = _clamp_span(cx - 73, cx + 74, pf_hsv.shape[1])
-        y1, y2 = cy - 110, cy + 111
         if x2 - x1 < _SHIELD_TEMPLATE_SIZE:
-            return None
+            return None, None
+
+        wide_y1 = _SHIELD_MIN_CENTER_Y - _SHIELD_TEMPLATE_CENTER
+        wide_y2 = _SHIELD_MAX_CENTER_Y + _SHIELD_TEMPLATE_CENTER + 1
+        y1, y2 = wide_y1, wide_y2
+        if cy is not None:
+            local_y1, local_y2 = cy - 110, cy + 111
+            y1, y2 = local_y1, local_y2
+            if allow_unboxed:
+                y1, y2 = min(y1, wide_y1), max(y2, wide_y2)
+
+        # Both searches share the same cyan mask. Keep the original body
+        # window and try the wider window only if the body fit fails.
         cyan = cv2.inRange(pf_hsv[y1:y2, x1:x2], (80, 48, 150), (105, 255, 255))
-        if cv2.countNonZero(cyan) < 150:
+        if cy is not None:
+            shield_y = self._match_shield_center(cyan[local_y1 - y1:local_y2 - y1], local_y1)
+            if shield_y is not None:
+                return shield_y, None
+        if allow_unboxed:
+            return None, self._match_shield_center(cyan[wide_y1 - y1:wide_y2 - y1], wide_y1, unboxed=True)
+        return None, None
+
+    @staticmethod
+    def _match_shield_center(cyan: np.ndarray, y1: int, *, unboxed: bool = False) -> float | None:
+        """Localize the upper shield arc even when the lower arc is occluded."""
+        min_score = _SHIELD_TEMPLATE_MIN_SCORE * (2 if unboxed else 1)
+        # Each nonzero pixel can contribute at most 255 to any match.
+        if cv2.countNonZero(cyan) < max(150, int(min_score / 255)):
             return None
         scores = cv2.matchTemplate(cyan, _SHIELD_TEMPLATE, cv2.TM_CCORR)
         _, score, _, (x, y) = cv2.minMaxLoc(scores)
-        if score < _SHIELD_TEMPLATE_MIN_SCORE:
+        if score < min_score:
             return None
         center = _SHIELD_TEMPLATE_CENTER
         upper_arc = cyan[y:y + center, x:x + _SHIELD_TEMPLATE_SIZE] * _SHIELD_TEMPLATE[:center]
-        if min(cv2.countNonZero(upper_arc[:, :center]), cv2.countNonZero(upper_arc[:, center:])) < 60:
+        min_side_px = 90 if unboxed else 60
+        if min(cv2.countNonZero(upper_arc[:, :center]), cv2.countNonZero(upper_arc[:, center:])) < min_side_px:
             return None
         return float(y1 + y + center)
 

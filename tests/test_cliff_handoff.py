@@ -255,3 +255,37 @@ def test_early_cliff_release_requires_a_clear_handoff(case: str) -> None:
         frame = replace(frame, chandeliers=())
     reason = step(0.74, frame, -120.0)
     assert reason == ("grapple_release" if case == "crossing" else "grapple_hold")
+
+
+@pytest.mark.parametrize("high_release", [False, True], ids=["catchable-descent", "high-apex"])
+def test_high_release_can_pass_above_a_still_visible_lamp(high_release: bool) -> None:
+    speed = 830.0
+    policy = BotPolicy(BotConfig(default_vx_px_s=speed, enable_human_jitter=False))
+
+    def step(t: float, feet: int, vy: float, lamp_distance: int) -> str:
+        perception = _over_cliff(feet, 445 + lamp_distance - 73)
+        tracked = TrackedState(t, perception, speed, float(feet), vy, False, perception.chandeliers)
+        return policy.step(tracked).reason
+
+    assert step(0.0, 430, -300.0, 230) == "grapple_chandelier"
+    if not high_release:
+        assert step(0.43, 430, -150.0, 318) == "grapple_release"
+        assert step(0.51, 405, -45.0, 248) == "grapple_chandelier"
+        return
+
+    assert step(0.43, 365, -650.0, 318) == "grapple_release"
+    # The detector keeps the same lamp visible throughout. Its hit region
+    # is below the claw while the player is high and behind it on descent.
+    for t, feet, vy, distance in (
+        (0.51, 298, -750.0, 248),
+        (0.55, 280, -670.0, 215),
+        (0.58, 272, -480.0, 190),
+        (0.61, 267, -230.0, 165),
+        (0.64, 263, -80.0, 140),
+        (0.67, 260, 170.0, 115),
+        (0.70, 274, 200.0, 90),
+        (0.73, 276, 110.0, 65),
+        (0.76, 286, 290.0, 40),
+        (0.79, 310, 500.0, 15),
+    ):
+        assert step(t, feet, vy, distance) == "hold_none"

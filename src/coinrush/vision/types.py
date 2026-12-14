@@ -75,6 +75,7 @@ class PlayerState:
     on_ground: bool
     shielded: bool
     shield_center_y: float | None = None
+    unboxed_shield_center_y: float | None = None
 
 
 @dataclass(frozen=True)
