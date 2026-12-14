@@ -98,7 +98,7 @@ def test_shield_aim_preserves_surrounding_grapple_routes(
     assert policy.step(TrackedState(0.0, start, 745.0, 550.0, 0.0, True, ())).reason == "jump_cliff"
     release = _perception(440, 497, None, _light(430))
     assert policy.step(TrackedState(0.100, release, 745.0, 497.0, -800.0, False, ())).reason == "tap_release"
-    prior = _perception(360, 414, initial_center, _light(distance + 18))
+    prior = _perception(360, 414, initial_center, _light(distance + 18), rush=rush)
     policy.step(TrackedState(0.276, prior, 745.0, 414.0, 0.0, False, ()))
 
     cast = _perception(feet - 54, feet, center, _light(distance), rush=rush)

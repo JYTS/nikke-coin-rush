@@ -248,6 +248,7 @@ class VisionDetector:
             infer_ms=infer_ms,
             is_rush=is_rush,
             is_transition=False,
+            rush_ending=is_rush and self._rush_timer_nearly_empty(pf_hsv, ox),
         )
 
     @staticmethod
@@ -307,6 +308,20 @@ class VisionDetector:
             return False
         cyan = cv2.inRange(roi, (85, 110, 140), (112, 255, 255))
         return int(cv2.countNonZero(cyan)) >= 700
+
+    @staticmethod
+    def _rush_timer_nearly_empty(pf_hsv: np.ndarray, ox: int) -> bool:
+        # Ignore the blueprint icon over the left end of the bar. The remaining
+        # 12 px are about one claw flight and a short pull before the scene ends.
+        if ox > 514 or ox + pf_hsv.shape[1] < 790:
+            return False
+        x1, x2 = 514 - ox, 790 - ox
+        slot = pf_hsv[85:93, x1:x2]
+        border = pf_hsv[98:103, x1:x2, 2]
+        if float((slot[:, :, 2] < 86).mean()) < 0.85 or float((border >= 86).mean()) < 0.18:
+            return False
+        blue = cv2.inRange(slot, (97, 120, 140), (123, 255, 255))
+        return int(np.count_nonzero(np.count_nonzero(blue, axis=0) >= 4)) <= 2
 
     @staticmethod
     def _is_transition_flash(pf_hsv: np.ndarray, ox: int) -> bool:

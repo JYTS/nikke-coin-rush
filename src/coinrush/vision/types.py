@@ -91,3 +91,4 @@ class FramePerception:
     infer_ms: float
     is_rush: bool = False
     is_transition: bool = False
+    rush_ending: bool = False  # Recognized timer is nearly empty.
