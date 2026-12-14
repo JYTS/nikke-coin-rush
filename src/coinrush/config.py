@@ -417,6 +417,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         pickup_clear_ahead_px=float(bot_raw.get("pickup_clear_ahead_px", bd.pickup_clear_ahead_px)),
         save_run_logs=bool(bot_raw.get("save_run_logs", bd.save_run_logs)),
         save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
+        save_lamp_evidence=bool(bot_raw.get("save_lamp_evidence", bd.save_lamp_evidence)),
         clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
         auto_restart=bool(bot_raw.get("auto_restart", bd.auto_restart)),
         max_runs=int(bot_raw.get("max_runs", bd.max_runs)),

@@ -94,6 +94,7 @@ foreach ($fps in 30, 40, 16.5) {
 & $py run.py fault-eval --no-jitter --through 20261214-024255
 & $py run.py run-report --first 68 --recheck-ocr --review
 & $py run.py run-report --last 10 --timing --pickups
+& $py run.py run-report --last 10 --lamps
 ```
 
 - `fault-eval --through` 从配置的录制目录筛选跑局，包含截止时刻。复跑时核对有效样本、有效帧、缺失或损坏数据、故障计数和终局输入。命令遇到回归失败、空样本或全部不可用时返回非零。
@@ -101,6 +102,8 @@ foreach ($fps in 30, 40, 16.5) {
 - `run-report --recheck-ocr` 只读重识别已有结算图。`--review` 列出待复核项，`--first` 和 `--last` 分别选择最早和最近的批次。
 - `run-report` 的整局无伤达标率以有开局证据的完整局为分母。同局自然耗血结束且有零受击记录才计达标。死因未知或受击记录无效、缺失的局计入局内证据不足，其他未纳入分母的局单列。JSON 使用 `observed_starts_count` 作为分母。
 - `--timing` 报告逐局帧耗时 P50/P95、有效 FPS 和慢帧。`--pickups` 显示拾取证据、逐轮 RUSH 收益和中断记录。旧录制缺少观测时按未知处理。
+- 保存局报或终局片段时，默认采样整局吊灯遭遇。配置 `[bot].save_lamp_evidence = false` 可单独关闭，`--no-save-runs` 也会关闭。默认库为 `build/lamp-layouts.json`，缺失或损坏时继续采样，预测记为未知。
+- `--lamps` 按局列出断崖与激光遭遇、多灯预测核对、确认通过及未确认次数。旧局无记录时显示未知。加 `--json` 可查看预测与实测时序、采样耗时和中断证据。确认越崖只表示观测到达对岸，整局无伤仍按局报判定。
 - 若录制位于另一目录，给 `run-report` 添加 `--recordings-dir`。给 `fault-eval` 使用 `run.py --config <配置路径> fault-eval ...`，将配置副本的 `[recording].dir` 指向录制目录。录制数据可以留在原处。
 
 基线及实机快照见[项目进度](docs/PROJECT_PROGRESS.md)。专题说明见[拾取路线](docs/SCORE_ROUTING.md)、[道具和 RUSH 观测](docs/PICKUP_EVIDENCE.md)、[急坠测速与抓灯](docs/FALL_SPEED_WINDOW.md)及[计分仿真模型](src/coinrush/sim/SCORING.md)。

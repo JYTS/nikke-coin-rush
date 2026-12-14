@@ -598,7 +598,10 @@ def _pickup_evidence(meta: dict, stats: dict) -> dict:
 
 def _lamp_evidence(stats: dict) -> dict | None:
     evidence = stats.get("lamp_evidence")
-    if not isinstance(evidence, dict) or evidence.get("schema_version") != 1:
+    if not isinstance(evidence, dict):
+        return None
+    version = evidence.get("schema_version")
+    if type(version) is not int or version != 1:
         return None
     encounters = evidence.get("encounters")
     if not isinstance(encounters, list) or any(

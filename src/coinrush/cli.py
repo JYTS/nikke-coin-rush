@@ -640,8 +640,16 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
     if evidence is None:
         print(f"  吊灯 {run_id} | 遭遇未知（无有效记录）{terminal}")
         return
+    if evidence.get("observer_failed"):
+        print(f"  吊灯 {run_id} | 遭遇未知（观察失败）{terminal}")
+        return
     encounters = evidence["encounters"]
-    print(f"  吊灯 {run_id} | 记录 {len(encounters)} 次遭遇{terminal}")
+    library_note = ""
+    if evidence.get("library_status") == "missing":
+        library_note = " | 本机库缺失，预测未知"
+    elif evidence.get("library_status") == "unreadable":
+        library_note = " | 本机库无法读取，预测未知"
+    print(f"  吊灯 {run_id} | 记录 {len(encounters)} 次遭遇{library_note}{terminal}")
     for kind, label in (("cliff", "断崖"), ("laser", "激光")):
         entries = [entry for entry in encounters if entry["kind"] == kind]
         if not entries:
@@ -651,12 +659,11 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
         single = sum(entry.get("observed") == "single" for entry in predicted)
         crossed = sum(entry.get("outcome") == "crossed" for entry in entries)
         interrupted = sum(entry.get("outcome") == "interrupted" for entry in entries)
-        unknown = len(entries) - crossed - interrupted
         print(
             f"    {label} {len(entries)} 次 | 多灯预测 {len(predicted)}（核对多灯 {matched}，"
             f"观测单灯 {single}，未核实 {len(predicted) - matched - single}）"
             f"，预测未知 {len(entries) - len(predicted)} | "
-            f"确认通过 {crossed}，未确认 {interrupted + unknown}（中断 {interrupted}）"
+            f"确认通过 {crossed}，未确认 {len(entries) - crossed}（中断 {interrupted}）"
         )
 
 

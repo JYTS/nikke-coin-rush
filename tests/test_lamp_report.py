@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from coinrush.bot.flight_log import save_run_observation, summarize_runs
 from coinrush.cli import main
 
@@ -55,6 +57,17 @@ def test_lamp_report_handles_previous_runs_predictions_and_unfinished_observatio
     assert "多灯预测 2（核对多灯 1，观测单灯 0，未核实 1）" in stdout
     assert "确认通过 1，未确认 1" in stdout
     assert "中断 focus_lost" in stdout
+
+
+@pytest.mark.parametrize("version", [True, 1.0, 2])
+def test_lamp_report_treats_unsupported_schema_as_unknown(tmp_path, version):
+    (tmp_path / "runs.csv").write_text("timestamp,run_dir\ntest,runs/test\n", encoding="utf-8")
+    meta = tmp_path / "runs" / "test" / "meta.json"
+    meta.parent.mkdir(parents=True)
+    meta.write_text(json.dumps({
+        "run_stats": {"lamp_evidence": {"schema_version": version, "encounters": []}},
+    }), encoding="utf-8")
+    assert summarize_runs(tmp_path, include_lamps=True)["records"][0]["lamp_evidence"] is None
 
 
 def test_lamp_report_with_only_partial_observations(tmp_path, capsys):
