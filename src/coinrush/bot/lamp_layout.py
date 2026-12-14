@@ -16,12 +16,21 @@ from coinrush.vision.types import BBox, GameState
 
 DEFAULT_LIBRARY_PATH = Path(__file__).resolve().parents[3] / "build" / "lamp-layouts.json"
 SCHEMA_VERSION = 1
+MAX_LIBRARY_SAMPLES = 2048
+MAX_LIBRARY_BYTES = 4 * 1024 * 1024
+_MAX_COIN_COMPARISONS = 160
+_MAX_ENCOUNTERS = 256
+_MAX_PRESSES = 64
 _GEOMETRY_TOLERANCE = 35.0
 _LAMP_WIDTH = 146.0
 _MIN_LAMP_SPACING = 105.0
 _PREDICTION_DISTANCE = 275.0
 _MAX_FRAME_GAP = 0.15
 _CELL_X, _CELL_Y = 19.35, 38.65
+_COIN_GRID_Y0 = 206
+_COIN_GRID_Y_ROWS = 10
+_COIN_GRID_X_RADIUS = 9
+_COIN_GRID_CELLS = (2 * _COIN_GRID_X_RADIUS + 1) * _COIN_GRID_Y_ROWS
 _COIN_KINDS = ("gold_coin", "silver_coin")
 
 Cell = tuple[int, int]
@@ -50,7 +59,7 @@ class LampFeature:
     @classmethod
     def from_record(cls, record: dict) -> LampFeature:
         def cells(rows: list, prefix: bool) -> frozenset:
-            if not isinstance(rows, list):
+            if not isinstance(rows, list) or len(rows) > _COIN_GRID_CELLS * (1 + prefix):
                 raise ValueError("invalid lamp layout cells")
             for row in rows:
                 if not isinstance(row, list) or len(row) != 2 + prefix or (
@@ -106,15 +115,18 @@ class LampSample:
 def load_library(path: Path) -> tuple[LampSample, ...] | None:
     """Read the versioned cliff sample library. A missing library is optional."""
     try:
-        raw = path.read_text(encoding="utf-8")
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_LIBRARY_BYTES + 1)
     except FileNotFoundError:
         return None
+    if len(raw) > MAX_LIBRARY_BYTES:
+        raise ValueError("lamp layout library exceeds byte limit")
     try:
         data = json.loads(raw, parse_float=lambda value: _number(float(value)),
                           parse_constant=lambda value: _number(float(value)))
         if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
             raise ValueError("unsupported lamp layout library version")
-        if not isinstance(data["samples"], list):
+        if not isinstance(data["samples"], list) or len(data["samples"]) > MAX_LIBRARY_SAMPLES:
             raise ValueError("invalid lamp layout library samples")
         return tuple(LampSample.from_record(row) for row in data["samples"])
     except (TypeError, KeyError, OverflowError) as exc:
@@ -128,7 +140,7 @@ def _similar_coins(a: LampFeature, b: LampFeature) -> bool | None:
     coins_a = {coin for coin in a.coins if coin[1:] in shared}
     coins_b = {coin for coin in b.coins if coin[1:] in shared}
     union = coins_a | coins_b
-    return not union or len(coins_a & coins_b) / len(union) >= 0.60
+    return len(coins_a & coins_b) / len(union) >= 0.60 if union else None
 
 
 def recommend(feature: LampFeature, library: tuple[LampSample, ...] | None) -> dict:
@@ -140,12 +152,16 @@ def recommend(feature: LampFeature, library: tuple[LampSample, ...] | None) -> d
     }
     if not library:
         return result
+    if len(library) > MAX_LIBRARY_SAMPLES:
+        return {**result, "refusal": "library_too_large"}
     nearby = [sample for sample in library
               if abs(feature.first_px - sample.feature.first_px) <= _GEOMETRY_TOLERANCE]
     labels = {sample.observed for sample in nearby}
     basis = "geometry"
     unknown_labels: set[str] = set()
     if len(labels) > 1:
+        if len(nearby) > _MAX_COIN_COMPARISONS:
+            return {**result, "refusal": "too_many_competing_samples"}
         comparable = []
         for sample in nearby:
             similar = _similar_coins(feature, sample.feature)
@@ -188,8 +204,30 @@ class _Lamp:
     last_t: float
     hits: int = 1
     anchor_hits: int = 1
-    seen_full: bool = False
+    full_hits: int = 0
+    anchor_streak: int = 1
     seen_before_cutoff: bool = False
+    confirmed: bool = False
+    last_anchor_t: float = 0.0
+    last_anchor_x: float = 0.0
+    last_anchor_y: float = 0.0
+
+    def anchor(self, t: float, offset: float, y: float, full: bool, before_cutoff: bool) -> None:
+        continuous = (t - self.last_anchor_t <= 0.085 and abs(offset - self.last_anchor_x) <= 24
+                      and abs(y - self.last_anchor_y) <= 16)
+        if not continuous and not self.confirmed:
+            self.anchor_streak = self.full_hits = 0
+            self.first_t = t
+            self.seen_before_cutoff = False
+        self.anchor_streak += 1
+        self.anchor_hits += 1
+        self.full_hits += int(full)
+        self.last_anchor_t, self.last_anchor_x, self.last_anchor_y = t, offset, y
+        if full or not self.full_hits:
+            self.offset = (self.offset + offset) / 2 if self.full_hits > 1 else offset
+            self.y = y
+        self.seen_before_cutoff |= before_cutoff
+        self.confirmed |= self.anchor_streak >= 3 and self.full_hits >= 2
 
 
 @dataclass
@@ -213,6 +251,7 @@ class _Scene:
     prediction_t: float | None = None
     recommendation: dict = field(default_factory=dict)
     presses: list[dict] = field(default_factory=list)
+    omitted_presses: int = 0
 
 
 class LampObserver:
@@ -225,6 +264,7 @@ class LampObserver:
         self._right = vision.playfield_x2 - 4
         self._scene: _Scene | None = None
         self._records: list[dict] = []
+        self._omitted_encounters = 0
         self._last_t: float | None = None
         self._last_vx = 0.0
 
@@ -254,7 +294,10 @@ class LampObserver:
         self._last_t = ts.t
         if scene is not None:
             if space_pressed:
-                scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
+                if len(scene.presses) < _MAX_PRESSES:
+                    scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
+                else:
+                    scene.omitted_presses += 1
             crossed = self._terrain(scene, ts)
             self._lamps(scene, ts)
             self._cover(scene, ts)
@@ -276,11 +319,18 @@ class LampObserver:
 
     def summary(self) -> dict:
         records = list(self._records)
+        omitted = self._omitted_encounters
         if self._scene is not None:
             pending = self._record(self._scene, "unknown", "in_progress")
             if pending is not None:
-                records.append(pending)
-        return {"schema_version": SCHEMA_VERSION, "encounters": deepcopy(records)}
+                if len(records) < _MAX_ENCOUNTERS:
+                    records.append(pending)
+                else:
+                    omitted += 1
+        return {
+            "schema_version": SCHEMA_VERSION, "encounters": deepcopy(records),
+            "omitted_encounters": omitted,
+        }
 
     def _start(self, ts: TrackedState) -> _Scene | None:
         p = ts.perception
@@ -354,7 +404,7 @@ class LampObserver:
             # The detector also returns groups of coins touching dark lines.
             # A new track needs the normal chandelier band and silhouette.
             # A swinging character may distort an already anchored lamp.
-            has_shape = 220 <= b.y1 <= 270 and 302 <= b.y2 <= 356
+            has_shape = 220 <= b.y1 <= 270 and 302 <= b.y2 <= 356 and (not full or b.w >= 120)
             x = b.cx
             if b.x2 >= self._right - 3:
                 x = b.x1 + _LAMP_WIDTH / 2
@@ -366,18 +416,15 @@ class LampObserver:
             match = min(scene.lamps, key=lambda lamp: abs(lamp.offset - offset), default=None)
             if match is not None and abs(match.offset - offset) < _MIN_LAMP_SPACING:
                 if (match.last_t < ts.t and abs(match.offset - offset) <= 55
-                        and abs(match.y - b.y2) <= 35 and (has_shape or match.anchor_hits >= 2)):
+                        and abs(match.y - b.y2) <= 35 and (has_shape or match.confirmed)):
                     match.hits += 1
                     match.last_t = ts.t
-                    if has_shape and (full or not match.seen_full):
-                        match.offset = (match.offset + offset) / 2 if match.seen_full else offset
-                        match.y = b.y2
-                    match.anchor_hits += int(has_shape)
-                    match.seen_full |= full and has_shape
-                    match.seen_before_cutoff |= has_shape and x > cutoff_x
+                    if has_shape:
+                        match.anchor(ts.t, offset, b.y2, full, x > cutoff_x)
             elif has_shape and b.x1 > self._left + 3:
-                scene.lamps.append(_Lamp(offset, b.y2, ts.t, ts.t, seen_full=full,
-                                         seen_before_cutoff=x > cutoff_x))
+                scene.lamps.append(_Lamp(offset, b.y2, ts.t, ts.t, full_hits=int(full),
+                                         seen_before_cutoff=x > cutoff_x, last_anchor_t=ts.t,
+                                         last_anchor_x=offset, last_anchor_y=b.y2))
 
     def _cover(self, scene: _Scene, ts: TrackedState) -> None:
         if scene.kind != "cliff":
@@ -417,12 +464,12 @@ class LampObserver:
             y = int(ts.eff_feet_y)
             obstacles.append(BBox(ref - 50, y - 90, ref + 50, y + 30))
         visible = set()
-        for ix in range(-9, 10):
+        for ix in range(-_COIN_GRID_X_RADIUS, _COIN_GRID_X_RADIUS + 1):
             x = round(first_x + ix * _CELL_X)
             if not max(self._left, self._vision.ref_player_x) + 20 <= x <= self._right - 20:
                 continue
-            for iy in range(1, 10):
-                y = round(185 + iy * _CELL_Y)
+            for iy in range(_COIN_GRID_Y_ROWS):
+                y = round(_COIN_GRID_Y0 + iy * _CELL_Y)
                 if any(b.x1 - 12 <= x <= b.x2 + 12 and b.y1 - 18 <= y <= b.y2 + 18
                        for b in obstacles):
                     continue
@@ -431,7 +478,7 @@ class LampObserver:
         for item in p.collectibles:
             if item.kind in _COIN_KINDS:
                 cell = (round((item.bbox.cx - first_x) / _CELL_X),
-                        round((item.bbox.cy - 185) / _CELL_Y))
+                        round((item.bbox.cy - _COIN_GRID_Y0) / _CELL_Y))
                 if cell in visible:
                     coins.add((item.kind, *cell))
         return visible, coins
@@ -449,7 +496,7 @@ class LampObserver:
         x = scene.origin - scene.travel + first.offset
         scene.coin_frames[-1] = self._coins(ts, x)
         distance = x - self._vision.ref_player_x
-        if (first.anchor_hits < 2 or not first.seen_full or not first.seen_before_cutoff
+        if (not first.confirmed or not first.seen_before_cutoff
                 or not _PREDICTION_DISTANCE - 55 <= distance <= _PREDICTION_DISTANCE):
             return
         visible_hits = Counter(cell for visible, _ in scene.coin_frames for cell in visible)
@@ -472,7 +519,10 @@ class LampObserver:
         if self._scene is not None:
             record = self._record(self._scene, outcome, reason)
             if record is not None:
-                self._records.append(record)
+                if len(self._records) < _MAX_ENCOUNTERS:
+                    self._records.append(record)
+                else:
+                    self._omitted_encounters += 1
             self._scene = None
 
     @staticmethod
@@ -483,7 +533,7 @@ class LampObserver:
         candidates = [lamp for lamp in scene.lamps if scene.bank is None or lamp.offset < scene.bank + 15]
         if not candidates:
             return None
-        lamps = sorted((lamp for lamp in candidates if lamp.anchor_hits >= 2
+        lamps = sorted((lamp for lamp in candidates if lamp.confirmed
                         and (scene.bank is None or lamp.offset < scene.bank)),
                        key=lambda lamp: lamp.offset)
         first = lamps[0] if lamps else None
@@ -523,5 +573,5 @@ class LampObserver:
                        "first_ms": self._ms(lamp.first_t - scene.start_t), "frames": lamp.hits,
                        "anchor_frames": lamp.anchor_hits}
                       for lamp in lamps],
-            "presses": scene.presses,
+            "presses": scene.presses, "omitted_presses": scene.omitted_presses,
         }

@@ -1,8 +1,9 @@
-from dataclasses import replace
 import json
+from dataclasses import replace
 
 import pytest
 
+from coinrush.bot import lamp_layout
 from coinrush.bot.lamp_layout import LampFeature, LampObserver, LampSample, load_library, recommend
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -140,11 +141,30 @@ def test_coin_grid_excludes_player_occlusion_and_one_frame_hits():
     observer = LampObserver(VisionConfig())
     coin = Collectible("gold_coin", BBox(730, 381, 754, 405))
     send(observer, frame(0, edge=670, lamps=(750,), coins=(coin,)),
-         frame(.04, edge=638, lamps=(718,)))
+         frame(.04, edge=638, lamps=(718,)), frame(.08, edge=606, lamps=(686,)))
     feature = observer.summary()["encounters"][0]["feature"]
     assert feature["visible"]
     assert feature["coins"] == []
     assert [0, 5] not in feature["visible"]
+
+
+def test_coin_grid_keeps_the_same_row_under_realistic_pixel_jitter():
+    observer = LampObserver(VisionConfig())
+    for i, cy in enumerate((360, 361)):
+        x = 750 - 32 * i
+        coin = Collectible("silver_coin", BBox(x - 5, cy - 12, x + 19, cy + 12))
+        send(observer, frame(i * .04, edge=x - 80, lamps=(x,), coins=(coin,)))
+    send(observer, frame(.08, edge=606, lamps=(686,)))
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["feature"]["coins"] == [["silver_coin", 0, 4]]
+
+
+def test_empty_coin_grids_cannot_resolve_geometry_conflict():
+    cells = frozenset((x, y) for x in range(-4, 4) for y in range(4))
+    empty = LampFeature(80, 310, cells, frozenset())
+    gold = LampFeature(80, 310, cells, frozenset({("gold_coin", 0, 0)}))
+    prior = tuple(sample(str(i), feature=empty) for i in range(3))
+    assert recommend(empty, (*prior, sample("s", "single", gold)))["prediction"] == "unknown"
 
 
 def test_library_validates_version_and_numbers(tmp_path):
@@ -225,3 +245,46 @@ def test_coin_contours_at_vertical_detector_edges_cannot_seed_later_lamps():
     assert len(encounter["lamps"]) == 1
     assert encounter["observed"] == "unknown"
     assert encounter["actual_next_ms"] is None
+
+
+def test_two_full_but_intermittent_lamp_shaped_coin_groups_are_not_a_later_lamp():
+    observer = LampObserver(VisionConfig())
+    for i in range(17):
+        edge = 720 - 32 * i
+        first = (edge + 80,) if edge + 80 > 390 else ()
+        # These boxes have plausible single-frame height and width, but do not
+        # establish a continuously scrolling track.
+        impostor = (edge + 380,) if i in (9, 13) else ()
+        send(observer, frame(i * .04, edge=edge, lamps=(*first, *impostor)))
+    observer.interrupt("end")
+    [encounter] = observer.summary()["encounters"]
+    assert len(encounter["lamps"]) == 1
+    assert encounter["observed"] == "unknown"
+
+
+def test_encounter_and_press_caps_report_omissions(monkeypatch):
+    monkeypatch.setattr(lamp_layout, "_MAX_ENCOUNTERS", 1)
+    monkeypatch.setattr(lamp_layout, "_MAX_PRESSES", 2)
+    observer = LampObserver(VisionConfig())
+    for start in (0, 1):
+        for i in range(4):
+            observer.observe(frame(start + i * .04, edge=720 - i * 32, lamps=(800 - i * 32,)),
+                             "recorded_press", True)
+        if start:
+            snap = observer.summary()
+            assert snap["omitted_encounters"] == 1
+            assert observer.summary() == snap
+        observer.interrupt("cut")
+    snap = observer.summary()
+    assert snap["omitted_encounters"] == 1
+    [encounter] = snap["encounters"]
+    assert encounter["omitted_presses"] == 2
+    assert len(encounter["presses"]) == 2
+
+
+def test_oversized_conflicting_library_abstains_without_discarding_branches(monkeypatch):
+    monkeypatch.setattr(lamp_layout, "_MAX_COIN_COMPARISONS", 3)
+    prior = tuple(sample(str(i)) for i in range(3))
+    result = recommend(prior[0].feature, (*prior, sample("s", "single")))
+    assert result["refusal"] == "too_many_competing_samples"
+    assert result["prediction"] == "unknown"
