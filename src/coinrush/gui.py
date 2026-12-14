@@ -592,6 +592,15 @@ class Console:
             f"时长 {duration}    受击 {number(row['damage_hits'])}    空钩 {number(row['grapple_whiffs'])}"
             f"    RUSH {number(row['rush_entries'])}    有效 FPS {fps}"
         )
+        lamps = row.get("lamp_counts")
+        if lamps and (lamps["encounters"] or lamps["omitted_encounters"]):
+            omitted = lamps["omitted_encounters"]
+            truncated = f"（省略 {omitted} 段）" if omitted else ""
+            detail += (
+                f"\n吊灯 {lamps['encounters']} 段{truncated}    预测多灯 {lamps['predicted_multi']} / "
+                f"实测多灯 {lamps['observed_multi']}（命中 {lamps['matched_multi']}）    "
+                f"确认通过 {lamps['crossed']} / 未确认 {lamps['unconfirmed']}"
+            )
         if review:
             detail += f"\n复核原因　{review}"
         source = SOURCES.get(row.get("selected_source"))

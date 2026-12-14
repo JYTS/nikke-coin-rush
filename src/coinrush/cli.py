@@ -22,7 +22,7 @@ import cv2
 from coinrush.bot.config import BotConfig
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
-from coinrush.bot.flight_log import summarize_runs
+from coinrush.bot.flight_log import lamp_encounter_counts, lamp_omitted_encounters, summarize_runs
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import PerceptionTracker
@@ -649,21 +649,22 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
         library_note = " | 本机库缺失，预测未知"
     elif evidence.get("library_status") == "unreadable":
         library_note = " | 本机库无法读取，预测未知"
-    print(f"  吊灯 {run_id} | 记录 {len(encounters)} 次遭遇{library_note}{terminal}")
+    omitted = lamp_omitted_encounters(evidence)
+    truncated = f"（省略 {omitted} 次）" if omitted else ""
+    print(f"  吊灯 {run_id} | 记录 {len(encounters)} 次遭遇{truncated}{library_note}{terminal}")
     for kind, label in (("cliff", "断崖"), ("laser", "激光")):
         entries = [entry for entry in encounters if entry["kind"] == kind]
         if not entries:
             continue
-        predicted = [entry for entry in entries if entry.get("prediction") == "multi"]
-        matched = sum(entry.get("observed") == "multi" for entry in predicted)
-        single = sum(entry.get("observed") == "single" for entry in predicted)
-        crossed = sum(entry.get("outcome") == "crossed" for entry in entries)
-        interrupted = sum(entry.get("outcome") == "interrupted" for entry in entries)
+        counts = lamp_encounter_counts(entries)
+        predicted = counts["predicted_multi"]
+        matched = counts["matched_multi"]
+        single = counts["predicted_multi_observed_single"]
         print(
-            f"    {label} {len(entries)} 次 | 多灯预测 {len(predicted)}（核对多灯 {matched}，"
-            f"观测单灯 {single}，未核实 {len(predicted) - matched - single}）"
-            f"，预测未知 {len(entries) - len(predicted)} | "
-            f"确认通过 {crossed}，未确认 {len(entries) - crossed}（中断 {interrupted}）"
+            f"    {label} {len(entries)} 次 | 多灯预测 {predicted}（核对多灯 {matched}，"
+            f"观测单灯 {single}，未核实 {predicted - matched - single}）"
+            f"，预测未知 {len(entries) - predicted} | "
+            f"确认通过 {counts['crossed']}，未确认 {counts['unconfirmed']}（中断 {counts['interrupted']}）"
         )
 
 

@@ -196,6 +196,48 @@ def test_history_excludes_bad_score_and_can_cancel(tmp_path):
         summarize_runs(path, recheck_ocr=True, cancelled=lambda: True)
 
 
+@pytest.mark.parametrize("clip_only", [False, True])
+def test_history_shows_selected_lamp_counts_without_retaining_encounters(tmp_path, clip_only):
+    _history_fixture(tmp_path)
+    folder = tmp_path / "runs" / ("run-lamps" if clip_only else "run-fixture-1")
+    folder.mkdir(exist_ok=True)
+    meta_file = folder / "meta.json"
+    if clip_only:
+        meta = {"clip_only_timestamp": "2026-12-15T01:00:00Z"}
+    else:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta.setdefault("run_stats", {})["lamp_evidence"] = {
+        "schema_version": 1,
+        "omitted_encounters": 2,
+        "encounters": [
+            {"kind": "cliff", "prediction": "multi", "observed": "multi", "outcome": "interrupted"},
+            {"kind": "cliff", "prediction": "multi", "observed": "unknown", "outcome": "crossed"},
+            {"kind": "laser", "prediction": "unknown", "observed": "multi", "outcome": "crossed"},
+        ],
+    }
+    meta_file.write_text(json.dumps(meta), encoding="utf-8")
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    result = GuiServices(cfg).history(recheck_ocr=False, cancelled=lambda: False)
+    assert all("lamp_evidence" not in row for row in result["records"])
+    assert "unfinished_lamp_observations" not in result
+
+    ui = Console.__new__(Console)
+    ui.rows = result["records"]
+    labels = []
+    ui.details = SimpleNamespace(configure=lambda **kw: labels.append(kw["text"]))
+    indices = {Path(row["run_dir"]).name: str(i) for i, row in enumerate(ui.rows)}
+    ui.tree = SimpleNamespace(selection=lambda: (indices["run-fixture-0"],))
+    ui._show_details()
+    assert "吊灯" not in labels[-1]
+    ui.tree.selection = lambda: (indices[folder.name],)
+    ui._show_details()
+    details, = [line for line in labels[-1].splitlines() if "吊灯" in line]
+    assert "吊灯 3 段（省略 2 段）" in details
+    assert "预测多灯 2 / 实测多灯 2（命中 1）" in details
+    assert "确认通过 2 / 未确认 1" in details
+
+
 def _until(root, predicate):
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:

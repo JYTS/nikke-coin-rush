@@ -24,6 +24,7 @@ def test_lamp_report_handles_previous_runs_predictions_and_unfinished_observatio
     meta.parent.mkdir(parents=True)
     lamps = {
         "schema_version": 1,
+        "omitted_encounters": 4,
         "encounters": [
             _encounter("cliff", "multi", "multi", "crossed"),
             _encounter("cliff", "multi", "unknown", "unknown"),
@@ -54,6 +55,7 @@ def test_lamp_report_handles_previous_runs_predictions_and_unfinished_observatio
     stdout = capsys.readouterr().out
     assert "遭遇未知（无有效记录）" in stdout
     assert "终局疑似坠崖" in stdout
+    assert "记录 3 次遭遇（省略 4 次）" in stdout
     assert "多灯预测 2（核对多灯 1，观测单灯 0，未核实 1）" in stdout
     assert "确认通过 1，未确认 1" in stdout
     assert "中断 focus_lost" in stdout
