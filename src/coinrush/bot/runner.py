@@ -275,8 +275,6 @@ class BotRunner:
         def _submit_pending_run() -> None:
             nonlocal completed_runs
             stats = run.summary()
-            if self._manual_limit is not None and completed_runs + 1 < self._manual_limit:
-                self._report(f"[等待开局] 已结算 {completed_runs + 1}/{self._manual_limit} 局，请在游戏中手动重新开始。")
             if not save_enabled:
                 self._report(
                     f"[本局结算] 帧数={stats['frames']} 跳跃={stats['jumps']} 钩爪={stats['grapples']} "
@@ -286,20 +284,27 @@ class BotRunner:
                 )
                 completed_runs += 1
                 _reset_run()
-                return
+            else:
+                entries, events = run.snapshot_trace()
+                s_canvas = last_settlement_canvas
+                stats["config_snapshot"] = {"bot": asdict(bcfg), "vision": asdict(vcfg)}
+                if run.frames > 0 or s_canvas is not None:
+                    completed_runs += 1
+                pickups = run.pickups
+                if pickups is not None:
+                    pickups.interrupt("settlement")
+                _reset_run()
+                if entries or s_canvas is not None:
+                    reserved = _reserve_pickup_ocr(pickups) if pickups is not None else False
+                    executor.submit(_finalize_worker, entries, s_canvas, stats, events, pickups, reserved)
 
-            entries, events = run.snapshot_trace()
-            s_canvas = last_settlement_canvas
-            stats["config_snapshot"] = {"bot": asdict(bcfg), "vision": asdict(vcfg)}
-            if run.frames > 0 or s_canvas is not None:
-                completed_runs += 1
-            pickups = run.pickups
-            if pickups is not None:
-                pickups.interrupt("settlement")
-            _reset_run()
-            if entries or s_canvas is not None:
-                reserved = _reserve_pickup_ocr(pickups) if pickups is not None else False
-                executor.submit(_finalize_worker, entries, s_canvas, stats, events, pickups, reserved)
+            limit = self._manual_limit
+            if limit is not None:
+                if completed_runs >= limit:
+                    self._hk.stop_event.set()
+                    self._report(f"[批量完成] 已完成 {completed_runs}/{limit} 局。")
+                else:
+                    self._report(f"[等待开局] 已结算 {completed_runs}/{limit} 局，请在游戏中手动重新开始。")
 
         def _interrupt_observation(reason: str) -> None:
             nonlocal next_start_observed, last_countdown_t, opening_countdown_t, restart_transition
@@ -339,6 +344,8 @@ class BotRunner:
                     if current_pause_count != pause_count:
                         pause_count = current_pause_count
                         _interrupt_observation("paused")
+                        if self._hk.stop_event.is_set():
+                            break
 
                     if not self._hk.is_active:
                         settlement_ready_t = None
@@ -498,6 +505,8 @@ class BotRunner:
                         GameState.PLAYING,
                     ):
                         _submit_pending_run()
+                        if self._hk.stop_event.is_set():
+                            break
 
                     if perc.state == GameState.COUNTDOWN:
                         if run.active:
@@ -592,12 +601,7 @@ class BotRunner:
                     if perc.state != GameState.SETTLEMENT:
                         settlement_ready_t = None
 
-                    if (
-                        self._manual_limit is not None
-                        and completed_runs >= self._manual_limit
-                        and not pending_settlement
-                    ):
-                        self._report(f"[批量完成] 已完成 {completed_runs}/{self._manual_limit} 局。")
+                    if self._hk.stop_event.is_set():
                         break
 
                     # Batch max-runs completion gate (works across ready, timeout, early-restart, --no-save-runs)

@@ -1091,3 +1091,69 @@ def test_manual_limit_stops_after_two_settlements_without_clicking(tmp_path):
     assert any("2/2" in message for message in messages)
     assert capture.closed and not (tmp_path / "runs.csv").exists()
     assert keys.events and keys.events[-1] == (0x39, True)
+
+@pytest.mark.parametrize("interruption", ["early_restart", "focus_lost", "paused", "capture_failed"])
+@pytest.mark.parametrize("save", [False, True])
+def test_manual_limit_stops_on_pending_settlement(interruption, save, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from coinrush.bot import runner as runner_module
+    from coinrush.vision.detector import VisionDetector
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(
+        target_fps=120, enable_human_jitter=False, save_run_logs=save, save_death_clip=False,
+    )
+    next_canvas = None if interruption == "capture_failed" else _jump_frame()
+    capture = FakeCapture([_jump_frame(), _settle_unready_frame(), next_canvas])
+    keys = FakeKeyBackend()
+    hotkeys = HotkeyListener(initially_active=True)
+    messages = []
+    waits = 0
+    stopped_by_guard = False
+
+    def wait(_seconds):
+        nonlocal waits, stopped_by_guard
+        if capture._idx >= 2 and not hotkeys.stop_event.is_set():
+            waits += 1
+            if waits == 1 and interruption == "paused":
+                hotkeys.set_active(False)
+            if waits > 3:
+                stopped_by_guard = True
+                hotkeys.stop_event.set()
+        return hotkeys.stop_event.is_set()
+
+    monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: capture._idx * 0.001))
+    monkeypatch.setattr(hotkeys.stop_event, "wait", wait)
+    window = _win()
+    runner = BotRunner(
+        capture_source=capture,
+        window_provider=FakeWindowProvider(
+            [window], lambda _hwnd: not (interruption == "focus_lost" and capture._idx >= 2),
+        ),
+        key_controller=KeyController(
+            backend=keys,
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            register_atexit=False,
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x),
+        hotkeys=hotkeys,
+        cfg=cfg,
+        active_hwnd_box=[window.hwnd],
+        ocr_backend=FakeOcrBackend(),
+        session_target=window,
+        manual_limit=1,
+        report=messages.append,
+    )
+
+    assert runner.run() == 0
+    assert not stopped_by_guard
+    assert hotkeys.stop_event.is_set()
+    assert any(message.startswith("[批量完成]") and "1/1" in message for message in messages)
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert capture.closed
+    assert (tmp_path / "runs.csv").is_file() == save

@@ -1,8 +1,10 @@
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future
 import csv
+from dataclasses import replace
 from datetime import datetime
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 from threading import Event
@@ -89,6 +91,69 @@ def test_cutoff_blocks_auto_only(monkeypatch):
     assert not args[1].auto_restart and args[1].save_run_logs
     assert not args[4].is_active
     assert kwargs["manual_limit"] == 2
+
+
+def test_settlement_queues_plain_refresh_and_discards_stale_recheck():
+    history_job = Future()
+    run_job = Future()
+    run_job.set_result(None)
+    requests = []
+    displayed = []
+    notes = []
+
+    def submit(_history, *, recheck_ocr, cancelled):
+        requests.append(recheck_ocr)
+        fresh = Future()
+        fresh.set_result({"records": ["old run", "new settlement"]})
+        return fresh
+
+    ui = Console.__new__(Console)
+    ui.run_job = run_job
+    ui.history_job = history_job
+    ui.history_refresh_pending = False
+    ui.rechecking = True
+    ui.session_result = ""
+    ui.closing = False
+    ui.probe_job = None
+    ui.next_probe = float("inf")
+    ui.root = SimpleNamespace(after=lambda *_args: None)
+    ui.services = SimpleNamespace(history=object())
+    ui.io = SimpleNamespace(submit=submit)
+    ui.cancel_reads = Event()
+    ui._read_messages = ui._render_controls = lambda: None
+    ui.session_note = SimpleNamespace(configure=lambda **_kwargs: None)
+    ui.history_note = SimpleNamespace(configure=lambda **kwargs: notes.append(kwargs["text"]))
+    ui.refresh_button = ui.recheck_button = SimpleNamespace(state=lambda _state: None)
+    ui._show_history = lambda result: displayed.append((ui.rechecking, result["records"]))
+
+    ui._tick()
+    assert ui.history_refresh_pending
+    assert not requests
+    assert "已存局报" in notes[-1]
+    history_job.set_result({"records": ["old OCR snapshot"]})
+    ui._tick()
+    assert requests == [False]
+    assert not displayed
+    ui._tick()
+    assert displayed == [(False, ["old run", "new settlement"])]
+    assert ui.history_job is None
+
+
+def test_double_click_launcher_reports_cli_failure(monkeypatch):
+    path = Path(__file__).resolve().parents[1] / "launch_gui.pyw"
+    messages = []
+
+    def failed_config(args):
+        assert args == ["gui"]
+        print("配置文件无法读取", file=sys.stderr)
+        return 2
+
+    monkeypatch.setitem(sys.modules, "run", SimpleNamespace(main=failed_config))
+    monkeypatch.setattr("ctypes.windll", SimpleNamespace(
+        user32=SimpleNamespace(MessageBoxW=lambda _hwnd, message, _title, _kind: messages.append(message)),
+    ))
+    assert runpy.run_path(str(path))["launch"]() == 2
+    assert len(messages) == 1 and "配置文件无法读取" in messages[0]
 
 
 def test_iso_timestamp_is_formatted_in_local_time():
@@ -255,6 +320,12 @@ def _exercise_hidden_console(tmp_path, scale):
         _until(root, ocr_started.is_set)
         ui.tabs.select(ui.control_page)
         ui.rounds.set("2")
+        configured_hotkeys = cfg.hotkeys
+        cfg.hotkeys = replace(cfg.hotkeys, toggle="invalid-key")
+        ui.start_button.invoke()
+        assert ui.run_job is None
+        assert "无法启用热键" in ui.session_note.cget("text")
+        cfg.hotkeys = configured_hotkeys
         ui.start_button.invoke()
         _until(root, ready.is_set)
         ui.start()

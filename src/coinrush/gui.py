@@ -688,22 +688,26 @@ class Console:
             self.run_job = self.controls = self.request = self.session_window = None
             self.session_result = self.session_result or "本次跑局已停止。"
             self.session_note.configure(text=self.session_result, foreground=TEXT)
-            if self.history_job is None:
-                self.refresh()
-            else:
-                self.history_refresh_pending = not self.rechecking
-        if self.history_job is not None and self.history_job.done():
             if not self.closing:
+                if self.history_job is None:
+                    self.refresh()
+                else:
+                    self.history_refresh_pending = True
+                    self.history_note.configure(text="跑局已结束，当前任务完成后将刷新已存局报…")
+        if self.history_job is not None and self.history_job.done():
+            job = self.history_job
+            self.history_job = None
+            if self.history_refresh_pending:
+                # The in-flight read may predate the new settlement.
+                self.history_refresh_pending = False
+                self.refresh(recheck=False)
+            elif not self.closing:
                 try:
-                    self._show_history(self.history_job.result())
+                    self._show_history(job.result())
                 except Exception as exc:
                     self.history_note.configure(text=f"历史读取失败。{exc}")
                 self.refresh_button.state(["!disabled"])
                 self.recheck_button.state(["!disabled"])
-            self.history_job = None
-            if self.history_refresh_pending:
-                self.history_refresh_pending = False
-                self.refresh(recheck=self.rechecking)
         if self.probe_job is not None and self.probe_job.done():
             if not self.closing:
                 try:
