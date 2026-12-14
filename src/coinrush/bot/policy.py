@@ -468,9 +468,7 @@ class BotPolicy:
                 or hit_launched
                 or hit_post_apex_fall
                 or hit_ground_abort
-                # RUSH has safe ground. Use the release timing above and
-                # reassess the next lamp from the airborne pose after release.
-                or (hit_chain_handoff and not p.is_rush)
+                or hit_chain_handoff
             ):
                 self._grapple_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
@@ -693,12 +691,7 @@ class BotPolicy:
                 feet_y = ts.eff_feet_y
                 if not ts.grounded or feet_y is None or not p.player.detected:
                     return ActionDecision(False, self._state, "hold_none")
-                # At the lowest point of a tap, the claw still travels upward
-                # from the hand. A box entirely below it cannot be a target.
-                lamps = () if p.rush_ending else tuple(
-                    ch for ch in ts.valid_chandeliers
-                    if ch.bbox.y1 + 0.22 * max(40, ch.bbox.h) < feet_y - cfg.grapple_hand_dy_px
-                )
+                lamps = () if p.rush_ending else ts.valid_chandeliers
                 if self._experimental_rush_routing and self._rush_coin_jump(ts, lamps):
                     reason = "jump_rush_coins"
                 elif any(
@@ -714,7 +707,6 @@ class BotPolicy:
                     and not any(120.0 <= ch.dist_px <= 420.0 for ch in lamps)
                     and any(
                         c.kind in ("gold_coin", "silver_coin")
-                        and c.bbox.y2 < feet_y - 55.0
                         and 345.0 <= c.bbox.cy < 495.0
                         and 30.0 <= (c.bbox.cx - self._ref_x) <= 200.0
                         for c in p.collectibles

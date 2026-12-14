@@ -32,15 +32,12 @@ def test_rush_waits_for_airborne_claw_intercept() -> None:
     assert policy.step(replace(_ts(1.125, hit, vx=591.0, grounded=False), vy_px_s=1054.0)).reason == "grapple_chandelier"
 
 
-def test_rush_ground_route_needs_a_reachable_lamp_or_gain_over_running() -> None:
+def test_rush_lamp_route_needs_confirmed_ground() -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    ground_coin = Collectible("gold_coin", BBox(535, 476, 557, 491))
-    high_coin = Collectible("gold_coin", BBox(535, 397, 557, 416))
-    p = _perc(feet_y=529.0, is_rush=True, chandeliers=(_lamp(657, 550),))
+    p = _perc(feet_y=529.0, is_rush=True, chandeliers=(_lamp(657, 252),))
 
-    assert not policy.step(_ts(1.00, replace(p, collectibles=(ground_coin,)))).desired_space_down
-    assert not policy.step(_ts(1.03, replace(p, collectibles=(high_coin,)), grounded=False)).desired_space_down
-    assert policy.step(_ts(1.06, replace(p, collectibles=(high_coin,)))).reason == "jump_rush_coins"
+    assert not policy.step(_ts(1.00, p, grounded=False)).desired_space_down
+    assert policy.step(_ts(1.03, p)).reason == "jump_rush_chandelier"
 
 
 def test_rush_timer_preserves_coin_hop_and_releases_active_claw_at_exit() -> None:
@@ -55,7 +52,10 @@ def test_rush_timer_preserves_coin_hop_and_releases_active_claw_at_exit() -> Non
         False, "IDLE", "rush_boundary_wait",
     )
     coin = Collectible("gold_coin", BBox(535, 397, 557, 416))
-    next_rush = replace(_perc(feet_y=529.0, is_rush=True, collectibles=(coin,)), rush_ending=True)
+    next_rush = replace(
+        _perc(feet_y=529.0, is_rush=True, collectibles=(coin,), chandeliers=(_lamp(657, 252),)),
+        rush_ending=True,
+    )
     assert not policy.step(_ts(1.09, next_rush)).desired_space_down
     assert policy.step(_ts(1.12, next_rush)).reason == "jump_rush_coins"
 
