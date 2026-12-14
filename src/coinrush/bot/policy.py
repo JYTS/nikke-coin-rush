@@ -473,6 +473,14 @@ class BotPolicy:
 
         dj = self._latched_dist_jitter_px
 
+        # A follow-up shot over a laser must connect before the pull-up limit.
+        laser_handoff = (
+            not p.is_rush
+            and not ts.grounded
+            and over_laser
+            and self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
+        )
+
         # 4. Airborne grapple check
         if (
             (self._state == "AIRBORNE" or not ts.grounded)
@@ -499,7 +507,9 @@ class BotPolicy:
                 lo_ch = cfg.grapple_min_dist_px + eff_lo_jitter
                 hi_ch = air_grapple_max + eff_hi_jitter
                 if ts.eff_feet_y is None:
-                    has_target_ch = any(lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers)
+                    has_target_ch = not laser_handoff and any(
+                        lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers
+                    )
                 else:
                     max_catch_y = (
                         max(cfg.grapple_safe_catch_y, 560.0)
@@ -549,7 +559,15 @@ class BotPolicy:
                         upright_feet_y = p.player.bbox.cy + 27.5
                         ray_y += _clamp(upright_feet_y - ray_y, -20.0, 20.0)
 
-                    ray_max_catch_y = cfg.grapple_safe_catch_y if fast_fall_near_cliff else max_catch_y
+                    ray_max_catch_y = (
+                        cfg.grapple_safe_catch_y if fast_fall_near_cliff or laser_handoff else max_catch_y
+                    )
+                    # The shield calibration also gives the visible claw's steeper angle.
+                    # In a fast roll over a laser, use the player center to estimate the
+                    # origin when the shallow ray passes below the lamp.
+                    steep_ray_y = None
+                    if laser_handoff and eff_vy >= 600.0 and p.player.bbox is not None:
+                        steep_ray_y = ray_y + _clamp(p.player.bbox.cy + 27.5 - ray_y, -20.0, 20.0)
                     catch_top_ratio = 0.12 if fast_fall_near_cliff else 0.22
                     near_cliff_apex = (
                         self._last_jump_was_cliff
@@ -586,7 +604,7 @@ class BotPolicy:
                             )
                         else:
                             has_target_ch = (
-                                (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
+                                (not laser_handoff and in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
                                 or (
                                     (
                                         ray_lo <= ch.dist_px <= eff_air_hi
@@ -601,6 +619,14 @@ class BotPolicy:
                                         cfg,
                                         ray_max_catch_y,
                                         catch_top_ratio=catch_top_ratio,
+                                    )
+                                )
+                                or (
+                                    steep_ray_y is not None
+                                    and cfg.grapple_min_dist_px <= ch.dist_px <= eff_air_hi
+                                    and _ray_intercepts_chandelier(
+                                        steep_ray_y, eff_vy, ts.vx_px_s, self._ref_x, ch, cfg,
+                                        ray_max_catch_y, claw_slope=_SHIELD_CLAW_SLOPE,
                                     )
                                 )
                             )
