@@ -284,6 +284,8 @@ def check_elevation(
     target: WindowInfo,
     backend: WindowBackend,
     current_is_admin: bool | None = None,
+    *,
+    require_known: bool = False,
 ) -> tuple[bool, str | None]:
     """Verify privilege compatibility with ``target``.
 
@@ -292,6 +294,8 @@ def check_elevation(
     """
     is_admin = is_user_admin() if current_is_admin is None else current_is_admin
     target_elevated = backend.process_elevated(target.pid)
+    if target_elevated is None and require_known:
+        return False, "无法确认游戏进程权限，请重新打开游戏窗口后再试。"
     if target_elevated is True and not is_admin:
         return (
             False,

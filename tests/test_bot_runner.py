@@ -1040,3 +1040,54 @@ def test_runner_settlement_timeout_during_suppressed_playing(tmp_path: Path, mon
     assert capture._idx == 7
     assert len(saved) == 1
     assert saved[0]["run_stats"]["frames"] == 1
+
+
+def test_manual_limit_stops_after_two_settlements_without_clicking(tmp_path):
+    from coinrush.vision.detector import VisionDetector
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path)
+    cfg.bot = BotConfig(target_fps=120, save_run_logs=False, save_death_clip=False)
+    window = _win()
+    frames = [_jump_frame()] * 3 + [_settle_frame()] * 3
+    capture = FakeCapture(frames * 2)
+    keys = FakeKeyBackend()
+    hotkeys = HotkeyListener(initially_active=True)
+    messages = []
+
+    class NoMouse:
+        def move(self, _x, _y):
+            pytest.fail("Manual rounds must never click restart")
+
+    runner = BotRunner(
+        capture_source=capture,
+        window_provider=FakeWindowProvider([window], lambda _hwnd: True),
+        key_controller=KeyController(
+            backend=keys,
+            is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)),
+            register_atexit=False,
+            mouse_backend=NoMouse(),
+        ),
+        detector=VisionDetector(cfg.vision),
+        tracker=PerceptionTracker(cfg.bot, cfg.vision),
+        policy=BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x),
+        hotkeys=hotkeys,
+        cfg=cfg,
+        active_hwnd_box=[window.hwnd],
+        ocr_backend=FakeOcrBackend(),
+        session_target=window,
+        manual_limit=2,
+        report=messages.append,
+    )
+    guard = threading.Timer(3, hotkeys.stop_event.set)
+    guard.start()
+    try:
+        assert runner.run() == 0
+    finally:
+        guard.cancel()
+        guard.join()
+    assert any("[等待开局]" in message for message in messages)
+    assert any("2/2" in message for message in messages)
+    assert capture.closed and not (tmp_path / "runs.csv").exists()
+    assert keys.events and keys.events[-1] == (0x39, True)

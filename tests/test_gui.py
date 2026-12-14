@@ -1,0 +1,228 @@
+from concurrent.futures import CancelledError
+import csv
+from datetime import datetime
+import json
+from pathlib import Path
+from threading import Event
+import time
+import tkinter as tk
+
+import pytest
+
+from coinrush import cli, gui_session
+from coinrush.bot.flight_log import summarize_runs
+from coinrush.config import AppConfig
+from coinrush.gui import Console, format_time, run_status
+from coinrush.gui_session import GuiServices, RunRequest, WindowStatus
+from tests.test_bot_runner import _win
+
+
+def test_gui_entry_via_cli(monkeypatch):
+    import coinrush.gui as gui
+
+    calls = []
+    monkeypatch.setattr(gui, "run_gui", lambda cfg: calls.append(cfg) or 0)
+    assert cli.main(["gui"]) == 0
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("windows,elevated,can_run", [(False, False, False), (True, True, False), (True, None, False), (True, False, True)])
+def test_gui_auto_preflight(monkeypatch, windows, elevated, can_run):
+    cfg = AppConfig()
+    window = _win()
+
+    class FakeBackend:
+        def enum_windows(self):
+            return [window] if windows else []
+
+        def foreground_hwnd(self):
+            return window.hwnd
+
+        def process_elevated(self, _pid):
+            return elevated
+
+    class FakeBatch:
+        def __init__(self, rounds, _now):
+            assert rounds == 2
+
+        def stop_reason(self, _now):
+            return None
+
+    inputs = []
+    monkeypatch.setattr("coinrush.window.is_user_admin", lambda: False)
+    monkeypatch.setattr(gui_session, "Win32WindowBackend", FakeBackend)
+    monkeypatch.setattr(gui_session, "AutoStartBatch", FakeBatch)
+    monkeypatch.setattr(gui_session, "run_live", lambda *args, **kwargs: inputs.append((args, kwargs)) or 0)
+    services = GuiServices(cfg)
+    request = RunRequest(True, 2, False, window)
+    controls = services.create_controls(request)
+    if can_run:
+        services.run(request, controls, lambda _message: None)
+        args, kwargs = inputs[0]
+        assert args[1].max_runs == 2 and not args[1].save_run_logs
+        assert args[3:5] == (window, controls)
+        assert kwargs["auto_start"] and kwargs["manual_limit"] is None
+    else:
+        with pytest.raises(RuntimeError):
+            services.run(request, controls, lambda _message: None)
+        assert not inputs
+
+
+def test_cutoff_blocks_auto_only(monkeypatch):
+    cfg = AppConfig()
+    services = GuiServices(cfg)
+    window = _win()
+    calls = []
+    monkeypatch.setattr(gui_session, "Win32WindowBackend", object)
+    monkeypatch.setattr(services, "_inspect", lambda _backend: WindowStatus(window, False, True))
+    monkeypatch.setattr(gui_session.AutoStartBatch, "stop_reason", lambda *_: "已到北京时间 04:00")
+    monkeypatch.setattr(gui_session, "run_live", lambda *args, **kwargs: calls.append((args, kwargs)) or 0)
+    automatic = RunRequest(True, 1, True)
+    manual = RunRequest(False, 2, True)
+    with pytest.raises(RuntimeError, match="04:00"):
+        services.run(automatic, services.create_controls(automatic), lambda _message: None)
+    services.run(manual, services.create_controls(manual), lambda _message: None)
+    args, kwargs = calls[0]
+    assert not args[1].auto_restart and args[1].save_run_logs
+    assert not args[4].is_active
+    assert kwargs["manual_limit"] == 2
+
+
+def test_iso_timestamp_is_formatted_in_local_time():
+    raw = "2026-12-14T00:52:18.290543+00:00"
+    expected = datetime.fromisoformat(raw).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    assert format_time(raw) == expected
+    assert format_time("20261214-015218") == "2026-12-14 01:52:18"
+
+
+def _history_fixture(tmp_path: Path) -> dict:
+    fields = ("timestamp", "run_dir", "distance_m", "coin_point", "total_score", "death_cause")
+    with (tmp_path / "runs.csv").open("w", encoding="utf-8", newline="") as stream:
+        log = csv.DictWriter(stream, fieldnames=fields)
+        log.writeheader()
+        for index, (dist, coins, score) in enumerate(((500, 300, 51500), (520, 310, 99999999))):
+            directory = f"runs/run-fixture-{index}"
+            (tmp_path / directory).mkdir(parents=True)
+            (tmp_path / directory / "meta.json").write_text(
+                json.dumps({
+                    "settlement": {"raw_lines": [f"DIST {dist}", f"COIN {coins}", f"SCORE {score}"]},
+                    "run_stats": {"duration_s": 40, "frames": 100, "start_observed": True,
+                                  "frame_timing": {"effective_fps": 31.5}, "damage_hits": 2},
+                }),
+                encoding="utf-8",
+            )
+            log.writerow(dict(zip(fields, (f"20261214-01150{index}", directory, dist, coins, score, "hp_drained"))))
+    return summarize_runs(tmp_path)
+
+
+def test_history_excludes_bad_score_and_can_cancel(tmp_path):
+    path = tmp_path / "中文局报"
+    path.mkdir()
+    history = _history_fixture(path)
+    assert history["max_total_score"] == 51500
+    assert list(map(run_status, history["records"])) == ["已确认", "待复核"]
+    with pytest.raises(CancelledError):
+        summarize_runs(path, recheck_ocr=True, cancelled=lambda: True)
+
+
+def _until(root, predicate):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        root.update()
+        if predicate():
+            return
+        time.sleep(0.01)
+    pytest.fail("GUI event loop did not reach the expected state")
+
+
+def _destroyed(root):
+    try:
+        root.winfo_exists()
+    except tk.TclError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.25, 1.5])
+def test_hidden_console_uses_fake_workers_and_waits_for_stop(tmp_path, scale):
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"Tk is unavailable: {exc}")
+    root.withdraw()
+    root.attributes("-alpha", 0)
+    root.tk.call("tk", "scaling", scale * 96 / 72)
+    history = _history_fixture(tmp_path)
+    cfg = AppConfig()
+    stopped = Event()
+    ready = Event()
+    ocr_started = Event()
+    ocr_cancelled = Event()
+    seen = []
+
+    class FakeServices(GuiServices):
+        def inspect(self):
+            return WindowStatus(_win(), True, True, auto_error="已到北京时间 04:00")
+
+        def history(self, *, recheck_ocr, cancelled):
+            if recheck_ocr:
+                ocr_started.set()
+                while not cancelled():
+                    time.sleep(0.01)
+                ocr_cancelled.set()
+                raise CancelledError()
+            return history
+
+        def run(self, request, controls, report):
+            seen.append(request)
+            ready.set()
+            report("Fake 后台已启动")
+            if controls.stop_event.wait(4):
+                stopped.set()
+
+    ui = Console(root, cfg, FakeServices(cfg))
+    root.geometry(f"{ui.px(1100)}x{ui.px(640)}+12000+12000")
+    root.deiconify()
+    try:
+        _until(root, lambda: ui.history_job is None and ui.window.target is not None)
+        assert ui.overview_chart.winfo_rootx() > ui.start_button.winfo_rootx()
+        root.geometry(f"{ui.px(660)}x{ui.px(430)}+12000+12000")
+        _until(root, lambda: ui.overview_chart.winfo_rooty() > ui.start_button.winfo_rooty())
+        assert ui.control_page.canvas.yview()[1] < 1.0
+        assert ui.points == [51500]
+        assert ui.tree.item("0", "values")[-1] == "待复核"
+        assert "31.5" in ui.details.cget("text")
+        old = history["records"][0]
+        earlier = [{**old, "run_dir": f"older-{i}"} for i in range(25)]
+        ui._show_history({**history, "records": earlier + history["records"]})
+        assert len(ui.tree.get_children()) == 27
+        ui.tree.selection_set("26")
+        rescored = {**earlier[0], "damage_hits": 8}
+        ui._show_history({**history, "records": [rescored] + earlier[1:] + history["records"]})
+        assert ui.tree.selection() == ("26",)
+        assert "受击 8" in ui.details.cget("text")
+        ui.mode.set("auto")
+        ui._mode_changed()
+        assert ui.start_button.instate(["disabled"])
+        assert "04:00" in ui.window_note.cget("text")
+        ui.mode.set("manual")
+        ui._mode_changed()
+        assert ui.start_button.instate(["!disabled"])
+        ui.tabs.select(ui.history_page)
+        ui.recheck_button.invoke()
+        _until(root, ocr_started.is_set)
+        ui.tabs.select(ui.control_page)
+        ui.rounds.set("2")
+        ui.start_button.invoke()
+        _until(root, ready.is_set)
+        ui.start()
+        assert len(seen) == 1 and seen[0].rounds == 2
+        assert not ui.controls.is_active
+        ui.toggle()
+        assert ui.controls.is_active
+        ui.toggle()
+        assert not ui.controls.is_active and ui.controls.pause_count == 1
+    finally:
+        ui.close()
+        _until(root, lambda: _destroyed(root))
+    assert stopped.is_set() and ocr_cancelled.is_set()

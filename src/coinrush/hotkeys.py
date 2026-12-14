@@ -70,6 +70,19 @@ class HotkeyListener:
         with self._lock:
             return self._pause_count
 
+    def _set_active_locked(self, active: bool) -> None:
+        if self.stop_event.is_set() or active == self._active:
+            return
+        self._active = active
+        if not active:
+            self._pause_count += 1
+        self.toggle_event.set()
+
+    def set_active(self, active: bool) -> None:
+        """Apply an explicit play/pause request from the GUI."""
+        with self._lock:
+            self._set_active_locked(active)
+
     def handle_key_event(
         self,
         key: keyboard.Key | keyboard.KeyCode | None,
@@ -86,11 +99,10 @@ class HotkeyListener:
                     if self._toggle_held:
                         return
                     self._toggle_held = True
-                    self._active = not self._active
+                    if self.stop_event.is_set():
+                        return
+                    self._set_active_locked(not self._active)
                     active_now = self._active
-                    if not active_now:
-                        self._pause_count += 1
-                self.toggle_event.set()
                 if self._on_toggle_cb is not None:
                     self._on_toggle_cb(active_now)
             else:
