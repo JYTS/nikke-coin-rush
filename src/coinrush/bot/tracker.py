@@ -20,6 +20,8 @@ class TrackedState:
     grounded: bool
     valid_chandeliers: tuple[Chandelier, ...]
     floor_y: float = VisionConfig().floor_surface_y
+    floor_contact: bool = False
+    fast_fall_near_floor: bool = False
 
 
 def predict_ballistic_y(
@@ -68,6 +70,8 @@ class PerceptionTracker:
         self._prev_valid_ch_x1s: list[int] = []
         self._last_feet_y: float | None = None
         self._last_feet_t: float | None = None
+        self._last_player_center_y: float | None = None
+        self._floor_pose: tuple[float, float] | None = None
         self._last_eff_feet_y: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
@@ -210,6 +214,9 @@ class PerceptionTracker:
                     ),
                 )
                 raw_y = None
+        prior_feet_y = self._last_feet_y
+        prior_center_y = self._last_player_center_y
+        sample_age = t - self._last_feet_t if self._last_feet_t is not None else 0.0
         is_outlier = False
         bridged_vy: float | None = None
         if raw_y is not None:
@@ -233,6 +240,7 @@ class PerceptionTracker:
                 eff_feet_y = clamped_y
                 self._last_feet_y = eff_feet_y
                 self._last_feet_t = t
+                self._last_player_center_y = player_box.cy if player_box is not None else None
         elif (
             self._last_feet_y is not None
             and self._last_feet_t is not None
@@ -257,6 +265,53 @@ class PerceptionTracker:
             eff_feet_y = None
         self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
+
+        # The normal grounded latch can include ballistic predictions and a
+        # curled sprite. A tight obstacle handoff needs separate floor evidence.
+        floor_y = vcfg.floor_surface_y
+        floor_contact = False
+        fast_fall_near_floor = False
+        prior_floor_pose = self._floor_pose
+        self._floor_pose = None
+        if not perception.is_rush and perception.has_ground_under_player and prior_feet_y is not None:
+            floor_contact = (
+                not is_outlier
+                and raw_y is not None
+                and abs(raw_y - floor_y) <= 2.0
+                and player_box is not None
+                and prior_center_y is not None
+                and 0.008 <= sample_age <= 0.070
+                and (
+                    (prior_feet_y >= floor_y - 2.0 and abs(player_box.cy - prior_center_y) <= 3.0)
+                    or (
+                        floor_y - prior_feet_y <= cfg.max_fall_vy_px_s * sample_age + 8.0
+                        and player_box.cy - prior_center_y >= 3.0
+                        and self._vy_ema >= -120.0
+                    )
+                )
+            )
+            if (
+                not is_outlier and raw_y is not None and raw_y >= floor_y - 42.0
+                and player_box is not None
+            ):
+                center_y = player_box.cy
+                if prior_floor_pose is not None and 0.008 <= sample_age <= 0.070:
+                    pose_t, pose_center_y = prior_floor_pose
+                    if abs(center_y - pose_center_y) <= 3.0:
+                        self._floor_pose = prior_floor_pose
+                        # The bottom of a short running contour may never
+                        # reach the floor line. A steady pose can confirm it.
+                        floor_contact = floor_contact or t - pose_t >= 0.105
+                if self._floor_pose is None:
+                    self._floor_pose = (t, center_y)
+            approach_vy = self._vy_ema if bridged_vy is None else bridged_vy
+            fast_fall_near_floor = (
+                not is_outlier
+                and eff_feet_y is not None
+                and eff_feet_y >= floor_y - 8.0
+                and 0.008 <= sample_age <= 0.070
+                and approach_vy >= 950.0
+            )
 
         if perception.is_rush:
             land_y_min = max(cfg.grounded_y_min, 512.0)
@@ -370,5 +425,7 @@ class PerceptionTracker:
             vy_px_s=vy_px_s,
             grounded=grounded,
             valid_chandeliers=tuple(valid_chandeliers),
-            floor_y=vcfg.floor_surface_y,
+            floor_y=floor_y,
+            floor_contact=floor_contact,
+            fast_fall_near_floor=fast_fall_near_floor,
         )

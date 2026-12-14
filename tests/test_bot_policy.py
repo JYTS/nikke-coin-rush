@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker, TrackedState
+from coinrush.bot import ActionDecision, BotConfig, BotPolicy, PerceptionTracker, TrackedState
 from coinrush.bot.tracker import predict_ballistic_y
 from coinrush.bot.eval import evaluate_bot_session
+from coinrush.sim.physics import SimChandelier, SimObstacle, SimWorld, WorldConfig
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
     BBox,
@@ -1206,3 +1207,116 @@ def test_tracker_defers_single_frame_upward_vy_wobble_during_fast_fall() -> None
     tr.update(1.100, _perc(feet_y=360.0, has_ground=False))
     ts_swing = tr.update(1.125, _perc(feet_y=335.0, has_ground=False))
     assert ts_swing.vy_px_s < 0.0
+
+
+def _approach_swing_obstacle(
+    observations: list[tuple[int | None, int, float | None, str]],
+    *,
+    obstacle_width: int | None = None,
+) -> list[ActionDecision]:
+    cfg = BotConfig(default_vx_px_s=730.0, enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg)
+    policy = BotPolicy(cfg)
+    lamp = Chandelier(BBox(685, 252, 831, 325), 758.0, 325.0, 313.0)
+    decisions = []
+    for index, (feet, dx, center, kind) in enumerate(observations):
+        top, width = (539, 230) if kind == "laser" else (527, 50)
+        ob = Obstacle(kind, BBox(445 + dx, top, 445 + dx + (obstacle_width or width), 552), float(dx))
+        p = _perc(
+            feet_y=feet, detected=feet is not None, obstacles=(ob,),
+            chandeliers=(lamp,) if index <= 3 else (),
+        )
+        if center is not None and feet is not None:
+            p = replace(p, player=replace(p.player, bbox=BBox(425, round(2 * center - feet), 465, feet)))
+        decisions.append(policy.step(tracker.update(index * 0.03, p)))
+    assert any(d.reason == "grapple_chandelier" for d in decisions[:4])
+    return decisions
+
+
+def test_grapple_hold_ignores_near_floor_box_when_the_swing_turns_up() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (511, 154, None), (540, 132, 515.5),
+        (545, 110, 523.5), (552, 88, 525.0), (553, 66, 525.0),
+    ]
+    decisions = _approach_swing_obstacle([(*sample, "laser") for sample in samples])
+    assert all(d.reason == "grapple_hold" for d in decisions[4:])
+
+
+@pytest.mark.parametrize("kind,landing_distance", [("laser", 32), ("table", 48)])
+def test_grapple_releases_on_fast_fall_and_jumps_only_after_measured_floor_contact(
+    kind: str, landing_distance: int,
+) -> None:
+    samples = [
+        (325, 280, None, "laser"), (350, 260, None, "laser"),
+        (378, 240, None, "laser"), (408, 220, None, "laser"),
+        (440, 198, None, kind), (475, 176, None, kind), (510, 154, None, kind),
+        (547, landing_distance + 66, None, kind), (None, landing_distance + 44, None, kind),
+        (549, landing_distance + 22, 525.5, kind), (562, landing_distance, None, kind),
+    ]
+    decisions = _approach_swing_obstacle(samples)
+    assert decisions[8].reason == "grapple_release"
+    assert not decisions[9].desired_space_down
+    assert decisions[10].reason == "jump_obstacle"
+
+
+def test_swing_can_release_and_jump_when_the_landed_player_box_stays_short() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (540, 134, 525.0),
+        (532, 112, 525.0), (545, 100, 525.0), (551, 80, 525.0),
+        (553, 60, 525.0), (551, 43, 525.0),
+    ]
+    observations = [(*sample, "table" if i > 3 else "laser") for i, sample in enumerate(samples)]
+    decisions = _approach_swing_obstacle(observations)
+    assert not decisions[11].desired_space_down
+    assert decisions[11].reason == "grapple_release"
+    assert decisions[12].reason == "jump_obstacle"
+
+
+def test_swing_does_not_take_an_urgent_jump_that_lands_on_the_laser_tail() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (547, 76, None),
+        (None, 54, None), (549, 42, 525.5), (562, 32, None), (562, 18, None),
+    ]
+    decisions = _approach_swing_obstacle([(*sample, "laser") for sample in samples], obstacle_width=470)
+    assert not any(d.reason == "jump_obstacle" for d in decisions)
+
+
+def test_swing_lands_between_lasers_and_jumps_again_after_a_dropout() -> None:
+    settings = WorldConfig(sim_fps=36.0, start_vx_px_s=600.0, max_vx_px_s=600.0, max_episode_s=1.3)
+    world = SimWorld(
+        cliffs=(),
+        obstacles=(
+            SimObstacle("laser", -20.0, 95.0, 539.0, 552.0),
+            SimObstacle("laser", 235.0, 470.0, 539.0, 552.0),
+        ),
+        chandeliers=(SimChandelier(1, 310.0, 456.0),),
+        world_cfg=settings,
+    )
+    world.player_y = 320.0
+    world.player_vy = 850.0
+    world.on_ground = False
+
+    cfg = BotConfig(default_vx_px_s=600.0, enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg)
+    policy = BotPolicy(cfg)
+    frame = 0
+    caught_lamp = False
+    while not world.done:
+        perception = world.observe()
+        if frame == 8:
+            perception = replace(perception, player=PlayerState(False, None, None, False, False))
+        decision = policy.step(tracker.update(world.t, perception))
+        if decision.reason == "jump_obstacle":
+            assert world.on_ground
+            assert world.world_x > 95.0 + 16.0
+        world.step(1.0 / settings.sim_fps, decision.desired_space_down)
+        caught_lamp |= world.attached_ch is not None
+        frame += 1
+
+    assert caught_lamp
+    assert world.jumps == 1
+    assert world.damage_hits == 0
+    assert world.death_cause == "time_limit"
