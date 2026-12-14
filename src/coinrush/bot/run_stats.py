@@ -154,7 +154,8 @@ class LampRunStats:
             self._disable()
 
     def observe(
-        self, tracked: TrackedState, reason: str, space_pressed: bool, *, input_interrupted: bool,
+        self, tracked: TrackedState, reason: str, space_pressed: bool, *,
+        input_interrupted: bool, space_released: bool = False,
     ) -> None:
         observer = self._observer
         if observer is None:
@@ -169,7 +170,7 @@ class LampRunStats:
         self._segment_open = True
         started = perf_counter()
         try:
-            observer.observe(tracked, reason, space_pressed)
+            observer.observe(tracked, reason, space_pressed, space_released=space_released)
         except Exception:
             self._disable()
         finally:

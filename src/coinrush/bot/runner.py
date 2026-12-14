@@ -225,7 +225,8 @@ class BotRunner:
             if finish_lamps and lamps is not None:
                 lamps.interrupt(reason)
                 evidence = lamps.summary()
-                if evidence["encounters"]:
+                flight = evidence.get("release_flight", {})
+                if evidence["encounters"] or flight.get("events") or flight.get("omitted_events"):
                     stats["lamp_evidence"] = evidence
                 lamps = None
 
@@ -628,7 +629,10 @@ class BotRunner:
                         if lamps is None and lamp_factory is not None:
                             lamps = LampRunStats(lamp_factory, lamp_library_status)
                         if lamps is not None:
-                            lamps.observe(ts, dec.reason, space_pressed, input_interrupted=frame_interruption is not None)
+                            lamps.observe(
+                                ts, dec.reason, space_pressed, space_released=input_sent and not actual_down,
+                                input_interrupted=frame_interruption is not None,
+                            )
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
                             space_pressed=space_pressed, input_interrupted=frame_interruption is not None,

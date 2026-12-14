@@ -3,7 +3,9 @@ from dataclasses import replace
 
 import pytest
 
-from coinrush.bot import lamp_layout
+from coinrush.bot import lamp_eval, lamp_layout
+from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.lamp_layout import LampFeature, LampObserver, LampSample, load_library, recommend
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -28,6 +30,167 @@ def frame(t, edge=600, bank=1460, lamps=(), *, feet=470, vy=0, grounded=False, c
 def send(observer, *frames):
     for ts in frames:
         observer.observe(ts, "synthetic", False)
+
+
+def flight_frame(t, center, *, ground=False, landed=False, lamps=(), vy=0):
+    ts = frame(t, edge=550 if ground else 410, lamps=lamps, feet=int(center) + 25,
+               grounded=landed, vy=vy)
+    box = BBox(420, int(center) - 25, 470, int(center) + 25)
+    player = replace(ts.perception.player, bbox=box if center else None, detected=bool(center))
+    return replace(ts, perception=replace(ts.perception, player=player))
+
+
+def release_flight(observer, t, *, older=430, recent=415, center=400, lamps=(), ground=False, sent=True):
+    observer.observe(flight_frame(t - .113, older), "grapple_chandelier", True)
+    observer.observe(flight_frame(t - .028, recent), "grapple_hold", False)
+    observer.observe(flight_frame(t, center, lamps=lamps, ground=ground), "grapple_release", False,
+                     space_released=sent)
+
+
+def test_release_height_is_frozen_and_scores_only_trusted_centers_in_the_window():
+    observer = LampObserver(VisionConfig())
+    release_flight(observer, .2, lamps=(475, 690, 891))
+    [pending] = observer.summary()["release_flight"]["events"]
+    assert (pending["status"], pending["release_ms"], pending["y0_px"], pending["vx_px_s"]) == (
+        "pending", 113, 400, 800,
+    )
+    assert pending["next_visible_lamp_px"] == 245
+    assert pending["fixed_y_at_200ms_px"] == 364
+    assert pending["height_y_at_200ms_px"] == pytest.approx(255.06)
+    for dt, center in ((.045, 550), (.050, 350), (.10, 310), (.145, 0), (.17, 268),
+                       (.235, 244), (.310, 235), (.33, 420)):
+        send(observer, flight_frame(.2 + dt, center))
+    [event] = observer.summary()["release_flight"]["events"]
+    assert event["status"] == "scored"
+    assert (event["reason"], event["samples"]) == ("window_complete", 5)
+    assert event["fixed_mae_px"] == pytest.approx(97.3225)
+    assert event["height_mae_px"] < 1
+    assert event["next_visible_lamp_px"] == pending["next_visible_lamp_px"]
+    assert event["height_y_at_200ms_px"] == pending["height_y_at_200ms_px"]
+
+
+@pytest.mark.parametrize(("older", "recent", "center", "expected"), [
+    (403, 411, 415, "no_recent_rise"),
+    (400, 433, 400, "no_recent_rise"),
+    (0, 411, 400, "hold_pose_untrusted"),
+    (430, 415, 0, "release_pose_untrusted"),
+])
+def test_release_requires_recent_upward_motion_before_the_current_frame(older, recent, center, expected):
+    observer = LampObserver(VisionConfig())
+    release_flight(observer, .2, older=older, recent=recent, center=center)
+    send(observer, flight_frame(.26, 354), flight_frame(.30, 310), flight_frame(.36, 275))
+    [event] = observer.summary()["release_flight"]["events"]
+    assert (event["status"], event["reason"], event["samples"]) == ("refused", expected, 0)
+    assert event["height_y_at_200ms_px"] is None
+    assert event["height_mae_px"] is None
+
+
+def test_release_needs_real_input_and_a_cliff_and_cannot_use_hold_across_a_boundary():
+    observer = LampObserver(VisionConfig())
+    release_flight(observer, .2, ground=True)
+    release_flight(observer, .4, sent=False)
+    assert observer.summary()["release_flight"]["events"] == []
+    observer.observe(flight_frame(.45, 410), "grapple_hold", False)
+    observer.interrupt("focus_lost")
+    observer.observe(flight_frame(.55, 390), "grapple_release", False, space_released=True)
+    [event] = observer.summary()["release_flight"]["events"]
+    assert event["reason"] == "hold_unobserved"
+
+
+@pytest.mark.parametrize("stop", [
+    "next_action", "landed", "detection_timeout", "frame_gap", "missing_frame", "paused",
+    "focus_lost", "rush", "transition", "game_over_pending", "tail_end",
+])
+def test_release_interruptions_keep_partial_counts_without_assigning_error(stop):
+    observer = LampObserver(VisionConfig())
+    release_flight(observer, .2)
+    send(observer, flight_frame(.26, 352), flight_frame(.31, 307))
+    if stop == "next_action":
+        observer.observe(flight_frame(.35, 279), "grapple_chandelier", True)
+    elif stop == "landed":
+        send(observer, flight_frame(.35, 534, ground=True, landed=True))
+    elif stop == "detection_timeout":
+        send(observer, flight_frame(.35, 0), flight_frame(.40, 256))
+    elif stop == "frame_gap":
+        send(observer, flight_frame(.47, 240))
+    elif stop in ("rush", "transition", "game_over_pending"):
+        ts = flight_frame(.35, 279)
+        p = replace(ts.perception, is_rush=stop == "rush", is_transition=stop == "transition",
+                    state=GameState.GAME_OVER_PENDING if stop == "game_over_pending" else GameState.PLAYING)
+        send(observer, replace(ts, perception=p))
+    else:
+        observer.interrupt(stop)
+    send(observer, flight_frame(.48, 245), flight_frame(.51, 241))
+    assert observer.summary()["encounters"] == []
+    flight = observer.summary()["release_flight"]
+    [event] = flight["events"]
+    assert (event["status"], event["reason"], event["samples"]) == ("insufficient_samples", stop, 2)
+    assert event["fixed_mae_px"] is event["height_mae_px"] is None
+    assert release_flight_metrics([flight])["scored_events"] == 0
+
+
+def test_release_metrics_pair_models_and_weight_events_equally():
+    observer = LampObserver(VisionConfig())
+    release_flight(observer, .2)
+    for offset, y in ((.06, 351), (.12, 295), (.18, 263)):
+        send(observer, flight_frame(.2 + offset, y))
+    observer.interrupt("focus_lost")
+    release_flight(observer, 1)
+    for offset, y in ((.05, 372), (.09, 359), (.13, 354), (.17, 357), (.21, 367), (.25, 386)):
+        send(observer, flight_frame(1 + offset, y))
+    observer.interrupt("tail_end")
+    raw = observer.summary()["release_flight"]
+    first, second = raw["events"]
+    raw["events"].extend([{**first, "samples": True}, {**second, "fixed_mae_px": float("nan")}])
+    parsed = read_release_flight(raw)
+    metrics = release_flight_metrics([None, parsed])
+    assert metrics["available_records"] == metrics["missing_records"] == 1
+    assert metrics["invalid_entries"] == metrics["scored_events"] == 2
+    assert metrics["scored_samples"] == 9
+    assert metrics["fixed_mae_px"] == round((first["fixed_mae_px"] + second["fixed_mae_px"]) / 2, 4)
+    assert metrics["height_mae_px"] == round((first["height_mae_px"] + second["height_mae_px"]) / 2, 4)
+    assert metrics["wins"] == {"fixed": 1, "height": 1, "tie": 0}
+    assert metrics["stop_reasons"] == {"focus_lost": 1, "tail_end": 1}
+
+
+def test_release_eval_replays_confirmed_edges_with_legacy_digital_layout(tmp_path, monkeypatch, capsys):
+    from coinrush.cli import main
+
+    run = tmp_path / "runs" / "run-20261215-000000"
+    run.mkdir(parents=True)
+    meta = run / "meta.json"
+    meta.write_text(json.dumps({"run_stats": {"lamp_evidence": {
+        "schema_version": 1, "encounters": [], "omitted_encounters": 2,
+    }}}), encoding="utf-8")
+    trace = run / "bot_trace.csv"
+    actions = [
+        (0, 450, 0, "idle"), (.03, 430, 1, "grapple_chandelier"), (.10, 415, 1, "grapple_hold"),
+        (.13, 400, 0, "grapple_release"), (.19, 342, 0, "air"), (.24, 302, 0, "air"),
+        (.30, 268, 0, "air"), (.34, 255, 0, "grapple_release"), (.375, 245, 1, "grapple_chandelier"),
+    ]
+    trace.write_text("idx,t,space_down,reason\n" + "".join(
+        f"{i},{t},{down},{reason}\n" for i, (t, _, down, reason) in enumerate(actions)
+    ), encoding="utf-8")
+    frames = [flight_frame(t, center, lamps=(650,)) for t, center, _, _ in actions]
+    monkeypatch.setattr(lamp_eval, "_read_bgr_image", lambda path: frames[int(path.stem)].perception)
+    monkeypatch.setattr(lamp_eval, "VisionDetector", lambda _vision: type("Detector", (), {"analyze": staticmethod(lambda frame: frame)})())
+    monkeypatch.setattr(lamp_eval.PerceptionTracker, "update",
+                        lambda _self, t, p: next(frame for frame in frames if frame.t == t))
+
+    report, library = lamp_eval.evaluate_lamps(tmp_path, VisionConfig(), BotConfig())
+    [row] = report["runs"]
+    assert (row["source"], row["release_flight_source"]) == ("digital", "tail")
+    assert (row["encounters"], row["omitted_encounters"], library) == ([], 2, ())
+    assert row["release_flight_frames_used"] == len(actions)
+    [event] = row["release_flight"]["events"]
+    assert (event["status"], event["reason"], event["samples"]) == ("scored", "next_action", 4)
+    assert report["release_flight"]["wins"] == {"fixed": 0, "height": 1, "tie": 0}
+    args = ["lamp-eval", "--recordings-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert "按高度胜 1" in capsys.readouterr().out
+    assert main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["release_flight"] == report["release_flight"]
+    assert set(run.iterdir()) == {trace, meta}
 
 
 def sample(run, observed="multi", feature=None, delay=300):

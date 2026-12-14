@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from coinrush.bot.flight_log import save_run_observation, summarize_runs
+from coinrush.bot.flight_log import lamp_encounter_counts, save_run_observation, summarize_runs
 from coinrush.cli import main
 
 
@@ -81,3 +81,49 @@ def test_lamp_report_with_only_partial_observations(tmp_path, capsys):
     assert "暂无跑局记录" in stdout
     assert "激光 1 次" in stdout
     assert "中断 stopped" in stdout
+
+
+def test_first_lamp_conflict_does_not_verify_either_prediction_outcome():
+    multi = _encounter("cliff", "multi", "multi", "crossed")
+    single = _encounter("cliff", "multi", "single", "crossed")
+    rows = [multi, single, {**multi, "first_lamp_conflict": True}, {**single, "first_lamp_conflict": True}]
+    counts = lamp_encounter_counts(rows)
+    assert counts["matched_multi"] == counts["predicted_multi_observed_single"] == 1
+    assert counts["predicted_multi"] == counts["crossed"] == 4
+    assert counts["observed_multi"] == 2
+
+
+def test_run_report_scores_release_flight_and_preserves_layout_with_invalid_records(tmp_path, capsys):
+    (tmp_path / "runs.csv").write_text(
+        "timestamp,run_dir\nold,runs/old\ncurrent,runs/current\n", encoding="utf-8",
+    )
+    meta = tmp_path / "runs" / "current" / "meta.json"
+    meta.parent.mkdir(parents=True)
+    scored = {
+        "status": "scored", "reason": "landed", "samples": 3, "release_ms": 67,
+        "y0_px": 400, "vx_px_s": 800, "next_visible_lamp_px": None, "fixed_y_at_200ms_px": 364,
+        "height_y_at_200ms_px": 255.06, "fixed_mae_px": 42, "height_mae_px": 12,
+    }
+    lamps = {
+        "schema_version": 1, "encounters": [_encounter("cliff", "multi", "multi", "crossed")],
+        "release_flight": {"events": [scored, {**scored, "release_ms": float("inf")}]},
+    }
+    meta.write_text(json.dumps({"run_stats": {"lamp_evidence": lamps}}), encoding="utf-8")
+    # The same round can also have an unfinished observation.
+    save_run_observation(tmp_path, "focus_lost", {"lamp_evidence": {
+        **lamps, "release_flight": {"events": [{**scored, "reason": "focus_lost"}]},
+    }})
+    args = ["run-report", "--lamps", "--recordings-dir", str(tmp_path)]
+    assert main([*args, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    metrics = result["lamp_release_flight"]
+    assert metrics["missing_records"] == metrics["scored_events"] == metrics["invalid_entries"] == 1
+    assert metrics["height_mae_px"] == 12
+    evidence = result["records"][1]["lamp_evidence"]
+    assert evidence["encounters"] == lamps["encounters"]
+    assert evidence["release_flight"]["events"] == [scored]
+    assert len(result["unfinished_lamp_observations"]) == 1
+    assert main(args) == 0
+    stdout = capsys.readouterr().out
+    assert "固定初速 42.0 px，按高度 12.0 px" in stdout
+    assert "结束原因 landed 1" in stdout
