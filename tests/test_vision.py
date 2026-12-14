@@ -265,6 +265,31 @@ def test_shield_center_from_a_partial_upper_arc_above_a_pit(jpeg: bool) -> None:
     assert result.player.shield_center_y == pytest.approx(410.0, abs=2.0)
 
 
+@pytest.mark.parametrize("body_y", [None, 330], ids=["hidden-body", "displaced-box"])
+def test_shield_center_survives_a_missing_or_displaced_body(body_y: int | None) -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(372, 429), (830, 908)])
+    cv2.rectangle(frame, (735, 245), (880, 338), (10, 10, 10), -1)
+    cv2.rectangle(frame, (742, 254), (873, 326), (170, 235, 250), -1)
+    if body_y is not None:
+        _draw_player(frame, cx=445, cy=body_y)
+    cv2.circle(frame, (494, 375), 17, (240, 220, 40), 3)
+    detector = VisionDetector()
+    before = detector.analyze(frame)
+    assert before.player.detected == (body_y is not None)
+    assert not before.has_ground_under_player and before.chandeliers
+    assert before.player.unboxed_shield_center_y is None
+
+    cv2.ellipse(frame, (447, 410), (62, 62), 0, 190, 340, (240, 220, 110), 3)
+    result = detector.analyze(frame)
+    assert result.player.detected == before.player.detected
+    assert result.player.unboxed_shield_center_y == pytest.approx(410.0, abs=2.0)
+
+    _draw_floor(frame, [(372, 908)])
+    assert detector.analyze(frame).player.unboxed_shield_center_y is None
+
+
 def test_vision_config_toml_load_and_validation(tmp_path: Path) -> None:
     cfg_path = tmp_path / "vis.toml"
     cfg_path.write_text("[vision]\nref_player_x = 450\nenable_provisional_pickups = true\n", encoding="utf-8")

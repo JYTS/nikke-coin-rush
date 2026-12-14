@@ -102,6 +102,7 @@ class BotPolicy:
         self._state = "IDLE"
         self._last_jump_start_t = -math.inf
         self._last_jump_was_cliff = False
+        self._jump_towards_cliff_lamp = False
         self._tap_release_t = -math.inf
         self._jump_release_t = -math.inf
         self._grapple_start_t = -math.inf
@@ -150,6 +151,13 @@ class BotPolicy:
             return observed_vy, observed_vy
         # One noisy circle fit cannot accelerate the jump arc faster than gravity.
         return observed_vy, min(observed_vy, prev_vy + g * dt)
+
+    def _shield_claw_origin_y(self, shield_y: float) -> float:
+        cfg = self._cfg
+        return (
+            shield_y + cfg.grapple_hand_dy_px + _SHIELD_CLAW_REF_Y_OFFSET_PX
+            - _SHIELD_CLAW_SLOPE * cfg.grapple_hand_dx_px
+        )
 
     def _has_laser_in(self, p: FramePerception, lo: float, hi: float) -> bool:
         return any(
@@ -436,7 +444,11 @@ class BotPolicy:
                     verified_rush_fall = prev_rush_air[1] >= 400.0
 
         shield_y = p.player.shield_center_y
+        if shield_y is None and self._jump_towards_cliff_lamp:
+            shield_y = p.player.unboxed_shield_center_y
         shield_dt = dt if 0.008 <= dt <= 0.070 else None
+        prev_shield_y = self._prev_shield_y
+        prev_shield_vy = self._prev_shield_vy
         shield_vy, shield_aim_vy = self._shield_velocity(shield_dt, shield_y)
 
         base_grapple_max = min(
@@ -729,14 +741,38 @@ class BotPolicy:
                     if laser_handoff and eff_vy >= 600.0 and p.player.bbox is not None:
                         steep_ray_y = ray_y + _clamp(p.player.bbox.cy + 27.5 - ray_y, -20.0, 20.0)
                     catch_top_ratio = 0.12 if fast_fall_near_cliff else 0.22
+                    tap_near_apex = (
+                        _GROUND_JUMP_VY_PX_S + cfg.gravity_px_s2 * (ts.t - self._last_jump_start_t) <= 400.0
+                    )
                     near_cliff_apex = (
                         self._last_jump_was_cliff
                         and not p.is_rush
                         and not p.has_ground_under_player
                         and shield_dt is not None
                         and -700.0 <= (eff_vy if shield_vy is None else shield_vy) < 600.0
-                        and _GROUND_JUMP_VY_PX_S + cfg.gravity_px_s2 * (ts.t - self._last_jump_start_t) <= 400.0
+                        and tap_near_apex
                     )
+                    # At the first lamp over the pit, a curled body box can
+                    # put the ordinary ray on the wrong side of the lamp.
+                    # Require three consecutive shield fits and the start of descent.
+                    near_lamp_shield_aim = None
+                    if (
+                        self._jump_towards_cliff_lamp
+                        and self._last_jump_start_t > self._last_land_t
+                        and not following_grapple
+                        and tap_near_apex
+                        and not (p.is_rush or p.has_ground_under_player or ts.grounded or over_laser)
+                        and shield_y is not None
+                        and (p.player.bbox is None or abs(p.player.bbox.cy - shield_y) >= 24.0)
+                        and shield_dt is not None
+                        and prev_shield_vy is not None
+                        and shield_aim_vy is not None
+                        and shield_vy is not None
+                        and 0.0 <= shield_aim_vy <= shield_vy < 600.0
+                        and (prev_shield_vy < 0.0 or (prev_shield_y is not None and shield_y > prev_shield_y))
+                        and abs(shield_vy - prev_shield_vy - cfg.gravity_px_s2 * shield_dt) * shield_dt <= 8.0
+                    ):
+                        near_lamp_shield_aim = self._shield_claw_origin_y(shield_y), (shield_aim_vy, shield_vy)
                     shield_ray_hi = (
                         max(base_grapple_max, ray_hi)
                         if shield_aim_vy is not None and shield_aim_vy >= 300.0
@@ -747,13 +783,26 @@ class BotPolicy:
                     for ch in ts.valid_chandeliers:
                         if ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0:
                             continue
-                        if near_cliff_apex and shield_y is not None and ch.dist_px > 0.85 * base_grapple_max:
+                        if (
+                            near_lamp_shield_aim is not None
+                            and ray_lo <= ch.dist_px <= 0.85 * base_grapple_max
+                            and ch.bbox.x1 > self._ref_x
+                            and any(cl.x1 <= self._ref_x <= ch.anchor_x < cl.x2 for cl in p.cliffs)
+                        ):
+                            # With a sound shield track, use its ray even when
+                            # the ordinary ray would authorize a late shot.
+                            origin_y, vy_bounds = near_lamp_shield_aim
+                            has_target_ch = all(
+                                _ray_intercepts_chandelier(
+                                    origin_y, vy, ts.vx_px_s, self._ref_x, ch, cfg,
+                                    cfg.grapple_safe_catch_y, catch_top_ratio=0.30, claw_slope=_SHIELD_CLAW_SLOPE,
+                                )
+                                for vy in vy_bounds
+                            )
+                        elif near_cliff_apex and shield_y is not None and ch.dist_px > 0.85 * base_grapple_max:
                             # Use the independently observed arc for distant lamps. Give
                             # a newly observed shield one frame to establish its velocity.
-                            shield_ray_y = (
-                                shield_y + cfg.grapple_hand_dy_px + _SHIELD_CLAW_REF_Y_OFFSET_PX
-                                - _SHIELD_CLAW_SLOPE * cfg.grapple_hand_dx_px
-                            )
+                            shield_ray_y = self._shield_claw_origin_y(shield_y)
                             has_target_ch = (
                                 shield_aim_vy is not None
                                 and ch.dist_px <= shield_ray_hi
@@ -929,6 +978,12 @@ class BotPolicy:
                 self._last_jump_start_t = ts.t
                 self._measured_floor_release_t = -math.inf
                 self._last_jump_was_cliff = reason == "jump_cliff"
+                apex_s, _ = self._tap_arc_times()
+                self._jump_towards_cliff_lamp = (
+                    reason == "jump_for_chandelier"
+                    and p.has_ground_under_player
+                    and any(self._ref_x < cl.x1 <= self._ref_x + ts.vx_px_s * apex_s for cl in p.cliffs)
+                )
                 self._tap_release_t = ts.t + tap_dur
                 return ActionDecision(True, "JUMP_TAP", reason, pickup_target=pickup_target)
 

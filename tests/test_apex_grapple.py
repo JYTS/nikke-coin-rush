@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker, TrackedState
@@ -149,3 +151,75 @@ def test_slow_capture_uses_the_ordinary_ray_even_with_a_visible_shield() -> None
     policy.step(TrackedState(0.244, before, 745.0, 414.0, 0.0, False, ()))
     distant = _perception(377, 431, 407, _light(370))
     assert policy.step(TrackedState(0.334, distant, 745.0, 431.0, 380.0, False, distant.chandeliers)).reason == "grapple_chandelier"
+
+
+@pytest.mark.parametrize(
+    "scenario, expected_frames",
+    [
+        ("displaced-box", (191,)),
+        ("missing-box", (191,)),
+        ("isolated-ring", (192,)),
+        ("stationary-ring", (192,)),
+        ("no-shield", (192,)),
+        ("no-crossing", (192,)),
+        ("far-lamp", (190,)),
+        ("fast-fall", (191,)),
+        ("late-only", ()),
+    ],
+)
+def test_shield_aim_for_the_first_near_lamp_after_jumping_towards_a_pit(
+    scenario: str, expected_frames: tuple[int, ...],
+) -> None:
+    # Live geometry and capture cadence around the apex, with independent
+    # perturbations to the observations and crossing conditions.
+    cfg = _fixed_scroll(680.0)
+    tracker = PerceptionTracker(cfg)
+    policy = BotPolicy(cfg)
+    takeoff = replace(
+        _perception(511, 565, None, _light(380), ground=True),
+        cliffs=(CliffSegment(599, 908),),
+        next_cliff_dist_px=154.0,
+    )
+    assert policy.step(tracker.update(0.0, takeoff)).reason == "jump_for_chandelier"
+    casts = []
+    for frame, t, top, feet, shield_y, distance, cliff_x1, ground in (
+        (184, 0.089, 449, 490, None, 333, 543, True),
+        (185, 0.119, 427, 468, None, 311, 521, True),
+        (186, 0.151, 413, 454, None, 288, 499, True),
+        (187, 0.193, 348, 405, None, 266, 476, True),
+        (188, 0.222, 335, 390, None, 244, 454, True),
+        (189, 0.253, 371, 412, 399, 221, 432, False),
+        (190, 0.290, 365, 408, 395, 199, 410, False),
+        (191, 0.330, 322, 378, 395, 177, 387, False),
+        (192, 0.364, None, None, 406, 143, 372, False),
+    ):
+        if scenario == "no-shield" or (scenario == "isolated-ring" and frame != 191):
+            shield_y = None
+        if scenario == "stationary-ring" and shield_y is not None:
+            shield_y = 395
+        if scenario == "missing-box" and frame == 191:
+            top = feet = None
+        if scenario == "fast-fall" and frame in (189, 190, 191):
+            top, feet, shield_y = {
+                189: (323, 367, 351),
+                190: (355, 410, 388),
+                191: (392, 446, 426),
+            }[frame]
+        if scenario == "far-lamp" and frame >= 189:
+            distance += 150
+        perception = _perception(top or 0, feet or 0, shield_y, _light(distance), ground=ground)
+        if top is None:
+            perception = replace(
+                perception,
+                player=PlayerState(False, None, None, False, False, unboxed_shield_center_y=shield_y),
+            )
+        if scenario == "late-only" and frame == 191:
+            perception = replace(perception, chandeliers=(_light(400),))
+        perception = replace(
+            perception,
+            cliffs=(CliffSegment(460 if scenario == "no-crossing" and not ground else cliff_x1, 908),),
+            next_cliff_dist_px=max(0.0, cliff_x1 - 445),
+        )
+        if policy.step(tracker.update(t, perception)).reason == "grapple_chandelier":
+            casts.append(frame)
+    assert tuple(casts) == expected_frames
