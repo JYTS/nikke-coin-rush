@@ -32,7 +32,7 @@ def test_gui_entry_via_cli(monkeypatch):
 
 
 @pytest.mark.parametrize("windows,elevated,can_run", [(False, False, False), (True, True, False), (True, None, False), (True, False, True)])
-def test_gui_auto_preflight(monkeypatch, windows, elevated, can_run):
+def test_gui_auto_start_checks_window_and_permissions(monkeypatch, windows, elevated, can_run):
     cfg = AppConfig()
     window = _win()
 
@@ -46,17 +46,9 @@ def test_gui_auto_preflight(monkeypatch, windows, elevated, can_run):
         def process_elevated(self, _pid):
             return elevated
 
-    class FakeBatch:
-        def __init__(self, rounds, _now):
-            assert rounds == 2
-
-        def stop_reason(self, _now):
-            return None
-
     inputs = []
     monkeypatch.setattr("coinrush.window.is_user_admin", lambda: False)
     monkeypatch.setattr(gui_session, "Win32WindowBackend", FakeBackend)
-    monkeypatch.setattr(gui_session, "AutoStartBatch", FakeBatch)
     monkeypatch.setattr(gui_session, "run_live", lambda *args, **kwargs: inputs.append((args, kwargs)) or 0)
     services = GuiServices(cfg)
     request = RunRequest(True, 2, False, window)
@@ -73,19 +65,15 @@ def test_gui_auto_preflight(monkeypatch, windows, elevated, can_run):
         assert not inputs
 
 
-def test_cutoff_blocks_auto_only(monkeypatch):
+def test_gui_manual_start_waits_for_hotkey(monkeypatch):
     cfg = AppConfig()
     services = GuiServices(cfg)
     window = _win()
     calls = []
     monkeypatch.setattr(gui_session, "Win32WindowBackend", object)
     monkeypatch.setattr(services, "_inspect", lambda _backend: WindowStatus(window, False, True))
-    monkeypatch.setattr(gui_session.AutoStartBatch, "stop_reason", lambda *_: "已到北京时间 04:00")
     monkeypatch.setattr(gui_session, "run_live", lambda *args, **kwargs: calls.append((args, kwargs)) or 0)
-    automatic = RunRequest(True, 1, True)
     manual = RunRequest(False, 2, True)
-    with pytest.raises(RuntimeError, match="04:00"):
-        services.run(automatic, services.create_controls(automatic), lambda _message: None)
     services.run(manual, services.create_controls(manual), lambda _message: None)
     args, kwargs = calls[0]
     assert not args[1].auto_restart and args[1].save_run_logs
@@ -260,7 +248,7 @@ def _exercise_hidden_console(tmp_path, scale):
 
     class FakeServices(GuiServices):
         def inspect(self):
-            return WindowStatus(_win(), True, True, auto_error="已到北京时间 04:00")
+            return WindowStatus(_win(), True, True)
 
         def history(self, *, recheck_ocr, cancelled):
             if recheck_ocr:
@@ -310,11 +298,8 @@ def _exercise_hidden_console(tmp_path, scale):
         assert "受击 8" in ui.details.cget("text")
         ui.mode.set("auto")
         ui._mode_changed()
-        assert ui.start_button.instate(["disabled"])
-        assert "04:00" in ui.window_note.cget("text")
-        ui.mode.set("manual")
-        ui._mode_changed()
         assert ui.start_button.instate(["!disabled"])
+        assert "结算页" in ui.mode_hint.cget("text")
         ui.tabs.select(ui.history_page)
         ui.recheck_button.invoke()
         _until(root, ocr_started.is_set)
@@ -329,12 +314,12 @@ def _exercise_hidden_console(tmp_path, scale):
         ui.start_button.invoke()
         _until(root, ready.is_set)
         ui.start()
-        assert len(seen) == 1 and seen[0].rounds == 2
-        assert not ui.controls.is_active
-        ui.toggle()
+        assert len(seen) == 1 and seen[0].auto_start and seen[0].rounds == 2
         assert ui.controls.is_active
         ui.toggle()
         assert not ui.controls.is_active and ui.controls.pause_count == 1
+        ui.toggle()
+        assert ui.controls.is_active
     finally:
         ui.close()
         _until(root, lambda: _destroyed(root))

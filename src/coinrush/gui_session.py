@@ -5,9 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-import time
 
-from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.flight_log import summarize_runs
 from coinrush.cli import run_live
 from coinrush.config import AppConfig
@@ -27,7 +25,6 @@ class WindowStatus:
     foreground: bool = False
     permission_ready: bool = False
     error: str | None = None
-    auto_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,8 +45,7 @@ class GuiServices:
         )
 
     def inspect(self) -> WindowStatus:
-        status = self._inspect(Win32WindowBackend())
-        return replace(status, auto_error=self._auto_start_block(1))
+        return self._inspect(Win32WindowBackend())
 
     def _inspect(self, backend: WindowBackend) -> WindowStatus:
         target = find_game_window(self.cfg.window, backend)
@@ -60,11 +56,6 @@ class GuiServices:
         if (self.cfg.capture.out_w, self.cfg.capture.out_h) != (1280, 720):
             error = "识别配置须使用 1280 × 720。请检查配置文件的 capture.out_w 与 capture.out_h。"
         return WindowStatus(target, foreground, permission_ready, error)
-
-    @staticmethod
-    def _auto_start_block(rounds: int) -> str | None:
-        now = time.perf_counter()
-        return AutoStartBatch(rounds, now).stop_reason(now)
 
     def create_controls(self, request: RunRequest) -> HotkeyListener:
         return HotkeyListener(
@@ -87,10 +78,6 @@ class GuiServices:
             raise RuntimeError("游戏窗口已变化，请重新点击开始。")
         if controls.stop_event.is_set():
             return
-        if request.auto_start:
-            cutoff = self._auto_start_block(request.rounds)
-            if cutoff:
-                raise RuntimeError(f"{cutoff}，本次自动启动未开始。")
 
         bot = replace(
             self.cfg.bot,
