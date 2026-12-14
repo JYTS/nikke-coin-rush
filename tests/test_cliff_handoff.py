@@ -7,9 +7,9 @@ import pytest
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import BotPolicy
-from coinrush.bot.tracker import PerceptionTracker
+from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.sim.physics import NoiseProfile, SimChandelier, SimCliff, SimWorld, WorldConfig
-from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, PlayerState
+from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
 
 def _over_cliff(feet_y: int, lamp_left: int) -> FramePerception:
@@ -163,3 +163,95 @@ def test_cliff_handoff_lands_after_a_false_player_box_in_closed_loop(
     assert landed
     assert world.death_cause == "time_limit"
     assert world.damage_hits == world.grapple_whiffs == 0
+
+
+@pytest.mark.parametrize(
+    ("fps", "speed", "first_lead", "offsets", "seed", "lag_s", "hide_next"),
+    [
+        (30, 750.0, 110.0, (0.0, 420.0, 865.0), 4, 0.022, False),
+        (36, 790.0, 110.0, (0.0, 420.0, 865.0), 4, 0.022, False),
+        (24, 830.0, 110.0, (0.0, 420.0, 865.0), 604, 0.040, False),
+        (30, 750.0, 110.0, (0.0, 420.0, 865.0), 4, 0.022, True),
+        (40, 830.0, 75.0, (0.0, 464.0, 912.0), 44, 0.022, False),
+        (30, 750.0, 235.0, (0.0, 765.0), 4, 0.022, False),
+    ],
+)
+def test_close_cliff_grapple_chain_lands(
+    fps: int,
+    speed: float,
+    first_lead: float,
+    offsets: tuple[float, ...],
+    seed: int,
+    lag_s: float,
+    hide_next: bool,
+) -> None:
+    cliff_start = 700.0
+    centers = tuple(cliff_start + first_lead + offset for offset in offsets)
+    cliff_end = centers[-1] + 220.0
+    noise = NoiseProfile(enabled=True)
+    world = SimWorld(
+        cliffs=(SimCliff(cliff_start, cliff_end),),
+        obstacles=(),
+        chandeliers=tuple(
+            SimChandelier(index, center - 73.0, center + 73.0)
+            for index, center in enumerate(centers, 1)
+        ),
+        world_cfg=WorldConfig(
+            sim_fps=fps, start_vx_px_s=speed, max_vx_px_s=speed, grapple_lag_s=lag_s, max_episode_s=5.0,
+        ),
+        noise_cfg=noise,
+        noise_rng=random.Random(1_000_000 + seed),
+    )
+    cfg = BotConfig(default_vx_px_s=speed)
+    tracker = PerceptionTracker(cfg)
+    policy = BotPolicy(cfg, rng=random.Random(2_000_000 + seed))
+    timing_rng = random.Random(3_000_000 + seed)
+    caught = set()
+    landed = False
+    while not world.done:
+        frame = world.observe()
+        if hide_next and 1310.0 <= world.world_x <= 1450.0:
+            frame = replace(frame, chandeliers=tuple(ch for ch in frame.chandeliers if ch.dist_px < 160.0))
+        decision = policy.step(tracker.update(world.t, frame))
+        jitter = timing_rng.uniform(-noise.frame_dt_jitter_frac, noise.frame_dt_jitter_frac)
+        world.step((1.0 + jitter) / fps, decision.desired_space_down)
+        if world.attached_ch is not None:
+            caught.add(world.attached_ch.cid)
+        landed = landed or (world.world_x > cliff_end and world.on_ground)
+
+    assert landed
+    assert world.death_cause == "time_limit"
+    assert caught == set(range(1, len(centers) + 1))
+    assert world.damage_hits == world.grapple_whiffs == 0
+
+
+@pytest.mark.parametrize("case", ["crossing", "still_below_lamp", "ground", "laser", "cliff_ends", "no_next"])
+def test_early_cliff_release_requires_a_clear_handoff(case: str) -> None:
+    cfg = BotConfig(default_vx_px_s=750.0, enable_human_jitter=False)
+    policy = BotPolicy(cfg)
+
+    def step(t: float, frame: FramePerception, vy: float = 0.0) -> str:
+        ts = TrackedState(t, frame, 750.0, frame.player.feet_y, vy, False, frame.chandeliers)
+        return policy.step(ts).reason
+
+    assert step(0.0, _over_cliff(430, 613)) == "grapple_chandelier"
+    assert step(0.275, replace(_over_cliff(350, 416), chandeliers=()), 450.0) == "grapple_release"
+    assert step(0.42, _over_cliff(304, 464), 386.0) == "grapple_chandelier"
+
+    # Even with the next lamp in range, the high player should keep the claw
+    # down while scrolling past the lamp that was just targeted.
+    frame = _over_cliff(280, 592)
+    assert step(0.68, frame, -120.0) == "grapple_hold"
+    frame = _over_cliff(280, 579)
+    if case == "still_below_lamp":
+        frame = replace(frame, chandeliers=_over_cliff(280, 389).chandeliers + frame.chandeliers)
+    elif case == "ground":
+        frame = replace(frame, has_ground_under_player=True)
+    elif case == "laser":
+        frame = replace(frame, obstacles=(Obstacle("laser", BBox(372, 539, 850, 552), -73.0),))
+    elif case == "cliff_ends":
+        frame = replace(frame, cliffs=(CliffSegment(372, 630), CliffSegment(644, 908)))
+    elif case == "no_next":
+        frame = replace(frame, chandeliers=())
+    reason = step(0.74, frame, -120.0)
+    assert reason == ("grapple_release" if case == "crossing" else "grapple_hold")
