@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from coinrush.bot.auto_start import AUTO_START_ROUNDS
 from coinrush.bot.flight_log import summarize_runs
 from coinrush.cli import run_live
 from coinrush.config import AppConfig
@@ -17,6 +18,9 @@ from coinrush.window import (
     check_elevation,
     find_game_window,
 )
+
+
+MANUAL_ROUNDS = range(1, 3)
 
 
 @dataclass(frozen=True)
@@ -67,8 +71,10 @@ class GuiServices:
     def run(self, request: RunRequest, controls: HotkeyListener, report: Callable[[str], None]) -> None:
         if controls.stop_event.is_set():
             return
-        if request.rounds not in (1, 2):
-            raise ValueError("局数仅支持 1 或 2。")
+        allowed_rounds = AUTO_START_ROUNDS if request.auto_start else MANUAL_ROUNDS
+        if type(request.rounds) is not int or request.rounds not in allowed_rounds:
+            limit = f"1～{AUTO_START_ROUNDS[-1]}" if request.auto_start else "1 或 2"
+            raise ValueError(f"局数仅支持 {limit}。")
         backend = Win32WindowBackend()
         window = self._inspect(backend)
         if window.target is None or window.error:

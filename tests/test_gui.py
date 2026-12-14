@@ -31,8 +31,11 @@ def test_gui_entry_via_cli(monkeypatch):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("windows,elevated,can_run", [(False, False, False), (True, True, False), (True, None, False), (True, False, True)])
-def test_gui_auto_start_checks_window_and_permissions(monkeypatch, windows, elevated, can_run):
+@pytest.mark.parametrize(("windows", "elevated", "can_run", "rounds"), [
+    (False, False, False, 2), (True, True, False, 2), (True, None, False, 2),
+    (True, False, True, 1), (True, False, True, 2), (True, False, True, 10), (True, False, True, 20),
+])
+def test_gui_auto_start_checks_window_and_permissions(monkeypatch, windows, elevated, can_run, rounds):
     cfg = AppConfig()
     window = _win()
 
@@ -51,18 +54,30 @@ def test_gui_auto_start_checks_window_and_permissions(monkeypatch, windows, elev
     monkeypatch.setattr(gui_session, "Win32WindowBackend", FakeBackend)
     monkeypatch.setattr(gui_session, "run_live", lambda *args, **kwargs: inputs.append((args, kwargs)) or 0)
     services = GuiServices(cfg)
-    request = RunRequest(True, 2, False, window)
+    request = RunRequest(True, rounds, False, window)
     controls = services.create_controls(request)
     if can_run:
         services.run(request, controls, lambda _message: None)
         args, kwargs = inputs[0]
-        assert args[1].max_runs == 2 and not args[1].save_run_logs
+        assert args[1].max_runs == rounds and not args[1].save_run_logs
         assert args[3:5] == (window, controls)
         assert kwargs["auto_start"] and kwargs["manual_limit"] is None
     else:
         with pytest.raises(RuntimeError):
             services.run(request, controls, lambda _message: None)
         assert not inputs
+
+
+@pytest.mark.parametrize(("auto_start", "rounds"), [
+    (True, 0), (True, -1), (True, 21), (True, 2.0), (True, True),
+    (False, 0), (False, -1), (False, 3), (False, 20),
+])
+def test_gui_rejects_invalid_round_count_before_opening_backend(monkeypatch, auto_start, rounds):
+    monkeypatch.setattr(gui_session, "Win32WindowBackend", lambda: pytest.fail("invalid round count opened backend"))
+    services = GuiServices(AppConfig())
+    request = RunRequest(auto_start, rounds, False)
+    with pytest.raises(ValueError, match="局数仅支持"):
+        services.run(request, services.create_controls(request), lambda _message: None)
 
 
 def test_gui_manual_start_waits_for_hotkey(monkeypatch):
@@ -296,15 +311,37 @@ def _exercise_hidden_console(tmp_path, scale):
         ui._show_history({**history, "records": [rescored] + earlier[1:] + history["records"]})
         assert ui.tree.selection() == ("26",)
         assert "受击 8" in ui.details.cget("text")
-        ui.mode.set("auto")
-        ui._mode_changed()
+        manual_mode, auto_mode = ui.option_widgets[:2]
+        picker = ui.round_picker
+        assert ui.mode.get() == "manual" and picker.get() == "1"
+        assert picker.cget("values") == ("1", "2")
+        assert picker.instate(["readonly", "!disabled"])
+        auto_mode.invoke()
+        assert picker.cget("values") == tuple(str(value) for value in range(1, 21))
+        assert picker.get() == "1"
+        picker.current(1)
+        ui.tabs.select(ui.control_page)
+        root.update()
+        canvas = ui.control_page.canvas
+        canvas.yview_moveto(0)
+        picker.event_generate("<MouseWheel>", delta=-120)
+        assert picker.get() == "2" and canvas.yview()[0] > 0
+        manual_mode.invoke()
+        assert picker.get() == "2"
+        auto_mode.invoke()
+        picker.current(19)
+        assert picker.get() == "20"
+        manual_mode.invoke()
+        assert picker.cget("values") == ("1", "2") and picker.get() == "1"
+        auto_mode.invoke()
+        assert picker.get() == "1"
         assert ui.start_button.instate(["!disabled"])
         assert "结算页" in ui.mode_hint.cget("text")
         ui.tabs.select(ui.history_page)
         ui.recheck_button.invoke()
         _until(root, ocr_started.is_set)
         ui.tabs.select(ui.control_page)
-        ui.rounds.set("2")
+        picker.current(19)
         configured_hotkeys = cfg.hotkeys
         cfg.hotkeys = replace(cfg.hotkeys, toggle="invalid-key")
         ui.start_button.invoke()
@@ -314,13 +351,21 @@ def _exercise_hidden_console(tmp_path, scale):
         ui.start_button.invoke()
         _until(root, ready.is_set)
         ui.start()
-        assert len(seen) == 1 and seen[0].auto_start and seen[0].rounds == 2
+        assert len(seen) == 1 and seen[0].auto_start and seen[0].rounds == 20
+        assert all(widget.instate(["disabled"]) for widget in ui.option_widgets)
         assert ui.controls.is_active
         ui.toggle()
         assert not ui.controls.is_active and ui.controls.pause_count == 1
         ui.toggle()
         assert ui.controls.is_active
+        ui.stop_button.invoke()
+        _until(root, lambda: ui.run_job is None)
+        assert picker.instate(["readonly", "!disabled"]) and picker.get() == "20"
+        stopped.clear()
+        ui.start_button.invoke()
+        _until(root, lambda: len(seen) == 2)
     finally:
         ui.close()
+        assert all(widget.instate(["disabled"]) for widget in ui.option_widgets)
         _until(root, lambda: _destroyed(root))
     assert stopped.is_set() and ocr_cancelled.is_set()

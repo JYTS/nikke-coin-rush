@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from coinrush.vision.types import FramePerception, GameState
 
+AUTO_START_ROUNDS = range(1, 21)
 COUNTDOWN_MAX_GAP_S = 0.25
 
 
@@ -25,8 +26,8 @@ class AutoStartBatch:
     _FRESH_PLAY_MAX_GAP_S = 0.25
 
     def __init__(self, max_runs: int, t: float) -> None:
-        if max_runs not in (1, 2):
-            raise ValueError("auto-start requires one or two rounds")
+        if type(max_runs) is not int or max_runs not in AUTO_START_ROUNDS:
+            raise ValueError(f"auto-start requires an integer from 1 to {AUTO_START_ROUNDS[-1]}")
         self.max_runs = max_runs
         self.completed_runs = 0
         self.playing = False
@@ -60,7 +61,7 @@ class AutoStartBatch:
             if self._wait_until is None:
                 self._wait_until = t + self.WAIT_S
         elif self._round_until is None and self.completed_runs:
-            self._finished = "两局之间观察中断，停止后续开局"
+            self._finished = "局间观察中断，停止后续开局"
 
     def can_click(self, t: float, ready: bool, delay_s: float) -> bool:
         if self._round_until is not None or not ready:

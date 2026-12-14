@@ -10,9 +10,10 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from coinrush.bot.auto_start import AUTO_START_ROUNDS
 from coinrush.bot.flight_log import is_ranked_run
 from coinrush.config import AppConfig
-from coinrush.gui_session import GuiServices, RunRequest, WindowStatus
+from coinrush.gui_session import MANUAL_ROUNDS, GuiServices, RunRequest, WindowStatus
 
 
 BG = "#101620"
@@ -201,6 +202,10 @@ class Console:
         style.configure("Options.TRadiobutton", padding=(self.px(9), self.px(5)), background=LINE, focuscolor=GOLD)
         style.map("Options.TRadiobutton", background=[("selected", "#453923"), ("active", "#465772")],
                   foreground=[("disabled", MUTED), ("selected", GOLD)])
+        style.configure("Rounds.TCombobox", background=LINE, arrowcolor=TEXT,
+                        selectbackground=LINE, selectforeground=TEXT)
+        style.map("Rounds.TCombobox", fieldbackground=[("disabled", PANEL), ("readonly", LINE)],
+                  foreground=[("disabled", MUTED), ("readonly", TEXT)])
         style.configure("Options.TCheckbutton", background=PANEL, indicatorbackground=BG, indicatorforeground=GOLD)
         style.map("Options.TCheckbutton", background=[("active", PANEL)], indicatorbackground=[("selected", BG)])
         style.configure("Treeview", fieldbackground=PANEL, background=PANEL, rowheight=self.px(30), borderwidth=0,
@@ -320,10 +325,13 @@ class Console:
         run_row = ttk.Frame(options, style="Panel.TFrame")
         run_row.pack(fill="x", pady=(0, self.px(8)))
         ttk.Label(run_row, text="局数", width=6, style="Caption.TLabel").pack(side="left")
-        for value in ("1", "2"):
-            option = ttk.Radiobutton(run_row, text=f"{value} 局", variable=self.rounds, value=value, style="Options.TRadiobutton")
-            option.pack(side="left", padx=(0, self.px(12)))
-            self.option_widgets.append(option)
+        self.round_picker = ttk.Combobox(
+            run_row, textvariable=self.rounds, state="readonly", width=4,
+            values=tuple(map(str, MANUAL_ROUNDS)), style="Rounds.TCombobox",
+        )
+        self.round_picker.bind("<MouseWheel>", self._wheel_round_picker)
+        self.round_picker.pack(side="left", padx=(0, self.px(12)))
+        self.option_widgets.append(self.round_picker)
         save = ttk.Checkbutton(run_row, text="保存局报", variable=self.save, style="Options.TCheckbutton")
         save.pack(side="left")
         self.option_widgets.append(save)
@@ -366,6 +374,11 @@ class Console:
         self._show_recent()
 
     def _mode_changed(self) -> None:
+        allowed_rounds = AUTO_START_ROUNDS if self.mode.get() == "auto" else MANUAL_ROUNDS
+        values = tuple(map(str, allowed_rounds))
+        self.round_picker.configure(values=values)
+        if self.rounds.get() not in values:
+            self.rounds.set(values[0])
         self._mode_hint()
         self._render_controls()
 
@@ -454,6 +467,10 @@ class Console:
         self.tabs.select(self.history_page)
         self.tree.selection_set(str(index))
         self.tree.see(str(index))
+
+    def _wheel_round_picker(self, event) -> str:
+        self._wheel(event)
+        return "break"
 
     def _wheel(self, event) -> None:
         page = self.root.nametowidget(self.tabs.select())
@@ -612,7 +629,7 @@ class Console:
     def stop(self) -> None:
         if self.controls is not None:
             self.controls.stop_event.set()
-            self._render_controls()
+        self._render_controls()
 
     def _render_controls(self) -> None:
         active = self.run_job is not None

@@ -11,6 +11,7 @@ from pynput import keyboard
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
 from coinrush.bot import runner as runner_module
+from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.runner import BotRunner
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
@@ -205,6 +206,39 @@ def test_auto_start_counts_only_new_play_from_own_click(run_batch, max_runs):
     assert keys.events == [(0x39, up) for _ in click_steps for up in (False, True)]
     assert 2 not in game.captured
     assert [stats["start_observed"] for stats in saved] == [True] * max_runs
+
+
+@pytest.mark.parametrize("max_runs", [0, -1, 21, 2.0, True])
+def test_auto_start_rejects_invalid_round_limit(max_runs):
+    with pytest.raises(ValueError, match="an integer from 1 to 20"):
+        AutoStartBatch(max_runs, 0.0)
+
+
+@pytest.mark.parametrize("max_runs", [10, 20])
+def test_auto_start_stops_at_configured_limit_without_extra_click(run_batch, capsys, max_runs):
+    round_steps = [Step(), Step(), Step("countdown"), Step("playing"), Step()]
+    # Leave enough ready frames for another click if the runner fails to stop.
+    steps = round_steps * max_runs + [Step(), Step(), Step()]
+    game, mouse, keys, saved = run_batch(steps, max_runs=max_runs, save_logs=True)
+
+    assert mouse.moves == [(offset + 1, 715, 633) for offset in range(0, len(round_steps) * max_runs, len(round_steps))]
+    assert len(mouse.events) == 2 * max_runs
+    assert keys.events == [(0x39, False), (0x39, True)] * max_runs
+    assert [stats["start_observed"] for stats in saved] == [True] * max_runs
+    assert game.captured[-1] == len(round_steps) * max_runs - 1
+    assert f"已达到预设局数（已完成 {max_runs}/{max_runs} 局）" in capsys.readouterr().out
+
+
+def test_auto_start_stops_on_focus_loss_between_rounds_in_long_batch(run_batch, capsys):
+    _, mouse, _, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step(),
+        Step(), Step(), Step("countdown"), Step("playing"), Step(),
+        Step(foreground=False), Step(), Step(), Step(),
+    ], max_runs=20, save_logs=True)
+
+    assert mouse.moves == [(1, 715, 633), (6, 715, 633)]
+    assert len(saved) == 2
+    assert "局间观察中断，停止后续开局（已完成 2/20 局）" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("screen", ["settle", "playing"])
