@@ -9,6 +9,7 @@ import random
 import re
 from collections import deque
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
@@ -17,7 +18,7 @@ import numpy as np
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import BotPolicy
-from coinrush.bot.run_stats import RUSH_HP_CONFIRM_S, confirms_rush_hp_fill, looks_like_rush_hp_fill
+from coinrush.bot.run_stats import RUSH_HP_CONFIRM_S, find_rush_hp_fill, recent_hp_trough
 from coinrush.bot.tracker import PerceptionTracker
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.detector import TerminalStateGuard, VisionDetector
@@ -62,6 +63,13 @@ class FaultCaseResult:
 
 
 @dataclass(frozen=True)
+class WhiffPullEvidence:
+    event_idx: int
+    rise_idx: int
+    lift_px: float
+
+
+@dataclass(frozen=True)
 class WhiffComparison:
     event_id: str
     status: Literal["same_frame", "earlier", "later", "not_replayed", "insufficient"] = "insufficient"
@@ -69,6 +77,7 @@ class WhiffComparison:
     recorded_idx: int | None = None
     replay_idx: int | None = None
     delta_ms: float | None = None
+    pull: WhiffPullEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -534,6 +543,47 @@ def _compare_whiff(
     return WhiffComparison(event_id, status, source, start, idx, delta_ms)
 
 
+def _recorded_whiff_pull(
+    trace: dict[int, dict[str, str]], start: int, stop: int,
+) -> WhiffPullEvidence | None:
+    # Require a closing target and measured lift during one continuous hold.
+    end = stop + 3
+    if stop - start < 2:
+        return None
+    positions = []
+    previous_t = None
+    for idx in range(start, end + 1):
+        row = trace.get(idx, {})
+        t = _finite_number(row.get("t"))
+        y = _finite_number(row.get("raw_y"))
+        eff_y = _finite_number(row.get("eff_y"))
+        if (
+            not t >= 0 or (previous_t is not None and not 0 < t - previous_t <= 0.065)
+            or row.get("game_state") != GameState.PLAYING.value
+            or row.get("bot_state") != "GRAPPLING" or row.get("space_down") != "1"
+            or row.get("is_rush") != "0" or row.get("is_transition") != "0"
+            or row.get("player_detected") != "1" or not abs(y - eff_y) <= 5
+            or row.get("grounded") != "0" or row.get("has_ground") != "0"
+            or _finite_number(row.get("next_cliff")) != 0
+        ):
+            return None
+        positions.append(y)
+        previous_t = t
+
+    if any(trace[idx].get("ch_count") != "1" for idx in range(stop - 2, end + 1)):
+        return None
+    before, closing, near = (_finite_number(trace[idx].get("next_ch_dist")) for idx in range(stop - 2, stop + 1))
+    if not (before >= 60 and before > closing > near and 0 <= near <= 35):
+        return None
+    if any(trace[idx].get("next_ch_dist") != "" for idx in range(stop + 1, end + 1)):
+        return None
+    ascent = positions[-4:]
+    lift_px = ascent[0] - ascent[-1]
+    if lift_px < 60 or any(before - after < 5 for before, after in pairwise(ascent)):
+        return None
+    return WhiffPullEvidence(stop, end, lift_px)
+
+
 def _diagnose_whiff(
     event_id: str, event: _ClipTrace, detail: object, tail: _ClipTrace | None
 ) -> WhiffComparison:
@@ -541,12 +591,13 @@ def _diagnose_whiff(
     if span is None:
         return WhiffComparison(event_id)
     start, stop = span
+    pull = _recorded_whiff_pull(event.recorded, start, stop)
     event_comparison = _compare_whiff(event_id, event, "event", start, stop - start)
     if tail is not None and (tail_idx := _overlapping_start(event, tail, start, stop)) is not None:
         tail_comparison = _compare_whiff(event_id, tail, "tail", tail_idx, stop - start)
         if tail_comparison.status != "insufficient" or event_comparison.status == "insufficient":
-            return tail_comparison
-    return event_comparison
+            return replace(tail_comparison, pull=pull)
+    return replace(event_comparison, pull=pull)
 
 
 _ReleaseSignature = dict[int, tuple[float, tuple[str | None, ...]]]
@@ -615,6 +666,7 @@ def _diagnose_damage(event_id: str, clip: _ClipTrace, detail: object) -> DamageC
     matches = []
     drops = 0
     prev_idx, prev_t = -1, -math.inf
+    gap_t = -math.inf
     for idx, row in sorted(clip.recorded.items()):
         t = _finite_number(row.get("t"))
         hp = _finite_number(row.get("hp_ratio"))
@@ -622,7 +674,13 @@ def _diagnose_damage(event_id: str, clip: _ClipTrace, detail: object) -> DamageC
             history.clear()
             drops = 0
         prev_idx, prev_t = idx, t
-        if not math.isfinite(t) or not 0 <= hp <= 1 or any(_damage_mode(clip, idx)):
+        rush, transition = _damage_mode(clip, idx)
+        if math.isfinite(t) and (rush is None or transition is None):
+            gap_t = t
+        if (
+            not math.isfinite(t) or not 0 <= hp <= 1 or rush or transition
+            or row.get("game_state") not in (None, "", GameState.PLAYING.value)
+        ):
             history.clear()
             drops = 0
             continue
@@ -630,19 +688,20 @@ def _diagnose_damage(event_id: str, clip: _ClipTrace, detail: object) -> DamageC
             history.popleft()
         baseline = max((value for _, value in history), default=hp)
         drops = drops + 1 if 0.08 <= baseline - hp <= 0.45 else 0
-        if drops == 2 and abs(baseline - expected_before) <= 0.0001 and abs(hp - expected_after) <= 0.0001:
-            trough = min((value for seen, value in history if t - seen <= RUSH_HP_CONFIRM_S), default=hp)
-            matches.append((idx, t, baseline, hp, trough, history[-1][1]))
         history.append((t, hp))
+        if drops == 2 and abs(baseline - expected_before) <= 0.0001 and abs(hp - expected_after) <= 0.0001:
+            trough = recent_hp_trough(history)
+            fill = find_rush_hp_fill(history, baseline, trough, gap_t)
+            matches.append((idx, t, baseline, hp, trough, fill))
     if len(matches) != 1:
         return insufficient
 
-    idx, start, baseline, hp, trough, previous = matches[0]
+    idx, start, baseline, hp, trough, fill = matches[0]
     frame = clip.replay.get(idx)
     evidence = DamageComparison(
-        event_id, idx=idx, hp_before=baseline, hp_after=hp, replay_hp=frame.hp if frame else None, trough=trough,
+        event_id, idx=idx, hp_before=baseline, hp_after=hp, replay_hp=frame.hp if frame else None,
+        trough=trough,
     )
-    filling = looks_like_rush_hp_fill(baseline, trough, previous, hp)
     stable = True
     prev_t = start
     for following in range(idx + 1, max(clip.recorded) + 1):
@@ -651,20 +710,26 @@ def _diagnose_damage(event_id: str, clip: _ClipTrace, detail: object) -> DamageC
             break
         t = _finite_number(row.get("t"))
         current = _finite_number(row.get("hp_ratio"))
-        if not 0 < t - prev_t <= RUSH_HP_CONFIRM_S or not 0 <= current <= 1:
+        if (
+            not 0 < t - prev_t <= RUSH_HP_CONFIRM_S or not 0 <= current <= 1
+            or row.get("game_state") not in (None, "", GameState.PLAYING.value)
+        ):
             break
         prev_t = t
         rush, transition = _damage_mode(clip, following)
         if rush is None or transition is None:
             break
         elapsed = t - start
-        if filling and rush and elapsed <= RUSH_HP_CONFIRM_S and confirms_rush_hp_fill(baseline, hp, current):
-            return replace(evidence, status="rush_fill", rush_ms=elapsed * 1000)
-        filling &= elapsed <= RUSH_HP_CONFIRM_S and current >= hp - 0.02
-        stable &= not rush and not transition and abs(current - hp) <= 0.03
+        if fill is not None:
+            result = fill.observe(t, current, rush=rush, transition=transition)
+            if result == "confirmed":
+                return replace(evidence, status="rush_fill", rush_ms=elapsed * 1000)
+            if result == "rejected":
+                fill = None
+        stable &= not rush and not transition and current <= hp + 0.03
         if stable and elapsed >= 0.12:
             return replace(evidence, status="sustained_drop")
-        if not filling and not stable:
+        if fill is None and not stable:
             break
     return evidence
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import pairwise
+from typing import Literal
 
 import numpy as np
 
@@ -20,15 +22,68 @@ _EVENT_CLIP_FRAMES = 60
 _EVENT_POST_FRAMES = 15
 _MAX_GAME_OVER_PENDING_FRAMES = 6
 RUSH_HP_CONFIRM_S = 0.15
+_LOW_HP_FILL_MAX_GAP_S = 0.06
+_LOW_HP_FILL_HIGH = 0.70
 
 
-def looks_like_rush_hp_fill(baseline: float, trough: float, previous: float, hp: float) -> bool:
-    """The apparent hit occurs on the way back up from a collapsed bar."""
-    return baseline - trough >= 0.50 and hp - previous >= 0.02
+@dataclass
+class RushHPFill:
+    baseline: float
+    candidate_t: float
+    candidate_hp: float
+    low_hp: bool
+    previous_t: float
+    previous_hp: float
+
+    def observe(
+        self, t: float, hp: float | None, *, rush: bool, transition: bool,
+    ) -> Literal["pending", "confirmed", "rejected"]:
+        if t - self.candidate_t > RUSH_HP_CONFIRM_S:
+            return "rejected"
+        if self.low_hp:
+            # The blue bar reaches near-full while the badge is still appearing.
+            # Missing observations, a plateau at low HP, or a new drop leave the hit intact.
+            if (
+                transition or not 0 < t - self.previous_t <= _LOW_HP_FILL_MAX_GAP_S
+                or hp is None or not _LOW_HP_FILL_HIGH <= hp <= 1
+                or hp < self.previous_hp - 0.01
+                or (rush and self.previous_hp < _LOW_HP_FILL_HIGH)
+            ):
+                return "rejected"
+            self.previous_t = t
+            self.previous_hp = hp
+        if (
+            rush and hp is not None
+            and hp >= self.baseline - 0.05 and hp - self.candidate_hp >= 0.02
+        ):
+            return "confirmed"
+        return "pending" if hp is None or hp >= self.candidate_hp - 0.02 else "rejected"
 
 
-def confirms_rush_hp_fill(baseline: float, candidate_hp: float, rush_hp: float) -> bool:
-    return rush_hp >= baseline - 0.05 and rush_hp - candidate_hp >= 0.02
+def recent_hp_trough(history: deque[tuple[float, float]]) -> float:
+    t = history[-1][0]
+    return min(value for seen, value in history if t - seen <= RUSH_HP_CONFIRM_S)
+
+
+def find_rush_hp_fill(
+    history: deque[tuple[float, float]], baseline: float, trough: float, gap_t: float,
+) -> RushHPFill | None:
+    t, hp = history[-1]
+    previous = history[-2][1]
+    if baseline - trough >= 0.50 and hp - previous >= 0.02:
+        return RushHPFill(baseline, t, hp, low_hp=False, previous_t=t, previous_hp=hp)
+    if not (baseline <= 0.50 and len(history) >= 5 and previous <= min(0.06, baseline * 0.18)):
+        return None
+    if hp - previous < 0.20:
+        return None
+    # Three readings near the normal baseline must be followed immediately by
+    # the near-empty sample and the first large step back up.
+    recent = list(history)[-5:]
+    if recent[0][0] <= gap_t or any(baseline - value > 0.02 for _, value in recent[:3]):
+        return None
+    if any(not 0 < after[0] - before[0] <= _LOW_HP_FILL_MAX_GAP_S for before, after in pairwise(recent)):
+        return None
+    return RushHPFill(baseline, t, hp, low_hp=True, previous_t=t, previous_hp=hp)
 
 
 @dataclass
@@ -49,6 +104,7 @@ class _DamageCandidate:
     baseline: float
     hp: float
     save_clip: bool
+    fill: RushHPFill | None
 
     def event(self) -> _PendingEvent:
         return _PendingEvent("damage_hit", self.elapsed, {
@@ -90,6 +146,7 @@ class RunStats:
         self._last_whiff_t = float("-inf")
 
         self._hp_window: deque[tuple[float, float]] = deque()
+        self._hp_gap_t = float("-inf")
         self._damage_consecutive = 0
         self._damage_hits = 0
         self._pending_damage: _DamageCandidate | None = None
@@ -109,6 +166,8 @@ class RunStats:
         self.start_observed = observed
 
     def break_observation(self, reason: str) -> None:
+        if self._hp_window:
+            self._hp_gap_t = max(self._hp_gap_t, self._hp_window[-1][0])
         if self._pending_damage is not None:
             self._record_damage(self._pending_damage)
             self._hp_window.clear()
@@ -192,33 +251,35 @@ class RunStats:
         hp = perc.hp_ratio
         candidate = self._pending_damage
         if candidate is not None:
-            if t - candidate.t <= RUSH_HP_CONFIRM_S:
-                if perc.is_rush and hp is not None and confirms_rush_hp_fill(candidate.baseline, candidate.hp, hp):
-                    self._pending_damage = None
-                    self._reset_damage_window(t)
-                    return
-                if hp is None or hp >= candidate.hp - 0.02:
-                    return
+            assert candidate.fill is not None
+            result = candidate.fill.observe(t, hp, rush=perc.is_rush, transition=perc.is_transition)
+            if result == "confirmed":
+                self._pending_damage = None
+                self._reset_damage_window(t)
+                return
+            if result == "pending":
+                return
             self._record_damage(candidate)
         if perc.is_rush or perc.is_transition:
             self._reset_damage_window(t)
             return
         if hp is None:
+            self._hp_gap_t = t
             return
 
         while self._hp_window and t - self._hp_window[0][0] > 0.25:
             self._hp_window.popleft()
         baseline = max((value for _, value in self._hp_window), default=None)
-        previous = self._hp_window[-1][1] if self._hp_window else hp
         self._hp_window.append((t, hp))
         if t - self._last_non_normal_t < 0.5 or baseline is None or not 0.08 <= baseline - hp <= 0.45:
             self._damage_consecutive = 0
             return
         self._damage_consecutive += 1
         if self._damage_consecutive >= 2 and t - self._last_damage_t >= 1.0:
-            candidate = _DamageCandidate(t, elapsed, baseline, hp, self._clip_slot_available())
-            trough = min(value for seen, value in self._hp_window if t - seen <= RUSH_HP_CONFIRM_S)
-            if looks_like_rush_hp_fill(baseline, trough, previous, hp):
+            trough = recent_hp_trough(self._hp_window)
+            fill = find_rush_hp_fill(self._hp_window, baseline, trough, self._hp_gap_t)
+            candidate = _DamageCandidate(t, elapsed, baseline, hp, self._clip_slot_available(), fill)
+            if fill is not None:
                 self._pending_damage = candidate
             else:
                 self._record_damage(candidate)

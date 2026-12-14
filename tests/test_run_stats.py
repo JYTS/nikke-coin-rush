@@ -108,3 +108,59 @@ def test_trace_preserves_raw_player_when_tracker_filters_detection(tmp_path):
     assert row["player_detected"] == "1"
     assert row["player_bbox"] == "422 237 464 283"
     assert (row["raw_y"], row["eff_y"]) == ("283.0", "442.0")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "following", "expected"),
+    [
+        ([.45, .45, .45, .02, .32], [.78, .82, .86], 0),
+        ([.45, .45, .45, .02, .32], [.78, .82], 1),
+        ([.45, .45, .45, .02, .32], [.78, .82, .85, .88, .91, .86], 1),
+        ([.45, .45, .45, .02, .32], [.86, .82], 1),
+        ([.45, .45, .45, .02, .32], [None, .82, .86], 1),
+        ([.45, .45, .45, .02, .32], ["gap", .78, .86], 1),
+        ([.45, .45, .45, .02, .32], ["pause", .78, .82, .86], 1),
+        ([.45, .45, .45, .02, .32], ["terminal", .78, .82, .86], 1),
+        ([.45, .45, .45, .02, .32], ["transition", .78, .82, .86], 1),
+        ([.45, .45, .45, .02, .32], [.32, .32, .86], 1),
+        ([.45, .45, .45, .02, .32], [.78, .65, .86], 1),
+        ([.45, .45, .45, .33, .32], [.31, .30, .86], 1),
+        ([.45, .425, .418, .02, .32], [.78, .82, .86], 1),
+        ([.45, .45, None, .02, .32], [.78, .82, .86], 1),
+    ],
+    ids=[
+        "fill", "no-rush-evidence", "late-rush", "rush-before-observed-rise", "missing-hp", "capture-gap",
+        "paused", "settlement", "transition",
+        "plateau-before-rush", "reversal-before-rush", "continued-damage", "unstable-baseline", "missing-pre-fill",
+    ],
+)
+def test_low_hp_rush_fill_preserves_unconfirmed_damage(prefix, following, expected):
+    detector = VisionDetector()
+    frame = _jump_frame()
+    perception = detector.analyze(frame)
+    run = RunStats(BotConfig(max_events_per_run=1), detector.config)
+    run.start(0.0, True)
+    decision = ActionDecision(False, "IDLE", "test")
+    for i, sample in enumerate([*prefix, *following]):
+        if sample == "gap":
+            continue
+        if sample == "pause":
+            run.break_observation("paused")
+            continue
+        hp = sample if not isinstance(sample, str) else None
+        tracked = TrackedState(
+            i * .034, replace(perception, hp_ratio=hp, is_rush=sample == .86, is_transition=sample == "transition"),
+            600.0, 528.0, 0.0, True, (),
+        )
+        if sample == "terminal":
+            run.observe_game_over(frame, tracked, decision, grab_ms=1.0, space_down=False)
+            continue
+        run.observe_playing(
+            frame, tracked, decision,
+            grab_ms=1.0, space_down=False, space_pressed=False, input_interrupted=False,
+        )
+    assert run.summary()["damage_hits"] == expected
+    _, events = run.snapshot_trace()
+    assert [event.kind for event in events] == ["damage_hit" if expected else "rush_entry"]
+    if expected:
+        assert events[0].run_t == pytest.approx(4 * .034)
