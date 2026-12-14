@@ -36,7 +36,7 @@ from coinrush.vision.settlement import (
     parse_ocr_lines,
     read_settlement,
 )
-from coinrush.vision.types import FramePerception, GameState
+from coinrush.vision.types import FramePerception, GameState, PlayerState
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class TraceEntry:
     decision: ActionDecision
     space_down: bool
     grab_ms: float = 0.0
+    raw_player: PlayerState | None = None
 
 
 @dataclass
@@ -195,6 +196,13 @@ def _write_clip_bundle(
                 "next_cliff",
                 "obs_count",
                 "ch_count",
+                "is_rush",
+                "is_transition",
+                "vy",
+                "raw_y",
+                "player_detected",
+                "player_bbox",
+                "next_ch_dist",
             ]
         )
 
@@ -218,6 +226,9 @@ def _write_clip_bundle(
             prev_down = entry.space_down
 
             p = entry.perception
+            player = entry.raw_player if entry.raw_player is not None else p.player
+            bbox = player.bbox
+            next_ch = min((ch.dist_px for ch in entry.ts.valid_chandeliers if ch.dist_px >= 0), default=None)
             bw.writerow(
                 [
                     idx,
@@ -234,6 +245,13 @@ def _write_clip_bundle(
                     f"{p.next_cliff_dist_px:.1f}" if p.next_cliff_dist_px is not None else "",
                     len(p.obstacles),
                     len(entry.ts.valid_chandeliers),
+                    int(p.is_rush),
+                    int(p.is_transition),
+                    f"{entry.ts.vy_px_s:.1f}",
+                    f"{player.feet_y:.1f}" if player.feet_y is not None else "",
+                    int(player.detected),
+                    f"{bbox.x1} {bbox.y1} {bbox.x2} {bbox.y2}" if bbox is not None else "",
+                    f"{next_ch:.1f}" if next_ch is not None else "",
                 ]
             )
 
