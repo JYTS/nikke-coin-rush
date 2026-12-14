@@ -139,6 +139,7 @@ class Console:
         self.window = WindowStatus(None, error="正在检查游戏窗口…")
         self.rows: list[dict] = []
         self.points: list[int] = []
+        self.point_times: list[str] = []
         self.session_result = ""
         self.session_error = ""
         self.scale = float(root.tk.call("tk", "scaling")) / (96 / 72)
@@ -176,7 +177,8 @@ class Console:
         style.configure("State.TLabel", background=PANEL, foreground=GOLD, font=(FONT, 13, "bold"))
         style.layout("TNotebook", [("Notebook.client", {"sticky": "nswe"})])
         style.layout("TNotebook.Tab", [])
-        style.configure("TNotebook", background=BG, borderwidth=0, bordercolor=BG, padding=0)
+        style.configure("TNotebook", background=BG, borderwidth=0, bordercolor=BG,
+                        lightcolor=BG, darkcolor=BG, padding=0)
         style.layout("TButton", [
             ("Button.padding", {"sticky": "nswe", "children": [
                 ("Button.focus", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]}),
@@ -187,6 +189,8 @@ class Console:
         style.configure("Nav.TButton", background=BG, foreground=MUTED)
         style.map("Nav.TButton", background=[("active", PANEL)])
         style.configure("Active.Nav.TButton", foreground=GOLD, font=(FONT, 10, "bold"))
+        style.configure("Link.TButton", background=PANEL, foreground=GOLD, padding=(self.px(5), self.px(3)))
+        style.map("Link.TButton", background=[("active", PANEL)], foreground=[("active", "#ffe9ae")])
         style.configure("Primary.TButton", background=GOLD, foreground=BG, focuscolor=BG, font=(FONT, 10, "bold"))
         style.map("Primary.TButton", background=[("disabled", LINE), ("active", "#ffe3a0")])
         style.layout("Options.TRadiobutton", [
@@ -195,8 +199,8 @@ class Console:
             ]}),
         ])
         style.configure("Options.TRadiobutton", padding=(self.px(9), self.px(5)), background=LINE, focuscolor=GOLD)
-        style.map("Options.TRadiobutton", background=[("selected", GOLD), ("active", "#465772")],
-                  foreground=[("selected", BG), ("disabled", MUTED)], focuscolor=[("selected", BG)])
+        style.map("Options.TRadiobutton", background=[("selected", "#453923"), ("active", "#465772")],
+                  foreground=[("disabled", MUTED), ("selected", GOLD)])
         style.configure("Options.TCheckbutton", background=PANEL, indicatorbackground=BG, indicatorforeground=GOLD)
         style.map("Options.TCheckbutton", background=[("active", PANEL)], indicatorbackground=[("selected", BG)])
         style.configure("Treeview", fieldbackground=PANEL, background=PANEL, rowheight=self.px(30), borderwidth=0,
@@ -307,6 +311,7 @@ class Console:
         mode_row = ttk.Frame(options, style="Panel.TFrame")
         mode_row.pack(fill="x", pady=(self.px(10), self.px(6)))
         self.option_widgets = []
+        ttk.Label(mode_row, text="模式", width=6, style="Caption.TLabel").pack(side="left")
         for text, value in ((f"手动 {self.cfg.hotkeys.toggle.upper()}", "manual"), ("结算页自动启动", "auto")):
             option = ttk.Radiobutton(mode_row, text=text, variable=self.mode, value=value, style="Options.TRadiobutton", command=self._mode_changed)
             option.pack(side="left", padx=(0, self.px(15)))
@@ -314,6 +319,7 @@ class Console:
 
         run_row = ttk.Frame(options, style="Panel.TFrame")
         run_row.pack(fill="x", pady=(0, self.px(8)))
+        ttk.Label(run_row, text="局数", width=6, style="Caption.TLabel").pack(side="left")
         for value in ("1", "2"):
             option = ttk.Radiobutton(run_row, text=f"{value} 局", variable=self.rounds, value=value, style="Options.TRadiobutton")
             option.pack(side="left", padx=(0, self.px(12)))
@@ -340,14 +346,23 @@ class Console:
             actions, style="Muted.TLabel",
             text=f"{self.cfg.hotkeys.toggle.upper()} 开始 / 暂停 / 继续    ·    {self.cfg.hotkeys.stop.upper()} 停止",
         )
-        self.overview_best, self.overview_chart = self._chart_card(overview, compact=True)
+        self.overview_best, self.overview_chart, self.overview_chart_note = self._chart_card(overview, compact=True)
         recent = self._card(overview)
         recent_header = ttk.Frame(recent, style="Panel.TFrame")
         recent_header.pack(fill="x")
         ttk.Label(recent_header, text="最近跑局", style="Section.TLabel").pack(side="left")
-        ttk.Button(recent_header, text="查看历史", command=lambda: self.tabs.select(self.history_page)).pack(side="right")
-        self.recent = ttk.Frame(recent, style="Panel.TFrame")
-        self.recent.pack(fill="x", pady=(self.px(6), 0))
+        ttk.Button(recent_header, text="查看历史 ›", style="Link.TButton",
+                   command=lambda: self.tabs.select(self.history_page)).pack(side="right")
+        self.recent_empty = ttk.Label(recent, text="暂无已保存的局报", style="Caption.TLabel")
+        self.recent_tree = ttk.Treeview(
+            recent, columns=("time", "distance", "score"), show="", height=3, selectmode="browse",
+            cursor="hand2",
+        )
+        for column, width, anchor in (("time", 148, "w"), ("distance", 67, "e"), ("score", 82, "e")):
+            self.recent_tree.column(column, width=self.px(width), minwidth=self.px(width), anchor=anchor)
+        self.recent_tree.tag_configure("review", foreground=WARN)
+        self.recent_tree.bind("<ButtonRelease-1>", self._open_recent)
+        self.recent_tree.bind("<Return>", self._open_recent)
         self._show_recent()
 
     def _mode_changed(self) -> None:
@@ -370,7 +385,7 @@ class Console:
         self.recheck_button = ttk.Button(header, text="重识别结算图", command=lambda: self.refresh(recheck=True))
         self.recheck_button.pack(side="right", padx=(0, self.px(8)))
 
-        self.best, self.chart = self._chart_card(page)
+        self.best, self.chart, self.chart_note = self._chart_card(page)
 
         records = self._card(page)
         ttk.Label(records, text="全部局报", style="Section.TLabel").pack(anchor="w")
@@ -401,32 +416,39 @@ class Console:
         chart_header = ttk.Frame(card, style="Panel.TFrame")
         chart_header.pack(fill="x")
         ttk.Label(chart_header, text="可信最高分", style="Caption.TLabel").pack(side="left")
-        ttk.Label(chart_header, text="最近可信成绩" if compact else "最近 12 个可信成绩", style="Caption.TLabel").pack(side="right")
+        note = ttk.Label(chart_header, text="可信 0 / 0 局", style="Caption.TLabel")
+        note.pack(side="right")
         best = ttk.Label(card, text="—", style="Score.TLabel")
         best.pack(anchor="w")
         chart = tk.Canvas(card, height=self.px(125 if compact else 143), background=PANEL, highlightthickness=0)
         chart.pack(fill="x")
         chart.bind("<Configure>", lambda _event: self._draw_chart(chart))
-        return best, chart
+        return best, chart, note
 
     def _show_recent(self) -> None:
-        for widget in self.recent.winfo_children():
-            widget.destroy()
+        self.recent_tree.delete(*self.recent_tree.get_children())
         if not self.rows:
-            ttk.Label(self.recent, text="暂无已保存的局报", style="Caption.TLabel").pack(anchor="w")
+            self.recent_tree.pack_forget()
+            self.recent_empty.pack(anchor="w", pady=(self.px(8), 0))
+            return
+        self.recent_empty.pack_forget()
+        self.recent_tree.pack(fill="x", pady=(self.px(8), 0))
         for index, row in enumerate(self.rows[:3]):
-            line = ttk.Frame(self.recent, style="Panel.TFrame")
-            line.pack(fill="x", pady=(self.px(3), 0))
-            timestamp = format_time(row["timestamp"])
-            label = ttk.Label(line, text=timestamp, style="Caption.TLabel")
-            label.pack(side="left")
-            score = row["selected"]["total_score"]
+            result = row["selected"]
             ranked = is_ranked_run(row)
-            button = ttk.Button(
-                line, text=number(score) if ranked else "待复核",
-                command=lambda i=index: self._select_history(i),
-            )
-            button.pack(side="right")
+            self.recent_tree.insert("", "end", iid=str(index), tags=() if ranked else ("review",), values=(
+                format_time(row["timestamp"]),
+                number(result["distance_m"], " m"),
+                number(result["total_score"]) if ranked else "待复核",
+            ))
+
+    def _open_recent(self, event) -> None:
+        if event.type == tk.EventType.ButtonRelease:
+            row = self.recent_tree.identify_row(event.y)
+        else:
+            row = self.recent_tree.focus()
+        if row:
+            self._select_history(int(row))
 
     def _select_history(self, index: int) -> None:
         self.tabs.select(self.history_page)
@@ -435,7 +457,8 @@ class Console:
 
     def _wheel(self, event) -> None:
         page = self.root.nametowidget(self.tabs.select())
-        if event.widget is not self.tree and str(event.widget).startswith(str(page)):
+        tables = (self.tree, self.recent_tree)
+        if (event.widget not in tables or event.widget.yview() == (0.0, 1.0)) and str(event.widget).startswith(str(page)):
             low, high = page.canvas.yview()
             if low != 0.0 or high != 1.0:
                 page.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
@@ -468,7 +491,14 @@ class Console:
         r = self.px(3)
         for x, y in coords:
             chart.create_oval(x - r, y - r, x + r, y + r, fill=GOLD, outline=PANEL)
-        chart.create_text(x1, h - self.px(3), text="时间 →", fill=MUTED, anchor="se", font=(FONT, 9))
+        def label_at(x, timestamp, anchor):
+            chart.create_text(x, h - self.px(2), text=timestamp, fill=MUTED, anchor=anchor, font=(MONO, 9))
+
+        if len(coords) == 1:
+            label_at(coords[0][0], self.point_times[0], "s")
+        else:
+            label_at(x0, self.point_times[0], "sw")
+            label_at(x1, self.point_times[-1], "se")
 
     def refresh(self, *, recheck: bool = False) -> None:
         if self.closing or self.history_job is not None:
@@ -486,7 +516,16 @@ class Console:
         best = number(history.get("max_total_score"))
         self.best.configure(text=best)
         self.overview_best.configure(text=best)
-        self.points = [row["selected"]["total_score"] for row in records if is_ranked_run(row)][-12:]
+        ranked = [row for row in records if is_ranked_run(row)]
+        recent = ranked[-12:]
+        self.points = [row["selected"]["total_score"] for row in recent]
+        self.point_times = [
+            format_time(row["timestamp"])[5:16] if row["timestamp"] else "—"
+            for row in recent
+        ]
+        chart_note = f"可信 {len(ranked)} / {len(records)} 局 · 最近 {len(recent)} 局"
+        self.chart_note.configure(text=chart_note)
+        self.overview_chart_note.configure(text=chart_note)
         self._draw_chart(self.chart)
         self._draw_chart(self.overview_chart)
         source = "已重识别可用结算图" if self.rechecking else "已存局报"

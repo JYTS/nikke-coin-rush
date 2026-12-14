@@ -3,9 +3,12 @@ import csv
 from datetime import datetime
 import json
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 import time
 import tkinter as tk
+from types import SimpleNamespace
 
 import pytest
 
@@ -143,12 +146,42 @@ def _destroyed(root):
     return False
 
 
+class TkUnavailable(RuntimeError):
+    pass
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.25, 1.5])
 def test_hidden_console_uses_fake_workers_and_waits_for_stop(tmp_path, scale):
+    # Give each scale its own Tcl interpreter process, as on a normal GUI launch.
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, 'src')
+from tests.test_gui import TkUnavailable, _exercise_hidden_console
+try:
+    _exercise_hidden_console(Path(sys.argv[1]), float(sys.argv[2]))
+except TkUnavailable as exc:
+    print(exc, file=sys.stderr)
+    sys.exit(77)
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", script, str(tmp_path), str(scale)],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=25,
+    )
+    if result.returncode == 77:
+        pytest.skip(f"Tk is unavailable: {result.stderr}")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _exercise_hidden_console(tmp_path, scale):
     try:
         root = tk.Tk()
     except tk.TclError as exc:
-        pytest.skip(f"Tk is unavailable: {exc}")
+        raise TkUnavailable(str(exc)) from exc
     root.withdraw()
     root.attributes("-alpha", 0)
     root.tk.call("tk", "scaling", scale * 96 / 72)
@@ -190,6 +223,15 @@ def test_hidden_console_uses_fake_workers_and_waits_for_stop(tmp_path, scale):
         _until(root, lambda: ui.overview_chart.winfo_rooty() > ui.start_button.winfo_rooty())
         assert ui.control_page.canvas.yview()[1] < 1.0
         assert ui.points == [51500]
+        assert ui.point_times == ["12-14 01:15"]
+        assert "1 / 2" in ui.chart_note.cget("text")
+        assert ui.recent_tree.item("1", "values") == ("2026-12-14 01:15:00", "500 m", "51,500")
+        ui.recent_tree.focus("1")
+        ui._open_recent(SimpleNamespace(type=tk.EventType.KeyPress))
+        assert ui.tabs.select() == str(ui.history_page)
+        assert ui.tree.selection() == ("1",)
+        ui.tree.selection_set("0")
+        ui._show_details()
         assert ui.tree.item("0", "values")[-1] == "待复核"
         assert "31.5" in ui.details.cget("text")
         old = history["records"][0]
