@@ -371,7 +371,7 @@ class Console:
 
     def _mode_hint(self) -> None:
         if self.mode.get() == "auto":
-            text = "点击开始后切回游戏结算页。自动开局须距北京时间 04:00 至少 5 分钟，到点停止。"
+            text = "点击开始后切回游戏结算页，识别到可重新开始的画面后自动开局。"
         else:
             text = f"点击开始后切回游戏，按 {self.cfg.hotkeys.toggle.upper()} 启用自动操作。下一局在游戏中手动重开。"
         self.mode_hint.configure(text=text)
@@ -583,7 +583,7 @@ class Console:
         self.details.configure(text=detail)
 
     def start(self) -> None:
-        if self.closing or self.run_job is not None or self._launch_error() or self.window.target is None:
+        if self.closing or self.run_job is not None or self.window.error or self.window.target is None:
             return
         request = RunRequest(
             self.mode.get() == "auto", int(self.rounds.get()), self.save.get(), self.window.target,
@@ -614,9 +614,6 @@ class Console:
             self.controls.stop_event.set()
             self._render_controls()
 
-    def _launch_error(self) -> str | None:
-        return self.window.error or (self.window.auto_error if self.mode.get() == "auto" else None)
-
     def _render_controls(self) -> None:
         active = self.run_job is not None
         target = self.window.target
@@ -631,8 +628,8 @@ class Console:
             f"{'前台' if self.window.foreground else '后台'} · {'权限就绪' if self.window.permission_ready else '权限未就绪'}"
             if target else "未连接"
         ))
-        launch_error = self._launch_error()
-        window_text = (self.window.error if active else launch_error) or (
+        launch_error = self.window.error
+        window_text = launch_error or (
             "游戏窗口已变化。请停止后重新启用。" if active and not same_window else
             "请切回游戏窗口。失焦期间已暂停输入。" if active and not self.window.foreground else
             "游戏窗口已匹配。"

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +10,7 @@ from pynput import keyboard
 
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
-from coinrush.bot import auto_start, runner as runner_module
+from coinrush.bot import runner as runner_module
 from coinrush.bot.runner import BotRunner
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
@@ -22,7 +21,6 @@ from coinrush.vision.types import GameState
 from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, _jump_frame, _settle_frame, _settle_unready_frame, _win
 from tests.test_vision import _blank_frame, _draw_hud
 
-_BEIJING = timezone(timedelta(hours=8))
 _F8 = keyboard.Key.f8
 _F9 = keyboard.Key.f9
 
@@ -48,11 +46,11 @@ def _pause_frame():
 
 
 class ScriptedGame:
-    def __init__(self, steps, hk):
+    def __init__(self, steps, hk, start_t):
         self.steps = steps
         self.hk = hk
         self.index = 0
-        self.t = 0.0
+        self.t = start_t
         self.closed = False
         self.captured = []
         self.key_frames = []
@@ -131,7 +129,7 @@ class FakeMouse:
 @pytest.fixture
 def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def run(
-        steps, *, max_runs=1, now=None, click_ok=True, save_logs=False, automatic=True,
+        steps, *, max_runs=1, start_t=0.0, click_ok=True, save_logs=False, automatic=True,
         on_decision=None, fail_key_down_at=None,
     ):
         cfg = AppConfig()
@@ -141,9 +139,7 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             enable_human_jitter=False, save_run_logs=save_logs, save_death_clip=False,
         )
         hk = HotkeyListener(initially_active=True)
-        game = ScriptedGame(steps, hk)
-        now = now or datetime(2026, 12, 14, 1, 0, tzinfo=_BEIJING)
-        monkeypatch.setattr(auto_start, "_beijing_now", lambda: now + timedelta(seconds=game.t))
+        game = ScriptedGame(steps, hk, start_t)
         monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: game.t))
         monkeypatch.setattr(hk.stop_event, "wait", game.wait)
         saved = []
@@ -314,33 +310,31 @@ def test_failed_click_ends_batch_without_retry(run_batch, capsys):
     assert "重新开始点击失败" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("hour,minute,second", [(3, 55, 1), (4, 0, 0), (4, 0, 1), (7, 0, 0), (23, 59, 59)])
-def test_refuses_start_outside_daily_beijing_window(run_batch, hour, minute, second):
-    game, mouse, _, _ = run_batch([Step()], now=datetime(2026, 12, 15, hour, minute, second, tzinfo=_BEIJING))
-    assert not game.captured and not mouse.moves
+@pytest.mark.parametrize("start_t", [4 * 3600 - 1, 12 * 3600], ids=["crosses_04_00", "daytime"])
+def test_auto_start_completes_two_rounds_at_any_time(run_batch, capsys, start_t):
+    # Scripted seconds since midnight: the first round spans 04:00 in the first case.
+    _, mouse, keys, saved = run_batch([
+        Step(), Step(), Step("countdown"), Step("playing"), Step("playing"),
+        Step(), Step(), Step(), Step("countdown"), Step("playing"), Step(), Step(),
+    ], max_runs=2, start_t=start_t, save_logs=True)
+
+    assert mouse.moves == [(1, 715, 633), (7, 715, 633)]
+    assert keys.events == [(0x39, False), (0x39, True)] * 2
+    assert [stats["start_observed"] for stats in saved] == [True, True]
+    assert "已达到预设局数（已完成 2/2 局）" in capsys.readouterr().out
 
 
-def test_rechecks_close_to_cutoff_between_rounds(run_batch, capsys):
-    _, mouse, _, _ = run_batch([
-        Step(), Step(), Step("countdown"), Step("playing"), Step(), Step(),
-    ], max_runs=2, now=datetime(2026, 12, 15, 3, 54, 59, tzinfo=_BEIJING))
-    assert mouse.moves == [(1, 715, 633)]
-    assert "不足 5 分钟（已完成 1/2 局）" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("at_cutoff", [True, False])
-def test_releases_held_space_at_cutoff_or_round_limit(run_batch, capsys, at_cutoff):
-    now = datetime(2026, 12, 15, 3, 54 if at_cutoff else 1, 59, tzinfo=_BEIJING)
+def test_releases_held_space_at_round_limit(run_batch, capsys):
     _, mouse, keys, _ = run_batch([
         Step(), Step(), Step("countdown"), Step("playing"),
-        Step("playing", advance=300.25 if at_cutoff else 299.5),
-    ], now=now)
+        Step("playing", advance=299.5),
+    ])
     assert mouse.moves == [(1, 715, 633)]
     assert keys.events == [(0x39, False), (0x39, True)]
-    assert ("已到北京时间 04:00" if at_cutoff else "本局从点击起已达 5 分钟上限") in capsys.readouterr().out
+    assert "本局从点击起已达 5 分钟上限" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("invalidated_by", ["cutoff", "round_limit", "pause_resume", "emergency_stop"])
+@pytest.mark.parametrize("invalidated_by", ["round_limit", "pause_resume", "emergency_stop"])
 @pytest.mark.parametrize("already_held", [False, True])
 def test_auto_start_rechecks_after_policy(run_batch, capsys, invalidated_by, already_held):
     def on_decision(game, decision):
@@ -352,18 +346,17 @@ def test_auto_start_rechecks_after_policy(run_batch, capsys, invalidated_by, alr
             elif invalidated_by == "emergency_stop":
                 game.send_hotkeys(_F9)
             else:
-                game.t = 301.0 if invalidated_by == "round_limit" else 361.0
+                game.t = 301.0
             return replace(decision, desired_space_down=True)
         return decision
 
-    now = datetime(2026, 12, 15, 3, 54, tzinfo=_BEIJING) if invalidated_by == "cutoff" else None
     game, _, _, _ = run_batch([
         Step(), Step(), Step("countdown"), Step("playing"), Step("playing"), Step(keys=(_F9,)),
-    ], now=now, on_decision=on_decision)
+    ], on_decision=on_decision)
 
     assert game.key_frames == ([(3, False), (4, True)] if already_held else [])
-    if invalidated_by in ("cutoff", "round_limit"):
-        assert ("北京时间 04:00" if invalidated_by == "cutoff" else "5 分钟上限") in capsys.readouterr().out
+    if invalidated_by == "round_limit":
+        assert "5 分钟上限" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("automatic", [True, False])
