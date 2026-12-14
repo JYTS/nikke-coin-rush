@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ from typing import Sequence
 
 import cv2
 
+from coinrush.bot.config import BotConfig
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
 from coinrush.bot.flight_log import summarize_runs
@@ -43,6 +45,7 @@ from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
     Win32WindowBackend,
+    WindowInfo,
     check_elevation,
     diagnostic_candidates,
     find_game_window,
@@ -403,11 +406,28 @@ def cmd_run(
             print(f"[自动连跑已启用] 结算后自动点击重新开始（目标：{limit_s}，{toggle_name} 暂停，{stop_name} 急停）。")
         print(f"操作说明：切回游戏并进入《MADE IN RUSH》后，按 {toggle_name} 开始/暂停自动跑图，按 {stop_name} 或 Ctrl+C 急停退出。")
 
-    active_hwnd_box = [target.hwnd]
     hk = HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop, initially_active=auto_start)
+    return run_live(cfg, bot_cfg, backend, target, hk, auto_start=auto_start, debug_window=debug_window)
+
+
+def run_live(
+    cfg: AppConfig,
+    bot_cfg: BotConfig,
+    backend: Win32WindowBackend,
+    target: WindowInfo,
+    hk: HotkeyListener,
+    *,
+    auto_start: bool = False,
+    debug_window: bool = False,
+    manual_limit: int | None = None,
+    pin_window: bool = False,
+    report: Callable[[str], None] | None = None,
+) -> int:
+    """Wire the shared Windows runtime to an already validated window and controls."""
+    active_hwnd_box = [target.hwnd]
 
     def can_send_input() -> bool:
-        if auto_start and (not hk.is_active or hk.stop_event.is_set()):
+        if (auto_start or pin_window) and (not hk.is_active or hk.stop_event.is_set()):
             return False
         return active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0]
 
@@ -436,6 +456,9 @@ def cmd_run(
             bot_cfg=bot_cfg,
             debug_window=debug_window,
             auto_start_target=target if auto_start else None,
+            session_target=target if pin_window else None,
+            manual_limit=manual_limit,
+            report=report,
         )
         return runner.run()
 
@@ -840,6 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="输出详细调试日志",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("gui", help="打开中文跑局控制台和历史记录")
     sub.add_parser("probe", help="检测 DPI、候选游戏窗口、权限并保存一张测试截图")
     sub.add_parser("input-test", help="倒计时 3 秒后向游戏窗口发送测试用 SPACE 轻点与长按")
     sub.add_parser("record", help="使用 F8 开始/停止录制游戏画面与输入事件，F9 退出")
@@ -920,6 +944,10 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     except (FileNotFoundError, tomllib.TOMLDecodeError, ValueError) as exc:
         print(f"[错误] 配置文件加载或校验失败: {exc}", file=sys.stderr)
         return 2
+    if args.command == "gui":
+        from coinrush.gui import run_gui
+
+        return run_gui(cfg)
     if args.command == "probe":
         return cmd_probe(cfg)
     if args.command == "input-test":

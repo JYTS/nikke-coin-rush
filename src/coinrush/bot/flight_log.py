@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+
 import csv
 import hashlib
 import json
@@ -684,6 +687,14 @@ def _mean(values: list[int]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+def is_ranked_run(record: dict) -> bool:
+    """Return whether the run is eligible for trusted score statistics."""
+    return (
+        record["completion"]["status"] in ("observed", "inferred")
+        and record["selected"]["confidence"] == "consistent"
+    )
+
+
 def summarize_runs(
     out_root: Path,
     last_n: int | None = None,
@@ -691,6 +702,7 @@ def summarize_runs(
     first_n: int | None = None,
     recheck_ocr: bool = False,
     include_pickups: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
     out_root = Path(out_root)
@@ -735,12 +747,13 @@ def summarize_runs(
     if not rows:
         return {"count": 0, "records": [], **extras}
 
-    records = [
-        _review_row(out_root, row, recheck_ocr, meta, include_pickups=include_pickups)
-        for row, meta in rows
-    ]
+    records = []
+    for row, meta in rows:
+        if cancelled is not None and cancelled():
+            raise CancelledError()
+        records.append(_review_row(out_root, row, recheck_ocr, meta, include_pickups=include_pickups))
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
-    ranked = [r["selected"] for r in complete if r["selected"]["confidence"] == "consistent"]
+    ranked = [r["selected"] for r in records if is_ranked_run(r)]
     dists = [r["distance_m"] for r in ranked]
     coins = [r["coin_point"] for r in ranked]
     scores = [r["total_score"] for r in ranked]
