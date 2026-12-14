@@ -147,7 +147,14 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     )
     assert run_dir is not None and run_dir.is_dir()
     assert (run_dir / "settlement.png").is_file()
-    assert (run_dir / "bot_trace.csv").is_file()
+    with (run_dir / "bot_trace.csv").open(encoding="utf-8", newline="") as f:
+        first = next(csv.DictReader(f))
+    assert first["eff_y"] == first["raw_y"] == "560.0"
+    assert first["player_detected"] == "1"
+    assert first["player_bbox"] == "425 505 465 560"
+    assert first["vy"] == "0.0"
+    assert first["is_rush"] == first["is_transition"] == "0"
+    assert first["next_ch_dist"] == ""
 
     # Replay loader compatibility + 0-based relative timestamps
     sess = load_session(run_dir)
@@ -327,6 +334,69 @@ def test_read_only_historical_report_preserves_inputs_and_filters_cohorts(
     assert "金币均值 1108.0 枚" in text_report
     assert "银币均值 848.0 枚" in text_report
     assert {file: file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()} == before
+
+
+def test_report_no_damage_goal_requires_observed_full_run_and_outcome(tmp_path: Path, capsys) -> None:
+    from coinrush.cli import main
+
+    outcomes = [
+        ("hp_drained", {"start_observed": True, "damage_hits": 0}),
+        ("fell_in_cliff", {"start_observed": True, "damage_hits": 0}),
+        ("hp_drained", {"start_observed": True, "damage_hits": 2}),
+        ("", {"start_observed": True, "damage_hits": 0}),
+        ("hp_drained", {"start_observed": True}),
+        ("hp_drained", {"start_observed": True, "damage_hits": -1}),
+        ("hp_drained", {"start_observed": True, "damage_hits": False}),
+        ("hp_drained", {"start_observed": True, "damage_hits": 0.0}),
+        ("hp_drained", {"start_observed": True, "damage_hits": "unknown"}),
+        ("hp_drained", {"damage_hits": 0}),
+        ("hp_drained", {"start_observed": False, "damage_hits": 0}),
+        ("hp_drained", None),
+    ]
+    with (tmp_path / "runs.csv").open("w", encoding="utf-8", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(("timestamp", "run_dir", "death_cause", "distance_m", "coin_point", "total_score"))
+        for index, (cause, stats) in enumerate(outcomes):
+            directory = f"run-{index}"
+            writer.writerow((index, directory, cause, 800, 900, 98020))
+            if stats is not None:
+                run_dir = tmp_path / directory
+                run_dir.mkdir()
+                (run_dir / "meta.json").write_text(json.dumps({
+                    "run_stats": {"duration_s": 50, "frames": 1550, **stats},
+                    "settlement": {"raw_lines": ["DIST 800", "COIN 900", "SCORE 98020"]},
+                }), encoding="utf-8")
+
+    args = ["run-report", "--recordings-dir", str(tmp_path)]
+    assert main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["count"] == 12
+    assert report["complete_count"] == 10
+    assert report["observed_starts_count"] == 9
+    assert report["no_damage_hp_drained_count"] == 1
+    assert report["no_damage_hp_drained_rate"] == 1 / 9
+    assert report["no_damage_evidence_insufficient_count"] == 6
+    assert [run["completion"]["status"] for run in report["records"][-3:]] == ["inferred", "review", "review"]
+
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "整局无伤达标 1/9" in output
+    assert "局内证据不足 6 局" in output
+    assert "未纳入 3 局" in output
+
+
+def test_report_no_damage_goal_with_empty_sample(tmp_path: Path, capsys) -> None:
+    from coinrush.cli import main
+
+    args = ["run-report", "--recordings-dir", str(tmp_path)]
+    assert main([*args, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["observed_starts_count"] == 0
+    assert report["no_damage_hp_drained_count"] == 0
+    assert report["no_damage_hp_drained_rate"] is None
+    assert report["no_damage_evidence_insufficient_count"] == 0
+    assert main(args) == 0
+    assert "整局无伤达标 0/0" in capsys.readouterr().out
 
 
 def test_csv_only_artifacts_keep_provenance_and_config_hash(tmp_path: Path) -> None:

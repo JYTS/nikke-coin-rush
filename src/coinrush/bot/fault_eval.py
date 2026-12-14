@@ -7,7 +7,8 @@ import json
 import math
 import random
 import re
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,7 @@ import numpy as np
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import BotPolicy
+from coinrush.bot.run_stats import RUSH_HP_CONFIRM_S, confirms_rush_hp_fill, looks_like_rush_hp_fill
 from coinrush.bot.tracker import PerceptionTracker
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.detector import TerminalStateGuard, VisionDetector
@@ -69,11 +71,44 @@ class WhiffComparison:
     delta_ms: float | None = None
 
 
+@dataclass(frozen=True)
+class ReleaseComparison:
+    clip_id: str
+    idx: int
+    recorded_y: float
+    replay_y: float
+    replay_reason: str
+    replay_space_down: bool
+
+
+@dataclass(frozen=True)
+class DamageComparison:
+    event_id: str
+    status: Literal["rush_fill", "sustained_drop", "insufficient"] = "insufficient"
+    idx: int | None = None
+    hp_before: float | None = None
+    hp_after: float | None = None
+    replay_hp: float | None = None
+    trough: float | None = None
+    rush_ms: float | None = None
+
+
+@dataclass(frozen=True)
+class _ReplayFrame:
+    eff_y: float | None
+    reason: str
+    space_down: bool
+    hp: float | None
+    rush: bool
+    transition: bool
+
+
 @dataclass
 class _ClipTrace:
     recorded: dict[int, dict[str, str]] = field(default_factory=dict)
     replay_times: dict[int, float] = field(default_factory=dict)
     grapple_starts: list[int] = field(default_factory=list)
+    replay: dict[int, _ReplayFrame] = field(default_factory=dict)
 
 
 @dataclass
@@ -82,6 +117,8 @@ class FaultEvalReport:
     cases: list[FaultCaseResult] = field(default_factory=list)
     whiff_comparisons: list[WhiffComparison] = field(default_factory=list)
     whiffs_without_event: int = 0
+    release_comparisons: list[ReleaseComparison] = field(default_factory=list)
+    damage_comparisons: list[DamageComparison] = field(default_factory=list)
 
     @property
     def total_cases(self) -> int:
@@ -275,6 +312,10 @@ def _replay_clip(
         perc = guard.update(t, raw)
         ts = tracker.update(t, perc)
         dec = policy.step(ts)
+        if clip_trace is not None and indexed_frames and use_recorded_t and recorded_t >= 0:
+            clip_trace.replay[idx] = _ReplayFrame(
+                ts.eff_feet_y, dec.reason, dec.desired_space_down, perc.hp_ratio, perc.is_rush, perc.is_transition,
+            )
 
         # Old detectors sometimes labeled visible low HP as zero. Require a visual
         # terminal frame before using the original trace to label its slide-in suffix.
@@ -402,16 +443,16 @@ def _read_meta(path: Path) -> dict:
     return meta if isinstance(meta, dict) else {}
 
 
-def _whiff_events(meta: dict) -> dict[str, dict]:
+def _recorded_events(meta: dict, kind: str) -> dict[str, dict]:
     events = meta.get("events")
     if not isinstance(events, list):
         return {}
     found = {}
     for entry in events:
-        if not isinstance(entry, dict) or entry.get("kind") != "grapple_whiff":
+        if not isinstance(entry, dict) or entry.get("kind") != kind:
             continue
         path = entry.get("dir")
-        if isinstance(path, str) and re.fullmatch(r"events/\d+-grapple_whiff", path):
+        if isinstance(path, str) and re.fullmatch(rf"events/\d+-{kind}", path):
             found[path.split("/")[-1]] = entry
     return found
 
@@ -508,6 +549,126 @@ def _diagnose_whiff(
     return event_comparison
 
 
+_ReleaseSignature = dict[int, tuple[float, tuple[str | None, ...]]]
+
+
+def _release_comparisons(clips: list[tuple[str, _ClipTrace]]) -> list[ReleaseComparison]:
+    # Clip indices and time origins differ. The relative capture times and live
+    # observations around the same input edge survive copying into another clip.
+    signatures: list[_ReleaseSignature] = []
+    results = []
+    for clip_id, clip in clips:
+        for idx, row in sorted(clip.recorded.items()):
+            if (
+                row.get("reason") != "grapple_release" or row.get("space_down") != "0"
+                or clip.recorded.get(idx - 1, {}).get("space_down") != "1"
+            ):
+                continue
+            original_y = _finite_number(row.get("eff_y"))
+            replay = clip.replay.get(idx)
+            if not math.isfinite(original_y) or replay is None or replay.eff_y is None:
+                continue
+            if abs(replay.eff_y - original_y) < 100.0:
+                continue
+            origin = _finite_number(row.get("t"))
+            signature = {}
+            for offset in range(-2, 3):
+                neighbor = clip.recorded.get(idx + offset, {})
+                delta = _finite_number(neighbor.get("t")) - origin
+                if math.isfinite(delta):
+                    signature[offset] = delta, tuple(
+                        neighbor.get(field) for field in ("reason", "space_down", "eff_y", "hp_ratio")
+                    )
+            if any(_same_release(signature, earlier) for earlier in signatures):
+                continue
+            signatures.append(signature)
+            results.append(ReleaseComparison(clip_id, idx, original_y, replay.eff_y, replay.reason, replay.space_down))
+    return results
+
+
+def _same_release(first: _ReleaseSignature, second: _ReleaseSignature) -> bool:
+    common = first.keys() & second.keys()
+    return len(common) >= 3 and all(
+        abs(first[offset][0] - second[offset][0]) <= 0.000003 and first[offset][1] == second[offset][1]
+        for offset in common
+    )
+
+
+def _damage_mode(clip: _ClipTrace, idx: int) -> tuple[bool | None, bool | None]:
+    row = clip.recorded[idx]
+    replay = clip.replay.get(idx)
+    rush = row.get("is_rush")
+    transition = row.get("is_transition")
+    return (
+        rush == "1" if rush in ("0", "1") else replay.rush if replay is not None else None,
+        transition == "1" if transition in ("0", "1") else replay.transition if replay is not None else None,
+    )
+
+
+def _diagnose_damage(event_id: str, clip: _ClipTrace, detail: object) -> DamageComparison:
+    insufficient = DamageComparison(event_id)
+    if not isinstance(detail, dict):
+        return insufficient
+    expected_before = _finite_number(detail.get("hp_before"))
+    expected_after = _finite_number(detail.get("hp_after"))
+    history: deque[tuple[float, float]] = deque()
+    matches = []
+    drops = 0
+    prev_idx, prev_t = -1, -math.inf
+    for idx, row in sorted(clip.recorded.items()):
+        t = _finite_number(row.get("t"))
+        hp = _finite_number(row.get("hp_ratio"))
+        if idx != prev_idx + 1 or not 0 < t - prev_t <= RUSH_HP_CONFIRM_S:
+            history.clear()
+            drops = 0
+        prev_idx, prev_t = idx, t
+        if not math.isfinite(t) or not 0 <= hp <= 1 or any(_damage_mode(clip, idx)):
+            history.clear()
+            drops = 0
+            continue
+        while history and t - history[0][0] > 0.25:
+            history.popleft()
+        baseline = max((value for _, value in history), default=hp)
+        drops = drops + 1 if 0.08 <= baseline - hp <= 0.45 else 0
+        if drops == 2 and abs(baseline - expected_before) <= 0.0001 and abs(hp - expected_after) <= 0.0001:
+            trough = min((value for seen, value in history if t - seen <= RUSH_HP_CONFIRM_S), default=hp)
+            matches.append((idx, t, baseline, hp, trough, history[-1][1]))
+        history.append((t, hp))
+    if len(matches) != 1:
+        return insufficient
+
+    idx, start, baseline, hp, trough, previous = matches[0]
+    frame = clip.replay.get(idx)
+    evidence = DamageComparison(
+        event_id, idx=idx, hp_before=baseline, hp_after=hp, replay_hp=frame.hp if frame else None, trough=trough,
+    )
+    filling = looks_like_rush_hp_fill(baseline, trough, previous, hp)
+    stable = True
+    prev_t = start
+    for following in range(idx + 1, max(clip.recorded) + 1):
+        row = clip.recorded.get(following)
+        if row is None:
+            break
+        t = _finite_number(row.get("t"))
+        current = _finite_number(row.get("hp_ratio"))
+        if not 0 < t - prev_t <= RUSH_HP_CONFIRM_S or not 0 <= current <= 1:
+            break
+        prev_t = t
+        rush, transition = _damage_mode(clip, following)
+        if rush is None or transition is None:
+            break
+        elapsed = t - start
+        if filling and rush and elapsed <= RUSH_HP_CONFIRM_S and confirms_rush_hp_fill(baseline, hp, current):
+            return replace(evidence, status="rush_fill", rush_ms=elapsed * 1000)
+        filling &= elapsed <= RUSH_HP_CONFIRM_S and current >= hp - 0.02
+        stable &= not rush and not transition and abs(current - hp) <= 0.03
+        if stable and elapsed >= 0.12:
+            return replace(evidence, status="sustained_drop")
+        if not filling and not stable:
+            break
+    return evidence
+
+
 def evaluate_fault_bank(
     run_dirs: list[Path],
     bot_cfg: BotConfig,
@@ -524,8 +685,10 @@ def evaluate_fault_bank(
             continue
         meta = _read_meta(rdir / "meta.json")
         death_cause = str(meta.get("death_cause") or "")
-        whiff_events = _whiff_events(meta)
+        whiff_events = _recorded_events(meta, "grapple_whiff")
+        damage_events = _recorded_events(meta, "damage_hit")
         whiff_traces: dict[str, _ClipTrace] = {}
+        release_traces: list[tuple[str, _ClipTrace]] = []
 
         before = len(report.cases)
         events_dir = rdir / "events"
@@ -535,27 +698,37 @@ def evaluate_fault_bank(
                     "damage_hit", "grapple_whiff", "rush_entry",
                 ):
                     continue
+                event_id = f"{rdir.name}/{ev_dir.name}"
+                trace = _ClipTrace()
                 if ev_dir.name.endswith("-grapple_whiff"):
                     clip_meta = _read_meta(ev_dir / "meta.json")
                     whiff_events.setdefault(ev_dir.name, {}).update(clip_meta)
-                    whiff_traces[ev_dir.name] = _ClipTrace()
+                    whiff_traces[ev_dir.name] = trace
                 report.cases.append(_replay_clip(
                     ev_dir,
-                    case_id=f"{rdir.name}/{ev_dir.name}",
+                    case_id=event_id,
                     kind="event",
                     detector=detector,
                     bot_cfg=bot_cfg,
                     vision_cfg=vision_cfg,
                     seed=seed,
-                    clip_trace=whiff_traces.get(ev_dir.name),
+                    clip_trace=trace,
                 ))
+                release_traces.append((event_id, trace))
+                if ev_dir.name.endswith("-damage_hit"):
+                    event = damage_events.pop(ev_dir.name, {})
+                    event.update(_read_meta(ev_dir / "meta.json"))
+                    detail = event.get("detail")
+                    report.damage_comparisons.append(_diagnose_damage(event_id, trace, detail))
+        report.damage_comparisons.extend(DamageComparison(f"{rdir.name}/{name}") for name in sorted(damage_events))
 
         tail = None
         if (rdir / "frames").is_dir() or (rdir / "bot_trace.csv").is_file():
-            tail = _ClipTrace() if whiff_traces else None
+            tail = _ClipTrace()
+            tail_id = f"{rdir.name}/tail({death_cause or 'frames'})"
             report.cases.append(_replay_clip(
                 rdir,
-                case_id=f"{rdir.name}/tail({death_cause or 'frames'})",
+                case_id=tail_id,
                 kind="death_tail" if death_cause else "rush_clip",
                 detector=detector,
                 bot_cfg=bot_cfg,
@@ -564,6 +737,8 @@ def evaluate_fault_bank(
                 death_cause=death_cause,
                 clip_trace=tail,
             ))
+            release_traces.insert(0, (tail_id, tail))
+        report.release_comparisons.extend(_release_comparisons(release_traces))
 
         for name, event_meta in sorted(whiff_events.items()):
             event_id = f"{rdir.name}/{name}"

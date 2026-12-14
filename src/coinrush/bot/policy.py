@@ -107,6 +107,7 @@ class BotPolicy:
         self._grapple_start_t = -math.inf
         self._swing_waits_for_contact = False
         self._measured_floor_release_t = -math.inf
+        self._close_cliff_shot_dist: float | None = None
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
         self._prev_ts_t: float | None = None
@@ -359,6 +360,35 @@ class BotPolicy:
         )
         return gain > overhead_score
 
+    def _close_cliff_handoff(self, ts: TrackedState, hold_s: float, frame_s: float) -> bool:
+        cfg = self._cfg
+        p = ts.perception
+        if (
+            self._close_cliff_shot_dist is None
+            or p.is_rush
+            or p.has_ground_under_player
+            or ts.grounded
+            or hold_s < cfg.grapple_min_hold_s
+            or self._has_laser_in(p, -50.0, 280.0)
+        ):
+            return False
+
+        # Measure travel from the lamp we aimed at. A close shot passes its
+        # lamp well before the usual 350 px handoff, even if the lamp is clipped.
+        if hold_s * ts.vx_px_s < self._close_cliff_shot_dist + 130.0:
+            return False
+        if any(ch.bbox.x1 <= self._ref_x <= ch.bbox.x2 for ch in ts.valid_chandeliers):
+            return False
+
+        # Wait until the next lamp will be near the close-shot range after
+        # SPACE cooldown. Include half a frame for the sampling interval.
+        approach_px = ts.vx_px_s * (cfg.grapple_release_cooldown_s + 0.5 * frame_s)
+        return any(
+            cfg.grapple_min_dist_px <= ch.dist_px <= cfg.grapple_min_dist_px + approach_px
+            and any(cl.x1 <= self._ref_x <= ch.anchor_x <= cl.x2 for cl in p.cliffs)
+            for ch in ts.valid_chandeliers
+        )
+
     def step(self, ts: TrackedState) -> ActionDecision:
         cfg = self._cfg
         p = ts.perception
@@ -528,6 +558,7 @@ class BotPolicy:
                 or hit_ground_abort
                 or release_for_landing
                 or hit_chain_handoff
+                or self._close_cliff_handoff(ts, hold_elapsed, dt_step)
             ):
                 self._grapple_release_t = ts.t
                 self._swing_waits_for_contact |= release_for_landing
@@ -634,6 +665,7 @@ class BotPolicy:
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
                 lo_ch = cfg.grapple_min_dist_px + eff_lo_jitter
                 hi_ch = air_grapple_max + eff_hi_jitter
+                aimed_lamp = None
                 if ts.eff_feet_y is None:
                     has_target_ch = not laser_handoff and any(
                         lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers
@@ -763,6 +795,7 @@ class BotPolicy:
                                 )
                             )
                         if has_target_ch:
+                            aimed_lamp = ch
                             break
                 if has_target_ch:
                     worth = (
@@ -780,6 +813,15 @@ class BotPolicy:
                         self._grapple_start_t = ts.t
                         self._swing_waits_for_contact = False
                         self._measured_floor_release_t = -math.inf
+                        self._close_cliff_shot_dist = (
+                            aimed_lamp.dist_px
+                            if aimed_lamp is not None
+                            and not p.is_rush
+                            and not p.has_ground_under_player
+                            and aimed_lamp.dist_px < cfg.grapple_min_dist_px
+                            and self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
+                            else None
+                        )
                         self._latched_hold_jitter_s = self._sample_hold_jitter()
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
 

@@ -497,6 +497,10 @@ def cmd_sim_eval(
     print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
     print(f"  {_format_sim_outcomes(rep)}")
     print(
+        f"  整局无伤达标={rep.no_damage_hp_drained_count}/{rep.episodes} "
+        f"({rep.no_damage_hp_drained_rate:.1%}) | 无伤到时限={rep.no_damage_time_limit_count} 局"
+    )
+    print(
         f"  距离: avg={rep.avg_distance_m:.1f}m min={rep.min_distance_m}m max={rep.max_distance_m}m | "
         f"均时长={rep.avg_duration_s:.2f}s 均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
     )
@@ -655,14 +659,23 @@ def cmd_run_report(
     if json_output:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
-    if not summary["count"]:
-        print(f"暂无跑局记录（{root / 'runs.csv'}）")
-        if show_pickups:
-            _print_pickup_report(summary)
-        return 0
 
     def value(key: str, spec: str = "g") -> str:
         return format(summary[key], spec) if summary[key] is not None else "-"
+
+    observed = summary["observed_starts_count"]
+    no_damage_line = (
+        f"  整局无伤达标 {summary['no_damage_hp_drained_count']}/{observed} "
+        f"（{value('no_damage_hp_drained_rate', '.1%')}，分母为有开局证据的完整局） | "
+        f"局内证据不足 {summary['no_damage_evidence_insufficient_count']} 局 | "
+        f"未纳入 {summary['count'] - observed} 局"
+    )
+    if not summary["count"]:
+        print(f"暂无跑局记录（{root / 'runs.csv'}）")
+        print(no_damage_line)
+        if show_pickups:
+            _print_pickup_report(summary)
+        return 0
 
     scope = "最近" if last_n else "最早" if first_n else "全部"
     print(f"=== 跑局汇总（{scope} {summary['count']} 局）===")
@@ -690,6 +703,7 @@ def cmd_run_report(
         f"坠崖 {summary['cliff_count']}/{summary['death_count']}（{value('cliff_rate', '.1%')}） | "
         f"零受击 {summary['zero_hit_count']}/{summary['event_runs']}（{value('zero_hit_rate', '.1%')}）"
     )
+    print(no_damage_line)
     print(f"  完整局死因分布 {summary['death_causes']}")
     if summary["event_runs"] or summary["grapple_whiff_runs"] or summary["rush_runs"]:
         print(
@@ -829,6 +843,36 @@ def cmd_fault_eval(
             print(f"    - {comparison.event_id}{positions} | {timing}")
         if not verbose and len(comparisons) > 8:
             print(f"    另有 {len(comparisons) - 8} 条。使用全局 --verbose 展开。")
+    damage_counts = Counter(item.status for item in report.damage_comparisons)
+    print(
+        f"  历史受击片段={len(report.damage_comparisons)} | RUSH 回填疑似误报={damage_counts['rush_fill']} | "
+        f"血条持续下降={damage_counts['sustained_drop']} | 证据不足={damage_counts['insufficient']}"
+    )
+    damage_labels = {"rush_fill": "RUSH 回填疑似误报", "sustained_drop": "血条持续下降，支持受击", "insufficient": "证据不足"}
+    damage_items = report.damage_comparisons
+    for item in damage_items if verbose else damage_items[-8:]:
+        hp = f" | 帧={item.idx} 原血条={item.hp_before:.4f} → {item.hp_after:.4f}" if item.idx is not None else ""
+        if item.replay_hp is not None:
+            hp += f" 重读={item.replay_hp:.4f}"
+        if item.rush_ms is not None:
+            hp += f" | 回填谷值={item.trough:.4f} | {item.rush_ms:.1f} ms 后识别到 RUSH"
+        print(f"    - {item.event_id} | {damage_labels[item.status]}{hp}")
+    if not verbose and len(damage_items) > 8:
+        print(f"    另有 {len(damage_items) - 8} 条受击片段。使用全局 --verbose 展开。")
+
+    releases = report.release_comparisons
+    held = sum(item.replay_space_down for item in releases)
+    print(f"  原松手帧高度相差 ≥100 px={len(releases)}（去重） | 同帧重算仍按住空格={held}")
+    if releases:
+        print("  [松手帧对照] 固定画面仅提供观测与按键对照，策略成败需另行验证。")
+        for item in releases if verbose else releases[-8:]:
+            key = "按住" if item.replay_space_down else "已抬起"
+            print(
+                f"    - {item.clip_id} | 帧={item.idx} eff_y 原轨迹={item.recorded_y:.1f} → 重算={item.replay_y:.1f} px"
+                f" | 原轨迹松手 → 重算{key}（{item.replay_reason}）"
+            )
+        if not verbose and len(releases) > 8:
+            print(f"    另有 {len(releases) - 8} 条松手对照。使用全局 --verbose 展开。")
     skipped_data = [c for c in report.cases if not c.valid_frames or c.skipped_frames]
     if skipped_data:
         print("  [缺失或损坏样本数据]")

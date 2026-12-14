@@ -430,3 +430,68 @@ def test_fault_eval_cli_summarizes_whiffs_with_recent_details_by_default(tmp_pat
     assert "另有 2 条" in output
     assert cli.main(["--verbose", "fault-eval", str(tmp_path)]) == 0
     assert capsys.readouterr().out.count("-grapple_whiff") == 10
+
+
+@pytest.mark.parametrize("missing", [None, "tail", "both"])
+def test_fault_eval_release_difference_uses_original_frame_and_deduplicates(tmp_path, monkeypatch, missing):
+    from coinrush.bot import fault_eval
+    from coinrush.bot.policy import ActionDecision
+    from coinrush.bot.tracker import TrackedState
+    from coinrush.vision.detector import VisionDetector
+
+    frame = _blank_frame()
+    _draw_hud(frame)
+    original = VisionDetector().analyze(frame)
+    tracked = TrackedState(0.0, original, 600.0, 442.0, 0.0, False, ())
+    monkeypatch.setattr(fault_eval.VisionDetector, "analyze", lambda *_: original)
+    monkeypatch.setattr(fault_eval.PerceptionTracker, "update", lambda self, t, perc: replace(tracked, t=t))
+    monkeypatch.setattr(fault_eval.BotPolicy, "step", lambda *_: ActionDecision(True, "GRAPPLING", "grapple_hold"))
+
+    run = tmp_path / "run"
+    event = run / "events" / "00-rush_entry"
+    for clip, first in ((run, 0), (event, 2)):
+        frames = clip / "frames"
+        frames.mkdir(parents=True)
+        with (clip / "bot_trace.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["idx", "t", "eff_y", "reason", "space_down", "bot_state"])
+            for idx, source in enumerate(range(first, 9)):
+                held = source < 5
+                reason = "grapple_hold" if held else "grapple_release" if source == 5 else "hold_none"
+                writer.writerow([idx, f"{(source - first) * .03:.6f}", 283 if source == 5 else 420,
+                                 reason, int(held), "GRAPPLING" if held else "IDLE"])
+                if not (source == 5 and (missing == "both" or missing == "tail" and clip == run)):
+                    (frames / f"{idx:06d}.jpg").touch()
+    monkeypatch.setattr(fault_eval, "_read_bgr_image", lambda _: frame)
+    report = evaluate_fault_bank([run], BotConfig(), VisionConfig())
+    if missing == "both":
+        assert not report.release_comparisons
+    else:
+        comparison, = report.release_comparisons
+        assert comparison.idx == (3 if missing == "tail" else 5)
+        assert (comparison.recorded_y, comparison.replay_y) == (283, 442)
+        assert comparison.replay_reason == "grapple_hold"
+        assert comparison.replay_space_down
+
+
+@pytest.mark.parametrize(
+    ("hp", "rush_at", "missing", "status"),
+    [
+        ([.92, .92, .03, .34, .78, .81, .85, .89], 7, None, "rush_fill"),
+        ([.59, .59, .59, .49, .49, .49, .49, .49, .49], None, None, "sustained_drop"),
+        ([.92, .92, .03, .34, .78, .81, .85, .89], 7, 7, "insufficient"),
+    ],
+)
+def test_fault_eval_classifies_damage_with_original_hp_and_legacy_rush_fallback(hp, rush_at, missing, status):
+    from coinrush.bot.fault_eval import _ClipTrace, _ReplayFrame, _diagnose_damage
+
+    trace = _ClipTrace()
+    for idx, ratio in enumerate(hp):
+        trace.recorded[idx] = {"t": f"{idx * .031:.6f}", "hp_ratio": str(ratio)}
+        if idx != missing:
+            trace.replay[idx] = _ReplayFrame(None, "hold_none", False, ratio + .003, idx == rush_at, False)
+    after = .81 if rush_at else .49
+    result = _diagnose_damage("test", trace, {"hp_before": hp[0], "hp_after": after})
+    assert result.status == status
+    assert result.replay_hp == pytest.approx(after + .003)
+    assert result.rush_ms == (pytest.approx(62) if status == "rush_fill" else None)

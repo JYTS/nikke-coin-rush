@@ -406,6 +406,7 @@ class BotRunner:
 
                     now_t = time.perf_counter()
                     perc = self._detector.analyze(canvas)
+                    raw_player = perc.player
                     if self._hk.stop_event.is_set():
                         self._ctrl.release_all()
                         break
@@ -577,6 +578,7 @@ class BotRunner:
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
                             space_pressed=input_sent and actual_down, input_interrupted=frame_interruption is not None,
+                            raw_player=raw_player,
                         )
                         if frame_interruption is not None:
                             _interrupt_observation(frame_interruption)
@@ -585,7 +587,7 @@ class BotRunner:
 
                     elif perc.state == GameState.GAME_OVER_PENDING and run.active:
                         settlement_ready_t = None
-                        run.observe_game_over(canvas, ts, dec, grab_ms, actual_down)
+                        run.observe_game_over(canvas, ts, dec, grab_ms, actual_down, raw_player=raw_player)
                     elif perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
                         if not pending_settlement:
                             pending_settlement = True

@@ -36,7 +36,7 @@ from coinrush.vision.settlement import (
     parse_ocr_lines,
     read_settlement,
 )
-from coinrush.vision.types import FramePerception, GameState
+from coinrush.vision.types import FramePerception, GameState, PlayerState
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class TraceEntry:
     decision: ActionDecision
     space_down: bool
     grab_ms: float = 0.0
+    raw_player: PlayerState | None = None
 
 
 @dataclass
@@ -195,6 +196,13 @@ def _write_clip_bundle(
                 "next_cliff",
                 "obs_count",
                 "ch_count",
+                "is_rush",
+                "is_transition",
+                "vy",
+                "raw_y",
+                "player_detected",
+                "player_bbox",
+                "next_ch_dist",
             ]
         )
 
@@ -218,6 +226,9 @@ def _write_clip_bundle(
             prev_down = entry.space_down
 
             p = entry.perception
+            player = entry.raw_player if entry.raw_player is not None else p.player
+            bbox = player.bbox
+            next_ch = min((ch.dist_px for ch in entry.ts.valid_chandeliers if ch.dist_px >= 0), default=None)
             bw.writerow(
                 [
                     idx,
@@ -234,6 +245,13 @@ def _write_clip_bundle(
                     f"{p.next_cliff_dist_px:.1f}" if p.next_cliff_dist_px is not None else "",
                     len(p.obstacles),
                     len(entry.ts.valid_chandeliers),
+                    int(p.is_rush),
+                    int(p.is_transition),
+                    f"{entry.ts.vy_px_s:.1f}",
+                    f"{player.feet_y:.1f}" if player.feet_y is not None else "",
+                    int(player.detected),
+                    f"{bbox.x1} {bbox.y1} {bbox.x2} {bbox.y2}" if bbox is not None else "",
+                    f"{next_ch:.1f}" if next_ch is not None else "",
                 ]
             )
 
@@ -745,7 +763,15 @@ def summarize_runs(
             observations = observations[:first_n]
         extras["unfinished_pickup_observations"] = observations
     if not rows:
-        return {"count": 0, "records": [], **extras}
+        return {
+            "count": 0,
+            "records": [],
+            "observed_starts_count": 0,
+            "no_damage_hp_drained_count": 0,
+            "no_damage_hp_drained_rate": None,
+            "no_damage_evidence_insufficient_count": 0,
+            **extras,
+        }
 
     records = []
     for row, meta in rows:
@@ -770,10 +796,18 @@ def summarize_runs(
     whiffs = [r["grapple_whiffs"] for r in complete if r["grapple_whiffs"] is not None]
     rush = [r["rush_entries"] for r in complete if r["rush_entries"] is not None]
     zero_hits = damage_hits.count(0)
+    observed = [r for r in complete if r["completion"]["status"] == "observed"]
+    verified = [
+        r for r in observed if r["death_cause"] in _KNOWN_CAUSES and r["damage_hits"] is not None
+    ]
+    no_damage_hp_drained = sum(r["death_cause"] == "hp_drained" and r["damage_hits"] == 0 for r in verified)
     return {
         "count": len(records),
         "complete_count": len(complete),
-        "observed_starts_count": sum(r["completion"]["status"] == "observed" for r in complete),
+        "observed_starts_count": len(observed),
+        "no_damage_hp_drained_count": no_damage_hp_drained,
+        "no_damage_hp_drained_rate": no_damage_hp_drained / len(observed) if observed else None,
+        "no_damage_evidence_insufficient_count": len(observed) - len(verified),
         "score_review_count": sum(r["selected"]["confidence"] != "consistent" for r in records),
         "short_count": sum("short_run" in r["completion"]["review_reasons"] for r in records),
         "takeover_count": sum("suspected_midrun_takeover" in r["completion"]["review_reasons"] for r in records),
