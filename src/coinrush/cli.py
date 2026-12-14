@@ -816,7 +816,8 @@ def cmd_fault_eval(
     )
     print(
         f"  历史空钩事件={len(report.whiff_comparisons)}（录制标记） | "
-        f"仅有跑局空钩计数={report.whiffs_without_event}"
+        f"仅有跑局空钩计数={report.whiffs_without_event} | "
+        f"有拉升证据的疑似误报={sum(item.pull is not None for item in report.whiff_comparisons)}"
     )
     counts = Counter(item.status for item in report.whiff_comparisons)
     print(
@@ -825,7 +826,7 @@ def cmd_fault_eval(
     )
     if report.whiff_comparisons:
         comparisons = sorted(report.whiff_comparisons, key=lambda item: item.event_id)
-        print("  [空钩出爪时机对照] 固定画面回放仅验证出爪决策时机。")
+        print("  [空钩出爪时机对照] 回放比较决策时机。空钩事件保留录制标记，长崖通行需另行核对。")
         for comparison in comparisons if verbose else comparisons[-8:]:
             timing = {
                 "same_frame": "同帧复现出爪",
@@ -840,7 +841,12 @@ def cmd_fault_eval(
             positions = f" | {source}原帧={comparison.recorded_idx}" if source else ""
             if comparison.replay_idx is not None:
                 positions += f" | 重算帧={comparison.replay_idx}"
-            print(f"    - {comparison.event_id}{positions} | {timing}")
+            pull = comparison.pull
+            pull_note = (
+                f" | 疑似误报：同次持爪接近吊灯后，事件帧 {pull.event_idx}–{pull.rise_idx} 拉升 {pull.lift_px:.0f} px"
+                if pull is not None else ""
+            )
+            print(f"    - {comparison.event_id}{positions} | {timing}{pull_note}")
         if not verbose and len(comparisons) > 8:
             print(f"    另有 {len(comparisons) - 8} 条。使用全局 --verbose 展开。")
     damage_counts = Counter(item.status for item in report.damage_comparisons)

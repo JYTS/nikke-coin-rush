@@ -411,19 +411,24 @@ def test_fault_eval_counts_metadata_without_clip_and_whiffs_without_event(tmp_pa
 
 
 def test_fault_eval_cli_summarizes_whiffs_with_recent_details_by_default(tmp_path, monkeypatch, capsys) -> None:
-    from coinrush.bot.fault_eval import FaultCaseResult, FaultEvalReport, WhiffComparison
+    from coinrush.bot.fault_eval import FaultCaseResult, FaultEvalReport, WhiffComparison, WhiffPullEvidence
 
     report = FaultEvalReport(
         runs_scanned=1,
         cases=[FaultCaseResult("tail", "death_tail", 1)],
         whiff_comparisons=[
-            WhiffComparison(f"run/{idx:02d}-grapple_whiff", "not_replayed") for idx in reversed(range(10))
+            WhiffComparison(
+                f"run/{idx:02d}-grapple_whiff", "not_replayed", pull=WhiffPullEvidence(8, 11, 63.0) if idx == 9 else None,
+            )
+            for idx in reversed(range(10))
         ],
     )
     monkeypatch.setattr(cli, "evaluate_fault_bank", lambda *args, **kwargs: report)
     assert cli.main(["fault-eval", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert "窗口内未复现=10" in output
+    assert "有拉升证据的疑似误报=1" in output
+    assert "事件帧 8–11 拉升 63 px" in output
     assert output.count("-grapple_whiff") == 8
     assert "run/00-grapple_whiff" not in output
     assert "run/09-grapple_whiff" in output
@@ -495,3 +500,75 @@ def test_fault_eval_classifies_damage_with_original_hp_and_legacy_rush_fallback(
     assert result.status == status
     assert result.replay_hp == pytest.approx(after + .003)
     assert result.rush_ms == (pytest.approx(62) if status == "rush_fill" else None)
+
+
+@pytest.mark.parametrize(
+    ("hp", "rush_at", "changed_row", "status"),
+    [
+        ([.45, .45, .45, .02, .32, .78, .82, .86], 7, {}, "rush_fill"),
+        ([.45, .45, .45, .02, .32, .78, .82, .86], None, {}, "insufficient"),
+        ([.45, .45, .45, .02, .32, .78, .82, .86], 7, {"t": ".201"}, "insufficient"),
+        ([.45, .45, .45, .02, .32, .78, .82, .86], 7, {"hp_ratio": ""}, "insufficient"),
+        ([.45, .45, .45, .02, .32, .78, .82, .86], 7, {"is_transition": "1"}, "insufficient"),
+        ([.45, .45, .45, .02, .32, .78, .82, .86], 7, {"game_state": "settlement"}, "insufficient"),
+        ([.45, .45, .45, .34, .32, .31, .28, .24, .22], None, {}, "sustained_drop"),
+    ],
+    ids=["fill", "no-recorded-rush", "gap", "missing-hp", "transition", "settlement", "continued-drop"],
+)
+def test_fault_eval_uses_contiguous_recorded_low_hp_evidence(hp, rush_at, changed_row, status):
+    from coinrush.bot.fault_eval import _ClipTrace, _ReplayFrame, _diagnose_damage
+
+    trace = _ClipTrace()
+    for idx, ratio in enumerate(hp):
+        trace.recorded[idx] = {
+            "t": f"{idx * .033:.6f}", "hp_ratio": str(ratio), "is_rush": str(int(idx == rush_at)),
+            "is_transition": "0", "game_state": "playing",
+        }
+        trace.replay[idx] = _ReplayFrame(None, "hold_none", False, ratio, idx == 7, False)
+    trace.recorded[5].update(changed_row)
+    result = _diagnose_damage("test", trace, {"hp_before": .45, "hp_after": .32})
+    assert result.idx == 4
+    assert result.status == status
+    assert result.rush_ms == (pytest.approx(99) if status == "rush_fill" else None)
+
+
+@pytest.mark.parametrize(
+    ("idx", "change", "suspected"),
+    [
+        (0, {}, True),
+        (8, {"player_detected": "0", "raw_y": ""}, False),
+        (8, {"raw_y": "280.0"}, False),
+        (9, {"raw_y": "529.0", "eff_y": "529.0"}, False),
+        (10, {"bot_state": "IDLE", "space_down": "0", "reason": "grapple_release"}, False),
+        (11, {"t": ".504"}, False),
+        (7, {"next_ch_dist": "95.0"}, False),
+        (10, {"next_ch_dist": "180.0"}, False),
+        (8, {"has_ground": "1"}, False),
+    ],
+    ids=[
+        "continuous-pull", "player-missing", "filtered-outlier", "downward-step", "released", "capture-gap",
+        "distant-light", "another-target", "ground-under-player",
+    ],
+)
+def test_fault_eval_marks_whiff_only_with_observed_pull(idx, change, suspected):
+    from coinrush.bot.fault_eval import _ClipTrace, _diagnose_whiff
+
+    trace = _ClipTrace()
+    for i in range(12):
+        y = [340, 345, 381, 409, 476, 504, 532, 524, 526, 516, 478, 463][i]
+        distance = [None, 265, 248, 223, 196, 148, 95, 71, 22, None, None, None][i]
+        trace.recorded[i] = {
+            "t": f"{i * .037:.6f}", "game_state": "playing", "is_rush": "0", "is_transition": "0",
+            "raw_y": str(y), "eff_y": str(y), "player_detected": "1", "grounded": "0", "has_ground": "0",
+            "next_cliff": "0", "ch_count": "1", "next_ch_dist": str(distance) if distance is not None else "",
+            "bot_state": "GRAPPLING" if i else "IDLE", "space_down": "1" if i else "0",
+            "reason": "grapple_chandelier" if i == 1 else "grapple_hold" if i else "hold_none",
+        }
+    trace.recorded[idx].update(change)
+    result = _diagnose_whiff("test", trace, {"hold_s": .259, "feet_y": 526}, None)
+    assert result.status == "insufficient"  # Raw evidence and replay timing are independent.
+    assert result.recorded_idx == 1
+    if suspected:
+        assert (result.pull.event_idx, result.pull.rise_idx, result.pull.lift_px) == (8, 11, 63.0)
+    else:
+        assert result.pull is None
