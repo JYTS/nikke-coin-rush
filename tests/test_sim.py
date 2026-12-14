@@ -88,7 +88,7 @@ def test_sim_world_end_reason_at_time_limit(
 
 
 def test_sim_report_preserves_historical_survival_and_prefers_longer_runs() -> None:
-    def report(*outcomes: tuple[str, float]) -> SimSuiteReport:
+    def report(*outcomes: tuple[str, float, int]) -> SimSuiteReport:
         results = [
             EpisodeResult(
                 seed=seed,
@@ -96,30 +96,39 @@ def test_sim_report_preserves_historical_survival_and_prefers_longer_runs() -> N
                 duration_s=duration,
                 death_cause=cause,
                 hp_ratio=0.0 if cause == "hp_drained" else 0.5,
-                damage_hits=0,
+                damage_hits=damage_hits,
                 grapple_whiffs=0,
                 jumps=0,
                 grapples=0,
                 coins=0,
             )
-            for seed, (cause, duration) in enumerate(outcomes)
+            for seed, (cause, duration, damage_hits) in enumerate(outcomes)
         ]
         return _aggregate_results(results, sim_fps=40.0, noisy=False)
 
-    timeout = ("time_limit", 135.0)
-    late_drain = ("hp_drained", 130.0)
-    early_drain = ("hp_drained", 50.0)
-    cliff = ("fell_in_cliff", 120.0)
-    lethal_hit = ("hit_laser_hp_zero", 100.0)
-    mixed = report(timeout, late_drain, cliff, lethal_hit)
-    assert mixed.hp_drained_count == 1
+    timeout = ("time_limit", 135.0, 0)
+    late_drain = ("hp_drained", 130.0, 0)
+    early_drain = ("hp_drained", 50.0, 1)
+    cliff = ("fell_in_cliff", 120.0, 0)
+    lethal_hit = ("hit_laser_hp_zero", 100.0, 1)
+    mixed = report(timeout, late_drain, early_drain, cliff, lethal_hit)
+    assert mixed.hp_drained_count == 2
     assert mixed.time_limit_count == 1
     assert mixed.cliff_death_count == 1
     assert mixed.lethal_hit_count == 1
-    assert mixed.hp_drained_rate == mixed.time_limit_rate == 0.25
-    assert mixed.survival_count == 2
-    assert mixed.survival_rate == 0.5
-    assert report().survival_rate == report().time_limit_rate == 0.0
+    assert mixed.hp_drained_rate == 2 / 5
+    assert mixed.time_limit_rate == 1 / 5
+    assert mixed.survival_count == 3
+    assert mixed.survival_rate == 3 / 5
+    assert mixed.no_damage_hp_drained_count == 1
+    assert mixed.no_damage_hp_drained_rate == 1 / 5
+    assert mixed.no_damage_time_limit_count == 1
+    assert report(("time_limit", 135.0, 1)).no_damage_time_limit_count == 0
+
+    empty = report()
+    assert empty.survival_rate == empty.time_limit_rate == 0.0
+    assert empty.no_damage_hp_drained_count == empty.no_damage_time_limit_count == 0
+    assert empty.no_damage_hp_drained_rate == 0.0
     assert score_report(report(timeout, timeout)) > score_report(report(late_drain, late_drain))
     assert score_report(report(timeout, late_drain)) > score_report(report(timeout, early_drain))
     assert score_report(report(timeout, cliff)) > score_report(report(timeout, early_drain))
@@ -411,7 +420,10 @@ def test_sim_runner_rng_isolation_suite_tuner_and_cli(
     assert cli.main(["sim-tune", "--fps", "inf"]) == 2
     assert cli.main(["sim-eval", "--episodes", "2", "--seed", "0", "--fps", "40", "--noisy", "--no-jitter"]) == 0
     eval_output = capsys.readouterr().out
-    for label in ("自然耗血=", "超时=", "坠崖=", "致命碰撞=", "生存（历史口径）=", "均时长=", "终局分布"):
+    for label in (
+        "自然耗血=", "超时=", "坠崖=", "致命碰撞=", "生存（历史口径）=", "均时长=", "终局分布",
+        "整局无伤达标=", "无伤到时限=",
+    ):
         assert label in eval_output
     assert (
         cli.main(

@@ -745,7 +745,15 @@ def summarize_runs(
             observations = observations[:first_n]
         extras["unfinished_pickup_observations"] = observations
     if not rows:
-        return {"count": 0, "records": [], **extras}
+        return {
+            "count": 0,
+            "records": [],
+            "observed_starts_count": 0,
+            "no_damage_hp_drained_count": 0,
+            "no_damage_hp_drained_rate": None,
+            "no_damage_evidence_insufficient_count": 0,
+            **extras,
+        }
 
     records = []
     for row, meta in rows:
@@ -770,10 +778,18 @@ def summarize_runs(
     whiffs = [r["grapple_whiffs"] for r in complete if r["grapple_whiffs"] is not None]
     rush = [r["rush_entries"] for r in complete if r["rush_entries"] is not None]
     zero_hits = damage_hits.count(0)
+    observed = [r for r in complete if r["completion"]["status"] == "observed"]
+    verified = [
+        r for r in observed if r["death_cause"] in _KNOWN_CAUSES and r["damage_hits"] is not None
+    ]
+    no_damage_hp_drained = sum(r["death_cause"] == "hp_drained" and r["damage_hits"] == 0 for r in verified)
     return {
         "count": len(records),
         "complete_count": len(complete),
-        "observed_starts_count": sum(r["completion"]["status"] == "observed" for r in complete),
+        "observed_starts_count": len(observed),
+        "no_damage_hp_drained_count": no_damage_hp_drained,
+        "no_damage_hp_drained_rate": no_damage_hp_drained / len(observed) if observed else None,
+        "no_damage_evidence_insufficient_count": len(observed) - len(verified),
         "score_review_count": sum(r["selected"]["confidence"] != "consistent" for r in records),
         "short_count": sum("short_run" in r["completion"]["review_reasons"] for r in records),
         "takeover_count": sum("suspected_midrun_takeover" in r["completion"]["review_reasons"] for r in records),

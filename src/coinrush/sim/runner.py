@@ -45,6 +45,12 @@ class SimSuiteReport:
     avg_damage_hits: float
     avg_grapple_whiffs: float
     death_causes: dict[str, int]
+    no_damage_hp_drained_count: int = 0
+    no_damage_time_limit_count: int = 0
+
+    @property
+    def no_damage_hp_drained_rate(self) -> float:
+        return self.no_damage_hp_drained_count / max(1, self.episodes)
 
     @property
     def time_limit_count(self) -> int:
@@ -164,12 +170,17 @@ def _aggregate_results(
     n = max(1, len(results))
     causes: dict[str, int] = {}
     hp_drained = 0
+    no_damage_hp_drained = 0
+    no_damage_time_limit = 0
     cliff_deaths = 0
     lethal_hits = 0
     for r in results:
         causes[r.death_cause] = causes.get(r.death_cause, 0) + 1
         if r.death_cause == "hp_drained":
             hp_drained += 1
+            no_damage_hp_drained += r.damage_hits == 0
+        elif r.death_cause == "time_limit":
+            no_damage_time_limit += r.damage_hits == 0
         elif r.death_cause in ("fell_in_cliff", "fell_in_cliff_after_grapple"):
             cliff_deaths += 1
         elif r.death_cause in ("hit_laser_hp_zero", "hit_table_hp_zero"):
@@ -192,6 +203,8 @@ def _aggregate_results(
         avg_damage_hits=sum(r.damage_hits for r in results) / n,
         avg_grapple_whiffs=sum(r.grapple_whiffs for r in results) / n,
         death_causes=causes,
+        no_damage_hp_drained_count=no_damage_hp_drained,
+        no_damage_time_limit_count=no_damage_time_limit,
     )
 
 
