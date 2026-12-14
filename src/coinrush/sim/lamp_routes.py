@@ -12,13 +12,26 @@ from typing import Sequence
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import ActionDecision, BotPolicy, _ray_intercepts_chandelier
 from coinrush.bot.tracker import PerceptionTracker, TrackedState, predict_ballistic_y
-from coinrush.sim.physics import NoiseProfile, SimChandelier, SimCliff, SimObstacle, SimWorld, WorldConfig
+from coinrush.sim.physics import (
+    NoiseProfile,
+    SimChandelier,
+    SimCliff,
+    SimObstacle,
+    SimWorld,
+    SwingReleaseCurve,
+    WorldConfig,
+)
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import Chandelier, GameState
 
 ROUTES = ("baseline", "early_release", "reserve_far")
 DEFAULT_SEEDS = (1200, 1201, 1202, 2401, 2402)
 LAUNCH_SPEEDS = (520, 735, 810)
+HEIGHT_STUDY_EXTRA_LAUNCH = 905
+_HEIGHT_ROUTES = ("baseline", "early_release", "double_release")
+_RELEASE_TRAVEL_CUTS_PX = (105, 180)
+_RELEASE_HEIGHTS = ((3500, 235), (4400, 225))  # Gravity and body-center apex.
+_CENTER_TO_FEET_PX = 27.5
 _VISION = VisionConfig()
 _CLIFF_START_X = 700
 _LAMP_HALF_WIDTH = 73
@@ -48,6 +61,7 @@ CASES = (
     RouteCase("wide-39", 105, (0, 531, 1030), 39, 850, 32, 105),
     RouteCase("b-laser", 107, (0, 436, 884), 35, 800, 24, 95, SimObstacle("laser", 1370, 1420, 375, 390)),
 )
+LONG_CASE = RouteCase("long-5", 80, (0, 449, 913, 1368, 1825), 41, 865, 24, 105)
 
 
 @dataclass(frozen=True)
@@ -71,6 +85,10 @@ def _open_cliff(ts: TrackedState) -> bool:
         and not (p.is_transition or p.is_rush or ts.grounded or p.has_ground_under_player or p.obstacles)
         and any(cl.x1 <= x < cl.x2 == ts.obstacle_right_limit_x for cl in p.cliffs)
     )
+
+
+def _visible_handoff(ts: TrackedState, min_dist_px: float) -> bool:
+    return _open_cliff(ts) and any(lamp.dist_px >= min_dist_px for lamp in ts.valid_chandeliers)
 
 
 def _far_hypotheses(ts: TrackedState, near: Chandelier, far: Chandelier) -> tuple[Chandelier, ...]:
@@ -215,10 +233,14 @@ class _RoutePolicy:
         travel = self._cfg.grapple_travel_px
         if (
             self._route == "early_release" and self._attempts == 1 and self._release_t is None
-            and _open_cliff(ts)
-            and any(lamp.dist_px >= self._cfg.grapple_min_dist_px for lamp in ts.valid_chandeliers)
+            and _visible_handoff(ts, self._cfg.grapple_min_dist_px)
         ):
             self._cfg.grapple_travel_px = max(1.0, travel - 3 * dt * ts.vx_px_s)
+        if (
+            self._route == "double_release" and 1 <= self._attempts <= len(_RELEASE_TRAVEL_CUTS_PX)
+            and _visible_handoff(ts, self._cfg.grapple_min_dist_px)
+        ):
+            self._cfg.grapple_travel_px = max(1.0, travel - _RELEASE_TRAVEL_CUTS_PX[self._attempts - 1])
         if self._route == "reserve_far" and self._attempts == 1:
             player = ts.perception.player
             if player.detected and player.bbox is not None and _open_cliff(ts):
@@ -250,6 +272,12 @@ class _RoutePolicy:
 def simulate(case: RouteCase, launch_speed: int, seed: int, route: str) -> RouteResult:
     if route not in ROUTES:
         raise ValueError(f"unknown route: {route}")
+    return _simulate(case, launch_speed, seed, route)
+
+
+def _simulate(
+    case: RouteCase, launch_speed: int | None, seed: int, route: str, release_curve: SwingReleaseCurve | None = None,
+) -> RouteResult:
     centers = tuple(_CLIFF_START_X + case.first_lead_px + offset for offset in case.offsets_px)
     cliff_end = centers[-1] + _LANDING_GAP
     noise_seeds = random.Random(seed + 1_000_000)
@@ -265,7 +293,8 @@ def simulate(case: RouteCase, launch_speed: int, seed: int, route: str) -> Route
         world_cfg=WorldConfig(
             sim_fps=case.fps, start_vx_px_s=case.speed_px_s, max_vx_px_s=case.speed_px_s,
             grapple_lag_s=case.lag_ms / 1000, swing_detach_rel_x=-case.detach_dist_px,
-            swing_launch_vy_px_s=-launch_speed, max_episode_s=_MAX_EPISODE_S,
+            swing_launch_vy_px_s=-launch_speed if launch_speed is not None else WorldConfig.swing_launch_vy_px_s,
+            max_episode_s=_MAX_EPISODE_S, swing_release_curve=release_curve,
         ),
         vision_cfg=_VISION,
         noise_cfg=_NOISE,
@@ -372,11 +401,117 @@ def compare(cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Seq
     }
 
 
-def show_comparison(case_name: str | None, seeds: Sequence[int] | None, launch: int | None, as_json: bool) -> int:
-    cases = CASES if case_name is None else tuple(case for case in CASES if case.name == case_name)
-    report = compare(cases, DEFAULT_SEEDS if seeds is None else seeds, LAUNCH_SPEEDS if launch is None else (launch,))
+def compare_height_study(
+    cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Sequence[int] = LAUNCH_SPEEDS,
+) -> dict:
+    cases = tuple(dict.fromkeys(cases))
+    seeds = tuple(dict.fromkeys(seeds))
+    models = [
+        {"name": f"fixed-{speed}", "kind": "fixed", "launch_speed_px_s": speed, "gravity_px_s2": WorldConfig.gravity_px_s2,
+         "manual_launch_factor": 0.85}
+        for speed in dict.fromkeys(launch_speeds)
+    ] + [
+        {"name": f"height-{gravity}-{apex}", "kind": "height", "gravity_px_s2": gravity,
+         "apex_center_y_px": apex, "apex_feet_y_px": apex + _CENTER_TO_FEET_PX}
+        for gravity, apex in _RELEASE_HEIGHTS
+    ]
+    groups = []
+    for model in models:
+        fixed_speed = model.get("launch_speed_px_s")
+        curve = (
+            SwingReleaseCurve(model["gravity_px_s2"], model["apex_feet_y_px"])
+            if fixed_speed is None else None
+        )
+        for case in cases:
+            pairs = [
+                (seed, {route: _simulate(case, fixed_speed, seed, route, curve) for route in _HEIGHT_ROUTES})
+                for seed in seeds
+            ]
+            baseline = {seed for seed, results in pairs if results["baseline"].outcome == "landed"}
+            counts = {}
+            for route in _HEIGHT_ROUTES:
+                landed = {seed for seed, results in pairs if results[route].outcome == "landed"}
+                counts[route] = {
+                    "landed": len(landed),
+                    "uninjured_landed": sum(not results[route].damage_hits for seed, results in pairs if seed in landed),
+                    "rescued_seeds": sorted(landed - baseline),
+                    "new_failure_seeds": sorted(baseline - landed),
+                }
+            groups.append({
+                "case": case.name,
+                "model": model["name"],
+                "routes": counts,
+                "results": [
+                    {
+                        "seed": seed,
+                        "routes": {
+                            route: {
+                                "outcome": result.outcome,
+                                "damage_hits": result.damage_hits,
+                                "grapple_frames": result.grapple_frames,
+                                "caught_lamps": result.caught_lamps,
+                                "first_release_frame": result.first_release_frame,
+                            }
+                            for route, result in results.items()
+                        },
+                    }
+                    for seed, results in pairs
+                ],
+            })
+    return {
+        "schema_version": 1,
+        "experiment": "height-study",
+        "case_seed_pairs": len(cases) * len(seeds),
+        "cliff_start_x": _CLIFF_START_X,
+        "lamp_width_px": 2 * _LAMP_HALF_WIDTH,
+        "landing_gap_px": _LANDING_GAP,
+        "max_episode_s": _MAX_EPISODE_S,
+        "noise": asdict(_NOISE),
+        "models": models,
+        "cases": [asdict(case) for case in cases],
+        "seeds": seeds,
+        "double_release_travel_cuts_px": _RELEASE_TRAVEL_CUTS_PX,
+        "groups": groups,
+    }
+
+
+def _show_height_study(report: dict) -> None:
+    print(f'松爪高度实验（{report["case_seed_pairs"]} 个场景／种子组合，各物理假设重复使用）')
+    print("各路线报告落地／无伤落地，以及相对同组基线的救回和新增失败种子。")
+    for model in report["models"]:
+        name = model["name"]
+        gravity = model["gravity_px_s2"]
+        if model["kind"] == "fixed":
+            print(
+                f'{name} 固定上抛 {model["launch_speed_px_s"]} px/s，'
+                f'主动松爪乘 {model["manual_launch_factor"]}，重力 {gravity} px/s^2'
+            )
+        else:
+            print(f'{name} 高度相关上抛，中心目标顶点 y={model["apex_center_y_px"]} px，重力 {gravity} px/s^2')
+        for group in report["groups"]:
+            if group["model"] != name:
+                continue
+            print(f'  {group["case"]}')
+            for route, row in group["routes"].items():
+                print(
+                    f'    {route:14} {row["landed"]}/{row["uninjured_landed"]}  '
+                    f'救回 {row["rescued_seeds"]}  新增失败 {row["new_failure_seeds"]}'
+                )
+
+
+def show_comparison(
+    case_name: str | None, seeds: Sequence[int] | None, launch: int | None, as_json: bool, *, height_study: bool = False,
+) -> int:
+    available_cases = (*CASES, LONG_CASE) if height_study else CASES
+    cases = CASES if case_name is None else tuple(case for case in available_cases if case.name == case_name)
+    seeds = DEFAULT_SEEDS if seeds is None else seeds
+    launch_speeds = LAUNCH_SPEEDS if launch is None else (launch,)
+    report = compare_height_study(cases, seeds, launch_speeds) if height_study else compare(cases, seeds, launch_speeds)
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    if height_study:
+        _show_height_study(report)
         return 0
     print("吊灯离线配对（落地／无伤落地，空钩／其余未接灯，受伤局／受伤次数）")
     for group in report["groups"]:
