@@ -2,16 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-
 from coinrush.vision.types import FramePerception, GameState
-
-_BEIJING = timezone(timedelta(hours=8))
-
-
-def _beijing_now() -> datetime:
-    return datetime.now(_BEIJING)
-
 
 COUNTDOWN_MAX_GAP_S = 0.25
 
@@ -36,7 +27,6 @@ class AutoStartBatch:
     def __init__(self, max_runs: int, t: float) -> None:
         if max_runs not in (1, 2):
             raise ValueError("auto-start requires one or two rounds")
-        self.cutoff = _beijing_now().replace(hour=4, minute=0, second=0, microsecond=0)
         self.max_runs = max_runs
         self.completed_runs = 0
         self.playing = False
@@ -51,13 +41,8 @@ class AutoStartBatch:
         self._finished: str | None = None
 
     def stop_reason(self, t: float) -> str | None:
-        remaining = (self.cutoff - _beijing_now()).total_seconds()
-        if remaining <= 0:
-            return "已到北京时间 04:00"
         if self._finished is not None:
             return self._finished
-        if self._round_until is None and remaining < self.ROUND_S:
-            return "距北京时间 04:00 不足 5 分钟"
         if self._round_until is not None and t >= self._round_until:
             return "本局从点击起已达 5 分钟上限"
         if self._wait_until is not None and t >= self._wait_until:
