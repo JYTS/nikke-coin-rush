@@ -635,6 +635,42 @@ def _print_pickup_report(summary: dict) -> None:
         _print_pickup_evidence(label, observation["pickup_evidence"])
 
 
+def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: bool = False) -> None:
+    terminal = " | 终局疑似坠崖" if suspected_fall else ""
+    if evidence is None:
+        print(f"  吊灯 {run_id} | 遭遇未知（无有效记录）{terminal}")
+        return
+    encounters = evidence["encounters"]
+    print(f"  吊灯 {run_id} | 记录 {len(encounters)} 次遭遇{terminal}")
+    for kind, label in (("cliff", "断崖"), ("laser", "激光")):
+        entries = [entry for entry in encounters if entry["kind"] == kind]
+        if not entries:
+            continue
+        predicted = [entry for entry in entries if entry.get("prediction") == "multi"]
+        matched = sum(entry.get("observed") == "multi" for entry in predicted)
+        single = sum(entry.get("observed") == "single" for entry in predicted)
+        crossed = sum(entry.get("outcome") == "crossed" for entry in entries)
+        interrupted = sum(entry.get("outcome") == "interrupted" for entry in entries)
+        unknown = len(entries) - crossed - interrupted
+        print(
+            f"    {label} {len(entries)} 次 | 多灯预测 {len(predicted)}（核对多灯 {matched}，"
+            f"观测单灯 {single}，未核实 {len(predicted) - matched - single}）"
+            f"，预测未知 {len(entries) - len(predicted)} | "
+            f"确认通过 {crossed}，未确认 {interrupted + unknown}（中断 {interrupted}）"
+        )
+
+
+def _print_lamp_report(summary: dict) -> None:
+    for record in summary["records"]:
+        _print_lamp_evidence(
+            record["run_dir"] or record["timestamp"], record["lamp_evidence"],
+            suspected_fall=record["death_cause"] in ("fell_in_cliff", "fell_in_cliff_after_grapple"),
+        )
+    for observation in summary["unfinished_lamp_observations"]:
+        label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
+        _print_lamp_evidence(label, observation["lamp_evidence"])
+
+
 def cmd_run_report(
     cfg: AppConfig,
     last_n: int | None = None,
@@ -646,6 +682,7 @@ def cmd_run_report(
     show_review: bool = False,
     show_timing: bool = False,
     show_pickups: bool = False,
+    show_lamps: bool = False,
 ) -> int:
     """Print run quality, score statistics, and optional timing and review details."""
     for option, count in (("--last", last_n), ("--first", first_n)):
@@ -654,7 +691,8 @@ def cmd_run_report(
             return 2
     root = recordings_dir if recordings_dir is not None else Path(cfg.recording.dir)
     summary = summarize_runs(
-        root, last_n=last_n, first_n=first_n, recheck_ocr=recheck_ocr, include_pickups=show_pickups,
+        root, last_n=last_n, first_n=first_n, recheck_ocr=recheck_ocr,
+        include_pickups=show_pickups, include_lamps=show_lamps,
     )
     if json_output:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -675,6 +713,8 @@ def cmd_run_report(
         print(no_damage_line)
         if show_pickups:
             _print_pickup_report(summary)
+        if show_lamps:
+            _print_lamp_report(summary)
         return 0
 
     scope = "最近" if last_n else "最早" if first_n else "全部"
@@ -741,6 +781,8 @@ def cmd_run_report(
             print(f"    P50/P95 | {' | '.join(metrics)}")
     if show_pickups:
         _print_pickup_report(summary)
+    if show_lamps:
+        _print_lamp_report(summary)
     if show_review:
         for record in summary["records"]:
             selected = record["selected"]
@@ -949,6 +991,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
+    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯遭遇、预测核对与通过证据")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
@@ -1024,7 +1067,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         return cmd_run_report(
             cfg, args.last, first_n=args.first, recordings_dir=args.recordings_dir,
             recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
-            show_timing=args.timing, show_pickups=args.pickups,
+            show_timing=args.timing, show_pickups=args.pickups, show_lamps=args.lamps,
         )
     if args.command == "fault-eval":
         return cmd_fault_eval(

@@ -339,7 +339,11 @@ def _write_meta(path: Path, meta: dict) -> None:
 
 
 def save_pickup_observation(out_root: Path, reason: str, evidence: dict) -> None:
-    """Persist an abandoned observation without adding a row to the score report."""
+    save_run_observation(out_root, reason, {"pickup_evidence": evidence})
+
+
+def save_run_observation(out_root: Path, reason: str, stats: dict) -> None:
+    """Persist observations from an unfinished run without indexing it as settled."""
     directory = out_root / "run-observations"
     directory.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
@@ -349,7 +353,7 @@ def save_pickup_observation(out_root: Path, reason: str, evidence: dict) -> None
         _write_meta(pending, {
             "timestamp": now.isoformat(),
             "ended_by": reason,
-            "run_stats": {"pickup_evidence": evidence},
+            "run_stats": stats,
         })
         pending.replace(path)
     finally:
@@ -592,8 +596,21 @@ def _pickup_evidence(meta: dict, stats: dict) -> dict:
     }
 
 
+def _lamp_evidence(stats: dict) -> dict | None:
+    evidence = stats.get("lamp_evidence")
+    if not isinstance(evidence, dict) or evidence.get("schema_version") != 1:
+        return None
+    encounters = evidence.get("encounters")
+    if not isinstance(encounters, list) or any(
+        not isinstance(entry, dict) or entry.get("kind") not in ("cliff", "laser") for entry in encounters
+    ):
+        return None
+    return evidence
+
+
 def _review_row(
-    out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None, *, include_pickups: bool = False,
+    out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None,
+    *, include_pickups: bool = False, include_lamps: bool = False,
 ) -> dict:
     directory = (row.get("run_dir") or "").strip()
     timestamp = (row.get("timestamp") or "").strip()
@@ -698,6 +715,7 @@ def _review_row(
         "rush_entries": _opt_int(stats.get("rush_entries")),
         "frame_timing": frame_timing,
         **({"pickup_evidence": _pickup_evidence(meta, stats)} if include_pickups else {}),
+        **({"lamp_evidence": _lamp_evidence(stats)} if include_lamps else {}),
     }
 
 
@@ -720,6 +738,7 @@ def summarize_runs(
     first_n: int | None = None,
     recheck_ocr: bool = False,
     include_pickups: bool = False,
+    include_lamps: bool = False,
     cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     """Read recorded runs and calculate metrics from the relevant eligible cohorts."""
@@ -747,21 +766,24 @@ def summarize_runs(
     if first_n is not None:
         rows = rows[:first_n]
     extras = {}
-    if include_pickups:
-        observations = []
+    if include_pickups or include_lamps:
+        unfinished = {"pickup": [], "lamp": []}
         for path in sorted((out_root / "run-observations").glob("*.json")):
             meta = _read_meta(path)
             stats = meta.get("run_stats")
-            if isinstance(stats, dict) and isinstance(stats.get("pickup_evidence"), dict):
-                observations.append({
-                    "timestamp": meta.get("timestamp"), "ended_by": meta.get("ended_by"),
-                    "pickup_evidence": stats["pickup_evidence"],
-                })
-        if last_n is not None and last_n > 0:
-            observations = observations[-last_n:]
-        if first_n is not None:
-            observations = observations[:first_n]
-        extras["unfinished_pickup_observations"] = observations
+            if not isinstance(stats, dict):
+                continue
+            info = {"timestamp": meta.get("timestamp"), "ended_by": meta.get("ended_by")}
+            if include_pickups and isinstance(stats.get("pickup_evidence"), dict):
+                unfinished["pickup"].append({**info, "pickup_evidence": stats["pickup_evidence"]})
+            if include_lamps and (evidence := _lamp_evidence(stats)) is not None:
+                unfinished["lamp"].append({**info, "lamp_evidence": evidence})
+        for kind, enabled in (("pickup", include_pickups), ("lamp", include_lamps)):
+            if enabled:
+                observations = unfinished[kind]
+                if last_n is not None and last_n > 0:
+                    observations = observations[-last_n:]
+                extras[f"unfinished_{kind}_observations"] = observations[:first_n]
     if not rows:
         return {
             "count": 0,
@@ -777,7 +799,10 @@ def summarize_runs(
     for row, meta in rows:
         if cancelled is not None and cancelled():
             raise CancelledError()
-        records.append(_review_row(out_root, row, recheck_ocr, meta, include_pickups=include_pickups))
+        record = _review_row(
+            out_root, row, recheck_ocr, meta, include_pickups=include_pickups, include_lamps=include_lamps,
+        )
+        records.append(record)
     complete = [r for r in records if r["completion"]["status"] in ("observed", "inferred")]
     ranked = [r["selected"] for r in records if is_ranked_run(r)]
     dists = [r["distance_m"] for r in ranked]
