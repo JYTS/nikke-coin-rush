@@ -497,6 +497,10 @@ def cmd_sim_eval(
     print(f"=== 闭环仿真评估 ({rep.episodes} 局 | {rep.sim_fps:.0f} FPS | noisy={rep.noisy}) ===")
     print(f"  {_format_sim_outcomes(rep)}")
     print(
+        f"  整局无伤达标={rep.no_damage_hp_drained_count}/{rep.episodes} "
+        f"({rep.no_damage_hp_drained_rate:.1%}) | 无伤到时限={rep.no_damage_time_limit_count} 局"
+    )
+    print(
         f"  距离: avg={rep.avg_distance_m:.1f}m min={rep.min_distance_m}m max={rep.max_distance_m}m | "
         f"均时长={rep.avg_duration_s:.2f}s 均受伤={rep.avg_damage_hits:.2f} 均空钩={rep.avg_grapple_whiffs:.2f}"
     )
@@ -655,14 +659,23 @@ def cmd_run_report(
     if json_output:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
-    if not summary["count"]:
-        print(f"暂无跑局记录（{root / 'runs.csv'}）")
-        if show_pickups:
-            _print_pickup_report(summary)
-        return 0
 
     def value(key: str, spec: str = "g") -> str:
         return format(summary[key], spec) if summary[key] is not None else "-"
+
+    observed = summary["observed_starts_count"]
+    no_damage_line = (
+        f"  整局无伤达标 {summary['no_damage_hp_drained_count']}/{observed} "
+        f"（{value('no_damage_hp_drained_rate', '.1%')}，分母为有开局证据的完整局） | "
+        f"局内证据不足 {summary['no_damage_evidence_insufficient_count']} 局 | "
+        f"未纳入 {summary['count'] - observed} 局"
+    )
+    if not summary["count"]:
+        print(f"暂无跑局记录（{root / 'runs.csv'}）")
+        print(no_damage_line)
+        if show_pickups:
+            _print_pickup_report(summary)
+        return 0
 
     scope = "最近" if last_n else "最早" if first_n else "全部"
     print(f"=== 跑局汇总（{scope} {summary['count']} 局）===")
@@ -690,6 +703,7 @@ def cmd_run_report(
         f"坠崖 {summary['cliff_count']}/{summary['death_count']}（{value('cliff_rate', '.1%')}） | "
         f"零受击 {summary['zero_hit_count']}/{summary['event_runs']}（{value('zero_hit_rate', '.1%')}）"
     )
+    print(no_damage_line)
     print(f"  完整局死因分布 {summary['death_causes']}")
     if summary["event_runs"] or summary["grapple_whiff_runs"] or summary["rush_runs"]:
         print(

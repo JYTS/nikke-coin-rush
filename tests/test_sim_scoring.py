@@ -235,4 +235,6 @@ def test_scoring_cli_requires_opt_in(capsys) -> None:
     output = capsys.readouterr().out
     assert "估算总分" in output
     assert "金币点 普通=" in output
+    assert "整局无伤达标=" in output
+    assert "无伤到时限=" in output
     assert "种子 30000 第 1 轮 RUSH" in output
