@@ -111,6 +111,7 @@ pickup_max_cy = 485.0
 pickup_clear_ahead_px = 240.0
 save_run_logs = true
 save_death_clip = true
+save_lamp_evidence = true
 clip_seconds = 3.5
 auto_restart = false
 max_runs = 0

@@ -45,7 +45,7 @@ class GuiServices:
 
     def history(self, *, recheck_ocr: bool, cancelled: Callable[[], bool]) -> dict:
         return summarize_runs(
-            Path(self.cfg.recording.dir), recheck_ocr=recheck_ocr, cancelled=cancelled,
+            Path(self.cfg.recording.dir), recheck_ocr=recheck_ocr, include_lamp_counts=True, cancelled=cancelled,
         )
 
     def inspect(self) -> WindowStatus:

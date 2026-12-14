@@ -64,3 +64,4 @@ class BotConfig:
     restart_retry_s: float = 2.5
     save_event_clips: bool = True
     max_events_per_run: int = 8
+    save_lamp_evidence: bool = True

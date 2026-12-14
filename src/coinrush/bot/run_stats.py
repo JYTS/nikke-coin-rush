@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Literal
+import logging
+from time import perf_counter
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -17,6 +20,11 @@ from coinrush.bot.policy import ActionDecision
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import FramePerception, PlayerState
+
+if TYPE_CHECKING:
+    from coinrush.bot.lamp_layout import LampObserver
+
+logger = logging.getLogger(__name__)
 
 _EVENT_CLIP_FRAMES = 60
 _EVENT_POST_FRAMES = 15
@@ -112,6 +120,81 @@ class _DamageCandidate:
             "hp_after": round(self.hp, 4),
             "delta": round(self.baseline - self.hp, 4),
         })
+
+
+class LampRunStats:
+    """Keep lamp observations for a round even if the control session is interrupted."""
+
+    def __init__(self, factory: Callable[[], LampObserver], library_status: str) -> None:
+        self._library_status = library_status
+        self._observer: LampObserver | None = None
+        self._segment_open = False
+        self._failed = False
+        self._frames = 0
+        self._total_ms = 0.0
+        self._max_ms = 0.0
+        try:
+            self._observer = factory()
+        except Exception:
+            self._disable()
+
+    def _disable(self) -> None:
+        logger.exception("吊灯观察失败，本局采样已停用")
+        self._observer = None
+        self._segment_open = False
+        self._failed = True
+
+    def interrupt(self, reason: str) -> None:
+        if self._observer is None or not self._segment_open:
+            return
+        self._segment_open = False
+        try:
+            self._observer.interrupt(reason)
+        except Exception:
+            self._disable()
+
+    def observe(
+        self, tracked: TrackedState, reason: str, space_pressed: bool, *, input_interrupted: bool,
+    ) -> None:
+        observer = self._observer
+        if observer is None:
+            return
+        perc = tracked.perception
+        if input_interrupted:
+            self.interrupt(reason)
+            return
+        if perc.is_transition or perc.is_rush:
+            self.interrupt("transition" if perc.is_transition else "rush_entered")
+            return
+        self._segment_open = True
+        started = perf_counter()
+        try:
+            observer.observe(tracked, reason, space_pressed)
+        except Exception:
+            self._disable()
+        finally:
+            elapsed_ms = (perf_counter() - started) * 1000.0
+            self._frames += 1
+            self._total_ms += elapsed_ms
+            self._max_ms = max(self._max_ms, elapsed_ms)
+
+    def summary(self) -> dict:
+        evidence = {"schema_version": 1, "encounters": []}
+        if self._observer is not None:
+            try:
+                evidence = self._observer.summary()
+            except Exception:
+                self._disable()
+        return {
+            **evidence,
+            "library_status": self._library_status,
+            "observer_failed": self._failed,
+            "observation_timing": {
+                "frames": self._frames,
+                "avg_ms": self._total_ms / self._frames if self._frames else None,
+                "max_ms": self._max_ms if self._frames else None,
+            },
+        }
 
 
 class RunStats:

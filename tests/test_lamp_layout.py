@@ -231,6 +231,118 @@ def test_laser_precedes_more_distant_cliff_and_yields_on_ground_loss():
     assert (cliff["kind"], cliff["refusal"]) == ("cliff", "entry_truncated")
 
 
+def _visible_lamps(edge, *offsets):
+    return tuple(edge + offset for offset in offsets if 375 < edge + offset < 920)
+
+
+def _send_false_entry(observer, *, end, grounded):
+    for i in range(end):
+        standing = grounded and i >= 6
+        send(observer, frame(
+            i * .04, edge=399 if i == 0 else 1200, bank=496 if i == 0 else 1460,
+            lamps=(610 - 32 * i,) if i < 5 else (), feet=562 if standing else 470, grounded=standing,
+        ))
+
+
+def test_stable_floor_ends_unconfirmed_cliff_before_new_two_lamp_cliff():
+    observer = LampObserver(VisionConfig())
+    _send_false_entry(observer, end=28, grounded=True)
+    [earlier] = observer.summary()["encounters"]
+    assert (earlier["outcome"], earlier["end_reason"]) == ("interrupted", "ground_reacquired")
+    assert earlier["observed"] == "unknown"
+
+    for i in range(29):
+        edge = 884 - i * 32
+        send(observer, frame((28 + i) * .04, edge, edge + 1150, _visible_lamps(edge, 389, 760)))
+    observer.interrupt("end")
+    earlier, later = observer.summary()["encounters"]
+    assert [lamp["offset_px"] for lamp in earlier["lamps"]] == [211]
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [389, 760]
+    assert later["observed"] == "multi"
+    assert later["entry_visible"] is True
+
+
+def test_separated_cliff_starts_in_same_frame_without_measured_landing():
+    observer = LampObserver(VisionConfig())
+    _send_false_entry(observer, end=13, grounded=False)
+    ts = frame(.52, edge=820, bank=1900, lamps=(900,))
+    observer.observe(ts, "new_cliff_press", True)
+    for i in range(1, 5):
+        edge = 820 - i * 32
+        send(observer, frame((13 + i) * .04, edge, edge + 1080, (edge + 80,)))
+    earlier, later = observer.summary()["encounters"]
+    assert (earlier["outcome"], earlier["end_reason"]) == ("interrupted", "separate_cliff")
+    assert earlier["observed"] == "unknown"
+    assert later["entry_visible"] is True
+    assert later["presses"] == [{"ms": 0, "reason": "new_cliff_press"}]
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [80]
+
+
+@pytest.mark.parametrize("noise", ["brief_ground", "missed_frames", "interior_edge"])
+def test_long_cliff_keeps_both_lamps_through_brief_terrain_noise(noise):
+    observer = LampObserver(VisionConfig())
+    for i in range(23):
+        edge = 720 - i * 32
+        ts = frame(i * .04, edge, edge + 1100, _visible_lamps(edge, 80, 496))
+        if noise == "missed_frames" and i in (14, 15):
+            continue
+        false_ground = (noise == "brief_ground" and i in (13, 14)
+                        or noise == "missed_frames" and i in (13, 16))
+        if false_ground:
+            noisy = frame(i * .04, edge=760, bank=1860, feet=562, grounded=True)
+            ts = replace(noisy, valid_chandeliers=ts.valid_chandeliers)
+        elif noise == "interior_edge" and 17 <= i <= 19:
+            ts = replace(ts, perception=replace(
+                ts.perception, cliffs=(CliffSegment(409 - (i - 17) * 12, 908),),
+            ))
+        send(observer, ts)
+    observer.interrupt("end")
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["observed"] == "multi"
+    assert encounter["outcome"] == "interrupted"
+    assert [lamp["offset_px"] for lamp in encounter["lamps"]] == [80, 496]
+
+
+def test_adjacent_cliffs_keep_crossing_and_lamps_separate():
+    observer = LampObserver(VisionConfig())
+    for i in range(35):
+        first, bank, second = 684 - i * 32, 900 - i * 32, 1030 - i * 32
+        lamps = (*_visible_lamps(first, 80), *_visible_lamps(second, 80, 380))
+        landed = bank < 438 <= second
+        ts = frame(i * .04, first, bank, lamps, feet=562 if landed else 430, grounded=landed)
+        if second < 908:
+            p = ts.perception
+            second_gap = CliffSegment(max(372, second), 908)
+            ts = replace(ts, perception=replace(
+                p, cliffs=(*p.cliffs, second_gap), has_ground_under_player=p.has_ground_under_player and second > 445,
+            ))
+        send(observer, ts)
+    observer.interrupt("end")
+    first, second = observer.summary()["encounters"]
+    assert first["outcome"] == "crossed"
+    assert [lamp["offset_px"] for lamp in first["lamps"]] == [80]
+    assert second["observed"] == "multi"
+    assert [lamp["offset_px"] for lamp in second["lamps"]] == [80, 380]
+
+
+def test_laser_followed_by_long_cliff_keeps_separate_terrain():
+    observer = LampObserver(VisionConfig())
+    for i in range(36):
+        edge, laser_x = 1000 - i * 32, 550 - i * 32
+        lamps = (*_visible_lamps(laser_x, 85), *_visible_lamps(edge, 80, 420))
+        ts = frame(i * .04, edge, edge + 1200, lamps)
+        if laser_x + 165 > 376:
+            laser = Obstacle("laser", BBox(max(372, laser_x), 540, laser_x + 165, 560), laser_x - 445)
+            ts = replace(ts, perception=replace(ts.perception, obstacles=(laser,)))
+        send(observer, ts)
+    observer.interrupt("end")
+    laser, cliff = observer.summary()["encounters"]
+    assert (laser["kind"], laser["outcome"]) == ("laser", "crossed")
+    assert [lamp["offset_px"] for lamp in laser["lamps"]] == [85]
+    assert (cliff["kind"], cliff["observed"]) == ("cliff", "multi")
+    assert [lamp["offset_px"] for lamp in cliff["lamps"]] == [80, 420]
+
+
 def test_coin_contours_at_vertical_detector_edges_cannot_seed_later_lamps():
     observer = LampObserver(VisionConfig())
     for i in range(12):
