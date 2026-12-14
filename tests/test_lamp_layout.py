@@ -77,13 +77,13 @@ def test_clipped_lamp_reacquisition_does_not_become_second_lamp():
 def test_far_bank_and_measured_landing_confirm_crossing():
     observer = LampObserver(VisionConfig())
     for i in range(15):
-        edge, bank = 620 - 32 * i, 900 - 32 * i
+        edge, bank = 684 - 32 * i, 900 - 32 * i
         x = edge + 80
         landing = bank < 438
         send(observer, frame(i * .04, edge, bank, (x,) if x > 375 else (),
                              feet=562 if landing else 430, grounded=landing))
     assert observer.summary()["encounters"][0]["outcome"] == "unknown"
-    send(observer, frame(.60, 140, 420, feet=562, grounded=True))
+    send(observer, frame(.60, 204, 420, feet=562, grounded=True))
     [encounter] = observer.summary()["encounters"]
     assert encounter["outcome"] == "crossed"
     assert encounter["observed"] == "single"
@@ -105,6 +105,8 @@ def test_known_coin_grid_disambiguates_and_frames_cannot_vote_as_runs():
     assert recommend(gold, same_run)["prediction"] == "unknown"
     conflicting_rows = (*rows, sample("0", "single", gold))
     assert recommend(gold, conflicting_rows)["refusal"] == "conflicting_samples"
+    obscured_rows = (*rows, sample("obscured", "single", unseen))
+    assert recommend(gold, obscured_rows)["refusal"] == "coin_grid_unobserved"
     assert recommend(silver, tuple(sample(str(i), "single", silver) for i in range(3)))[
         "refusal"] == "single_candidate"
 
@@ -157,3 +159,69 @@ def test_library_validates_version_and_numbers(tmp_path):
         path.write_text(raw, encoding="utf-8")
         with pytest.raises(ValueError):
             load_library(path)
+
+
+def test_scene_created_after_irregular_interval_anchors_to_current_edge():
+    observer = LampObserver(VisionConfig())
+    send(observer, frame(0, edge=1200), frame(.10, edge=700, lamps=(780,)),
+         frame(.15, edge=660, lamps=(740,)), frame(.20, edge=620, lamps=(700,)))
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["feature"]["first_px"] == 80
+
+
+def test_extending_cliff_revokes_false_near_bank_without_losing_later_lamp():
+    observer = LampObserver(VisionConfig())
+    send(observer, frame(0, edge=720, bank=900, lamps=(800,)),
+         frame(.04, edge=688, bank=868, lamps=(768,)),
+         frame(.08, edge=656, bank=1496, lamps=(736,)),
+         frame(.12, edge=624, bank=1464, lamps=(704,)))
+    for i in range(4, 15):
+        edge = 720 - 32 * i
+        first = (edge + 80,) if edge + 80 >= 390 else ()
+        later = (edge + 425,) if edge + 425 < 925 else ()
+        send(observer, frame(i * .04, edge=edge, bank=edge + 840, lamps=(*first, *later)))
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["observed"] == "multi"
+    assert encounter["actual_next_ms"] > 0
+
+
+def test_early_unobserved_entry_never_becomes_single_on_landing():
+    observer = LampObserver(VisionConfig())
+    for i in range(14):
+        edge, bank = 520 - i * 32, 830 - i * 32
+        later = (edge + 200,) if edge + 200 > 375 else ()
+        send(observer, frame(i * .04, edge, bank, later, feet=562, grounded=bank < 438))
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["observed"] == "unknown"
+    assert encounter["outcome"] == "crossed"
+    assert encounter["refusal"] == "entry_truncated"
+
+
+def test_laser_precedes_more_distant_cliff_and_yields_on_ground_loss():
+    observer = LampObserver(VisionConfig())
+    for i in range(3):
+        ts = frame(i * .04, edge=750 - i * 32, lamps=(675 - i * 32,))
+        laser = Obstacle("laser", BBox(555 - 32 * i, 540, 735 - 32 * i, 560), 110 - 32 * i)
+        send(observer, replace(ts, perception=replace(ts.perception, obstacles=(laser,))))
+    send(observer, frame(.21, edge=434, lamps=(700,)), frame(.25, edge=402, lamps=(668,)))
+    laser, cliff = observer.summary()["encounters"]
+    assert (laser["kind"], laser["end_reason"]) == ("laser", "ground_lost")
+    assert (cliff["kind"], cliff["refusal"]) == ("cliff", "entry_truncated")
+
+
+def test_coin_contours_at_vertical_detector_edges_cannot_seed_later_lamps():
+    observer = LampObserver(VisionConfig())
+    for i in range(12):
+        edge = 720 - 32 * i
+        ts = frame(i * .04, edge=edge, lamps=(edge + 80,))
+        # Multiple frames of both silhouettes scroll at exactly game speed.
+        bogus = tuple(Chandelier(BBox(x - 73, top, x + 73, bottom), x, bottom, x - 445)
+                      for x, top, bottom in ((edge + 455, 185, 257), (edge + 610, 306, 365))
+                      if 445 < x < 850)
+        lamps = (*ts.valid_chandeliers, *bogus)
+        send(observer, replace(ts, valid_chandeliers=lamps))
+    observer.interrupt("end")
+    [encounter] = observer.summary()["encounters"]
+    assert len(encounter["lamps"]) == 1
+    assert encounter["observed"] == "unknown"
+    assert encounter["actual_next_ms"] is None
