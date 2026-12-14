@@ -14,7 +14,7 @@ from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.types import FramePerception
+from coinrush.vision.types import FramePerception, PlayerState
 
 _EVENT_CLIP_FRAMES = 60
 _EVENT_POST_FRAMES = 15
@@ -48,6 +48,7 @@ class _DamageCandidate:
     elapsed: float
     baseline: float
     hp: float
+    save_clip: bool
 
     def event(self) -> _PendingEvent:
         return _PendingEvent("damage_hit", self.elapsed, {
@@ -127,6 +128,7 @@ class RunStats:
         space_down: bool,
         space_pressed: bool,
         input_interrupted: bool,
+        raw_player: PlayerState | None = None,
     ) -> None:
         t = tracked.t
         perc = tracked.perception
@@ -140,7 +142,7 @@ class RunStats:
         if not perc.is_transition:
             self._terminal_frames = 0
 
-        self._append_trace(canvas, tracked, decision, grab_ms, space_down)
+        self._append_trace(canvas, tracked, decision, grab_ms, space_down, raw_player)
         if self.pickups is not None and not input_interrupted:
             self.pickups.observe(
                 elapsed, tracked, decision.reason, space_pressed, canvas, pickup_target=decision.pickup_target,
@@ -153,6 +155,7 @@ class RunStats:
 
     def observe_game_over(
         self, canvas: np.ndarray, tracked: TrackedState, decision: ActionDecision, grab_ms: float, space_down: bool,
+        *, raw_player: PlayerState | None = None,
     ) -> None:
         self._previous_action = "IDLE"
         self._grapple_started_at = None
@@ -162,10 +165,11 @@ class RunStats:
         self._reset_damage_window(tracked.t)
         if self._trace is not None and self._terminal_frames < _MAX_GAME_OVER_PENDING_FRAMES:
             self._terminal_frames += 1
-            self._append_trace(canvas, tracked, decision, grab_ms, space_down)
+            self._append_trace(canvas, tracked, decision, grab_ms, space_down, raw_player)
 
     def _append_trace(
         self, canvas: np.ndarray, tracked: TrackedState, decision: ActionDecision, grab_ms: float, space_down: bool,
+        raw_player: PlayerState | None,
     ) -> None:
         if self._trace is not None:
             self._trace.append(TraceEntry(
@@ -176,6 +180,7 @@ class RunStats:
                 decision=decision,
                 space_down=space_down,
                 grab_ms=grab_ms,
+                raw_player=raw_player,
             ))
 
     def _reset_damage_window(self, t: float) -> None:
@@ -211,7 +216,7 @@ class RunStats:
             return
         self._damage_consecutive += 1
         if self._damage_consecutive >= 2 and t - self._last_damage_t >= 1.0:
-            candidate = _DamageCandidate(t, elapsed, baseline, hp)
+            candidate = _DamageCandidate(t, elapsed, baseline, hp, self._clip_slot_available())
             trough = min(value for seen, value in self._hp_window if t - seen <= RUSH_HP_CONFIRM_S)
             if looks_like_rush_hp_fill(baseline, trough, previous, hp):
                 self._pending_damage = candidate
@@ -224,7 +229,7 @@ class RunStats:
         self._pending_damage = None
         self._damage_hits += 1
         self._last_damage_t = candidate.t
-        if len(self._events) + len(self._pending) < self._event_limit:
+        if candidate.save_clip:
             self._pending.append(candidate.event())
 
     def _observe_action(self, t: float, elapsed: float, tracked: TrackedState, decision: ActionDecision) -> None:
@@ -284,8 +289,11 @@ class RunStats:
         self._was_in_rush = perc.is_rush
 
     def _queue_event(self, kind: str, elapsed: float, detail: dict) -> None:
-        if len(self._events) + len(self._pending) < self._event_limit:
+        if self._clip_slot_available():
             self._pending.append(_PendingEvent(kind, elapsed, detail))
+
+    def _clip_slot_available(self) -> bool:
+        return len(self._events) + len(self._pending) < self._event_limit
 
     def _advance_event_clips(self) -> None:
         if not self._pending:
@@ -311,9 +319,11 @@ class RunStats:
         tail = entries[-_EVENT_CLIP_FRAMES:]
         events = list(self._events)
         events.extend(event.with_clip(tail) for event in self._pending)
-        if self._pending_damage is not None and len(events) < self._event_limit:
+        if self._pending_damage is not None and self._pending_damage.save_clip:
             events.append(self._pending_damage.event().with_clip(tail))
-        return entries, sorted(events, key=lambda event: event.run_t)
+        # A later event can provisionally use the last slot while damage is
+        # being checked. Keep the earliest recorded events if both survive.
+        return entries, sorted(events, key=lambda event: event.run_t)[:self._event_limit]
 
     def summary(self) -> dict:
         duration_s = (

@@ -36,7 +36,7 @@ from coinrush.vision.settlement import (
     parse_ocr_lines,
     read_settlement,
 )
-from coinrush.vision.types import FramePerception, GameState
+from coinrush.vision.types import FramePerception, GameState, PlayerState
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class TraceEntry:
     decision: ActionDecision
     space_down: bool
     grab_ms: float = 0.0
+    raw_player: PlayerState | None = None
 
 
 @dataclass
@@ -225,7 +226,8 @@ def _write_clip_bundle(
             prev_down = entry.space_down
 
             p = entry.perception
-            bbox = p.player.bbox
+            player = entry.raw_player if entry.raw_player is not None else p.player
+            bbox = player.bbox
             next_ch = min((ch.dist_px for ch in entry.ts.valid_chandeliers if ch.dist_px >= 0), default=None)
             bw.writerow(
                 [
@@ -246,8 +248,8 @@ def _write_clip_bundle(
                     int(p.is_rush),
                     int(p.is_transition),
                     f"{entry.ts.vy_px_s:.1f}",
-                    f"{p.player.feet_y:.1f}" if p.player.feet_y is not None else "",
-                    int(p.player.detected),
+                    f"{player.feet_y:.1f}" if player.feet_y is not None else "",
+                    int(player.detected),
                     f"{bbox.x1} {bbox.y1} {bbox.x2} {bbox.y2}" if bbox is not None else "",
                     f"{next_ch:.1f}" if next_ch is not None else "",
                 ]
