@@ -1070,7 +1070,8 @@ def build_parser() -> argparse.ArgumentParser:
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument("--case", choices=[case.name for case in lamp_routes.CASES], help="仅运行指定场景")
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
-    lr_p.add_argument("--launch", type=int, choices=lamp_routes.LAUNCH_SPEEDS, help="仅运行指定上抛速度")
+    lr_p.add_argument("--launch", type=int, choices=lamp_routes.LAUNCH_SPEEDS, help="仅运行指定的固定上抛速度")
+    lr_p.add_argument("--height-study", action="store_true", help="比较固定上抛和高度相关上抛下的双次松手")
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
     st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
@@ -1097,7 +1098,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "lamp-routes":
         from coinrush.sim.lamp_routes import show_comparison
 
-        return show_comparison(args.case, args.seed, args.launch, args.json)
+        return show_comparison(args.case, args.seed, args.launch, args.json, height_study=args.height_study)
 
     try:
         cfg = load_config(args.config)

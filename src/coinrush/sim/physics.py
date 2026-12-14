@@ -55,6 +55,14 @@ class SimCollectible:
 
 
 @dataclass(frozen=True)
+class SwingReleaseCurve:
+    """Optional swing launch derived from the feet position at detachment."""
+
+    gravity_px_s2: float
+    apex_feet_y_px: float
+
+
+@dataclass(frozen=True)
 class WorldConfig:
     sim_fps: float = 40.0
     start_vx_px_s: float = 560.0
@@ -84,6 +92,7 @@ class WorldConfig:
     invuln_s: float = 0.85
     max_episode_s: float = 135.0
     substep_max_s: float = 0.004
+    swing_release_curve: SwingReleaseCurve | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +166,7 @@ class SimWorld:
     def _reset_pose(self) -> None:
         self.player_y = float(self._vcfg.floor_surface_y)
         self.player_vy = 0.0
+        self._flight_gravity_px_s2 = self._wcfg.gravity_px_s2
         self.on_ground = self._has_ground_at(self.world_x)
         self.grapple_phase = "IDLE"  # "IDLE" | "EXTENDING" | "ATTACHED"
         self.extend_elapsed_s = 0.0
@@ -200,6 +210,16 @@ class SimWorld:
     def _collectibles_in_x_range(self, lo: float, hi: float) -> tuple[SimCollectible, ...]:
         return self._collectibles
 
+    def _apply_swing_launch(self, *, manual: bool) -> None:
+        curve = self._wcfg.swing_release_curve
+        if curve is None:
+            launch_vy = self._wcfg.swing_launch_vy_px_s * (0.85 if manual else 1.0)
+        else:
+            rise_px = max(0.0, self.player_y - curve.apex_feet_y_px)
+            launch_vy = -math.sqrt(2.0 * curve.gravity_px_s2 * rise_px)
+            self._flight_gravity_px_s2 = curve.gravity_px_s2
+        self.player_vy = min(self.player_vy, launch_vy)
+
     def _step_sub(self, sub_dt: float, desired_space_down: bool, rising_edge: bool) -> None:
         wcfg = self._wcfg
         vcfg = self._vcfg
@@ -227,7 +247,7 @@ class SimWorld:
                 self.grapple_phase = "IDLE"
                 self.attached_ch = None
                 if self.player_vy < -150.0:
-                    self.player_vy = min(self.player_vy, wcfg.swing_launch_vy_px_s * 0.85)
+                    self._apply_swing_launch(manual=True)
 
         # 2. Horizontal world scroll & passive HP drain
         self.vx = self._next_vx()
@@ -260,13 +280,13 @@ class SimWorld:
             if ch_rel_x <= wcfg.swing_detach_rel_x or self.attach_elapsed_s >= wcfg.swing_max_attach_s:
                 self.grapple_phase = "IDLE"
                 self.attached_ch = None
-                self.player_vy = min(self.player_vy, wcfg.swing_launch_vy_px_s)
+                self._apply_swing_launch(manual=False)
         else:
             self.player_y, self.player_vy = predict_ballistic_y(
                 self.player_y,
                 self.player_vy,
                 sub_dt,
-                wcfg.gravity_px_s2,
+                self._flight_gravity_px_s2,
                 wcfg.max_fall_vy_px_s,
             )
 
@@ -280,6 +300,7 @@ class SimWorld:
                 self.player_y = floor_y
                 self.player_vy = 0.0
                 self.on_ground = True
+                self._flight_gravity_px_s2 = wcfg.gravity_px_s2
                 if self.grapple_phase in ("EXTENDING", "ATTACHED"):
                     self.grapple_phase = "IDLE"
                     self.attached_ch = None
@@ -316,6 +337,7 @@ class SimWorld:
                         self.grapple_phase = "ATTACHED"
                         self.attached_ch = ch
                         self.attach_elapsed_s = 0.0
+                        self._flight_gravity_px_s2 = wcfg.gravity_px_s2
                         # Taut rope arrests high downward speed upon chandelier catch
                         self.player_vy = min(self.player_vy, 250.0)
                         break

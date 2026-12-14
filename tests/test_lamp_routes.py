@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import deque
 from dataclasses import replace
 from random import Random
@@ -11,7 +12,8 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState
 from coinrush.cli import main
 from coinrush.sim import lamp_routes as lab
-from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, PlayerState
+from coinrush.sim.physics import SimChandelier, SimWorld, SwingReleaseCurve, WorldConfig
+from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
 
 def _case(name: str) -> lab.RouteCase:
@@ -184,3 +186,167 @@ def test_reservation_can_leave_closed_loop_actions_unchanged() -> None:
     assert row["clipped_reserve_seeds"] == row["grapple_changed_seeds"] == []
     results = group["results"][0]["routes"]
     assert results["baseline"]["caught_lamps"] == results["reserve_far"]["caught_lamps"] == (1, 3)
+
+
+@pytest.mark.parametrize("feet_y", [390.0, 420.0])
+def test_height_launch_uses_release_height_and_its_own_gravity(feet_y: float) -> None:
+    lamp = SimChandelier(1, 100, 246)
+    curve = SwingReleaseCurve(4400, 252.5)
+    world = SimWorld((), (), (lamp,), world_cfg=WorldConfig(swing_release_curve=curve))
+    world.on_ground = False
+    world.grapple_phase = "ATTACHED"
+    world.attached_ch = lamp
+    world.player_y = feet_y
+    world.player_vy = -200.0
+
+    world.step(0.12, False)
+
+    vy = -math.sqrt(2 * curve.gravity_px_s2 * (feet_y - curve.apex_feet_y_px))
+    assert world.grapple_phase == "IDLE"
+    assert world.attached_ch is None
+    assert world.player_y == pytest.approx(feet_y + vy * 0.12 + 0.5 * curve.gravity_px_s2 * 0.12**2)
+    assert world.player_vy == pytest.approx(vy + curve.gravity_px_s2 * 0.12)
+    world.step(0.8, False)
+    assert world.on_ground
+    world.step(0.12, True)
+    assert world.player_vy == pytest.approx(WorldConfig.jump_vy_px_s + WorldConfig.gravity_px_s2 * 0.12)
+
+
+def test_height_launch_keeps_auto_detach_trigger_and_faster_upward_motion() -> None:
+    lamp = SimChandelier(1, 100, 246)
+    curve = SwingReleaseCurve(3500, 262.5)
+    cfg = WorldConfig(swing_release_curve=curve)
+    world = SimWorld((), (), (lamp,), world_cfg=cfg)
+    world.on_ground = False
+    world.grapple_phase = "ATTACHED"
+    world.attached_ch = lamp
+    world.attach_elapsed_s = cfg.swing_max_attach_s - 0.001
+    world.player_y = 260.0
+    world.player_vy = -350.0
+
+    world.step(0.002, True)
+    assert world.grapple_phase == "IDLE"
+    assert world.player_vy == pytest.approx(-350.0 + 1400.0 * 0.002)
+    vy_before = world.player_vy
+    world.step(0.002, True)
+    assert world.player_vy == pytest.approx(vy_before + curve.gravity_px_s2 * 0.002)
+
+
+@pytest.mark.parametrize("phase", ["jump", "EXTENDING", "ATTACHED"])
+def test_height_curve_leaves_normal_jump_cancellation_and_slow_release_alone(phase: str) -> None:
+    lamp = SimChandelier(1, 100, 246)
+    curve = SwingReleaseCurve(4400, 252.5)
+    worlds = [SimWorld((), (), (lamp,), world_cfg=WorldConfig(swing_release_curve=c)) for c in (None, curve)]
+    for world in worlds:
+        if phase != "jump":
+            world.on_ground = False
+            world.grapple_phase = phase
+            world.attached_ch = lamp if phase == "ATTACHED" else None
+            world.player_y = 390.0
+            world.player_vy = -150.0
+        world.step(0.12, phase == "jump")
+    default, height = worlds
+    assert height.grapple_phase == default.grapple_phase == "IDLE"
+    assert (height.player_y, height.player_vy) == (default.player_y, default.player_vy)
+
+
+def test_double_release_uses_only_first_two_attempts_and_the_existing_handoff_gate(monkeypatch) -> None:
+    seen = []
+
+    class ObservedPolicy:
+        def __init__(self, cfg, *, ref_player_x, rng):
+            self.cfg = cfg
+
+        def step(self, ts):
+            seen.append(self.cfg.grapple_travel_px)
+            is_shot = ts.t in (0, 6, 8)
+            return lab.ActionDecision(True, "GRAPPLING", "grapple_chandelier" if is_shot else "grapple_hold")
+
+    monkeypatch.setattr(lab, "BotPolicy", ObservedPolicy)
+    cfg = BotConfig()
+    policy = lab._RoutePolicy("double_release", cfg, Random(12))
+    frame = _observed(0, 430.0, -50.0, 240)
+    blocked = replace(frame.perception, obstacles=(Obstacle("laser", BBox(500, 375, 510, 390), 55),))
+    ground = replace(frame.perception, has_ground_under_player=True)
+    short_cliff = replace(frame.perception, cliffs=(CliffSegment(372, 800),))
+    frames = (
+        frame, replace(frame, t=1), replace(frame, t=2, perception=blocked),
+        replace(frame, t=3, perception=ground), replace(frame, t=4, perception=short_cliff),
+        _observed(5, 430.0, -50.0, -100), frame,
+        frame, frame, frame,
+    )
+    for t, observed in enumerate(frames):
+        policy.step(replace(observed, t=t))
+    assert seen == [345, 240, 345, 345, 345, 345, 240, 165, 165, 345]
+    assert cfg.grapple_travel_px == policy._cfg.grapple_travel_px == 345
+
+
+def test_height_study_cli_pairs_same_seeds_across_models(capsys) -> None:
+    args = [
+        "lamp-routes", "--height-study", "--json", "--case", "b-35", "--launch", "810",
+        "--seed", "1204", "--seed", "1208", "--seed", "1212", "--seed", "1204",
+    ]
+    assert main(args) == 0
+    first = capsys.readouterr().out
+    assert main(args) == 0
+    assert capsys.readouterr().out == first
+    report = json.loads(first)
+    assert report["case_seed_pairs"] == 3
+    assert report["seeds"] == [1204, 1208, 1212]
+    assert [model["name"] for model in report["models"]] == ["fixed-810", "height-3500-235", "height-4400-225"]
+    assert [model.get("apex_feet_y_px") for model in report["models"]] == [None, 262.5, 252.5]
+    for group in report["groups"]:
+        assert [result["seed"] for result in group["results"]] == [1204, 1208, 1212]
+        assert tuple(group["routes"]) == ("baseline", "early_release", "double_release")
+    first_curve = report["groups"][1]["routes"]
+    assert first_curve["double_release"]["rescued_seeds"] == [1208]
+    assert first_curve["double_release"]["new_failure_seeds"] == [1204]
+    second_curve = report["groups"][2]["routes"]
+    assert second_curve["early_release"]["new_failure_seeds"] == []
+    assert second_curve["double_release"]["new_failure_seeds"] == [1212]
+    assert main([arg for arg in args if arg != "--json"]) == 0
+    assert "height-3500-235" in capsys.readouterr().out
+
+
+def test_height_model_is_not_passed_to_the_policy(monkeypatch) -> None:
+    traces = []
+    worlds = []
+
+    class ObservedWorld(SimWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.frames = 0
+            self.first_detachment = None
+            worlds.append(self)
+
+        def step(self, dt, desired_space_down):
+            attached = self.attached_ch is not None
+            result = super().step(dt, desired_space_down)
+            if self.first_detachment is None and attached and self.attached_ch is None:
+                self.first_detachment = self.frames
+            self.frames += 1
+            return result
+
+    class ObservedPolicy(lab._RoutePolicy):
+        def __init__(self, route: str, cfg: BotConfig, rng: Random):
+            assert cfg == BotConfig(default_vx_px_s=850)
+            super().__init__(route, cfg, rng)
+            self.trace = []
+            traces.append(self.trace)
+
+        def step(self, ts: TrackedState) -> lab.ActionDecision:
+            assert type(ts) is TrackedState
+            decision = super().step(ts)
+            self.trace.append((ts, decision))
+            return decision
+
+    monkeypatch.setattr(lab, "_RoutePolicy", ObservedPolicy)
+    monkeypatch.setattr(lab, "SimWorld", ObservedWorld)
+    case = _case("a-39")
+    lab.simulate(case, 520, 1200, "baseline")
+    lab._simulate(case, None, 1200, "baseline", SwingReleaseCurve(4400, 252.5))
+    release = worlds[0].first_detachment
+    assert release is not None
+    assert release == worlds[1].first_detachment
+    assert traces[0][:release + 1] == traces[1][:release + 1]
+    assert traces[0][release + 1][0] != traces[1][release + 1][0]
