@@ -23,6 +23,10 @@ _MAX_COIN_COMPARISONS = 160
 _MAX_ENCOUNTERS = 256
 _MAX_PRESSES = 64
 _GEOMETRY_TOLERANCE = 35.0
+_CLIFF_EDGE_TOLERANCE = 38.0
+_CLIFF_ENTRY_LEAD = 150
+_GROUND_CONFIRM_S = 0.10
+_GROUND_MAX_GAP_S = 0.085
 _LAMP_WIDTH = 146.0
 _MIN_LAMP_SPACING = 105.0
 _PREDICTION_DISTANCE = 275.0
@@ -245,6 +249,8 @@ class _Scene:
     bank_candidate: float | None = None
     bank_hits: int = 0
     saw_void: bool = False
+    ground_since: float | None = None
+    floor_contact_since: float | None = None
     lamps: list[_Lamp] = field(default_factory=list)
     coin_lamp: _Lamp | None = None
     coin_frames: deque = field(default_factory=lambda: deque(maxlen=6))
@@ -300,21 +306,25 @@ class LampObserver:
             self._finish("interrupted", "scene_timeout")
             return
         if scene is not None:
+            crossed = self._terrain(scene, ts)
+            if not crossed and scene.kind == "cliff":
+                interrupted_by = self._cliff_interruption(scene, ts, dt)
+                if interrupted_by is not None:
+                    self._finish("interrupted", interrupted_by)
+                    scene = self._scene = self._start(ts)
+                    if scene is None:
+                        return
+                    crossed = self._terrain(scene, ts)
             if space_pressed:
                 if len(scene.presses) < _MAX_PRESSES:
                     scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
                 else:
                     scene.omitted_presses += 1
-            crossed = self._terrain(scene, ts)
             self._lamps(scene, ts)
             self._cover(scene, ts)
             self._freeze(scene, ts)
             if crossed:
                 self._finish("crossed", None)
-            elif (scene.kind == "cliff" and scene.origin_known and not scene.saw_void
-                  and p.has_ground_under_player
-                  and scene.origin - scene.travel < self._vision.ref_player_x - 50):
-                self._finish("interrupted", "void_unconfirmed")
 
     def interrupt(self, reason: str) -> None:
         self._finish("interrupted", reason)
@@ -348,7 +358,37 @@ class LampObserver:
                 return _Scene("laser", ts.t, laser.x1, laser.x1 > self._left + 3)
         if gap is not None:
             return _Scene("cliff", ts.t, gap.x1, gap.x1 > self._left + 3,
-                          entry_visible=p.has_ground_under_player and gap.x1 >= ref + 150)
+                          entry_visible=p.has_ground_under_player and gap.x1 >= ref + _CLIFF_ENTRY_LEAD)
+        return None
+
+    def _cliff_interruption(self, scene: _Scene, ts: TrackedState, dt: float) -> str | None:
+        """Retire an unconfirmed cliff once solid terrain separates it from what follows."""
+        p = ts.perception
+        ref = self._vision.ref_player_x
+        edge = scene.origin - scene.travel
+        clear_ground = (
+            edge < ref - 50 and p.has_ground_under_player
+            and not any(gap.x1 < ref + 50 and gap.x2 > ref - 18 for gap in p.cliffs)
+        )
+        if not clear_ground:
+            scene.ground_since = None
+            scene.floor_contact_since = None
+            return None
+
+        if scene.ground_since is None or dt > _GROUND_MAX_GAP_S:
+            scene.ground_since = ts.t
+        measured_contact = p.player.detected and (ts.floor_contact or (ts.grounded and p.player.on_ground))
+        if not measured_contact:
+            scene.floor_contact_since = None
+        elif scene.floor_contact_since is None or dt > _GROUND_MAX_GAP_S:
+            scene.floor_contact_since = ts.t
+        elif ts.t - scene.floor_contact_since >= _GROUND_CONFIRM_S:
+            return "ground_reacquired"
+
+        if (ts.t - scene.ground_since >= _GROUND_CONFIRM_S
+                and edge < self._left - _CLIFF_EDGE_TOLERANCE
+                and any(gap.x1 >= ref + _CLIFF_ENTRY_LEAD and gap.x2 - gap.x1 >= 75 for gap in p.cliffs)):
+            return "separate_cliff"
         return None
 
     def _terrain(self, scene: _Scene, ts: TrackedState) -> bool:
@@ -364,7 +404,10 @@ class LampObserver:
         else:
             bank_reading = None
             for gap in p.cliffs:
-                if gap.x2 - gap.x1 < 55 or abs(gap.x1 - max(edge, self._left)) > 38:
+                if gap.x2 - gap.x1 < 55 or abs(gap.x1 - max(edge, self._left)) > _CLIFF_EDGE_TOLERANCE:
+                    continue
+                # A far-offscreen left edge can only match a gap clipped by the viewport.
+                if gap.x1 > self._left + 3 and edge < self._left - _CLIFF_EDGE_TOLERANCE:
                     continue
                 if scene.bank is not None and edge + scene.bank < self._left:
                     continue
