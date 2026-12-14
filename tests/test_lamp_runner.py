@@ -29,7 +29,10 @@ def _playing(edge: int, **changes) -> FramePerception:
     return replace(playing, **changes)
 
 
-def _run_synthetic(monkeypatch, out_root, *, save: bool = True, clip: bool = False, enabled: bool = True):
+def _run_synthetic(
+    monkeypatch, out_root, *, save: bool = True, clip: bool = False, enabled: bool = True,
+    restart_after_focus: bool = False,
+):
     cfg = AppConfig()
     cfg.recording.dir = str(out_root)
     cfg.bot = replace(cfg.bot, save_run_logs=save, save_death_clip=clip, save_lamp_evidence=enabled)
@@ -47,6 +50,8 @@ def _run_synthetic(monkeypatch, out_root, *, save: bool = True, clip: bool = Fal
         _playing(580, state=GameState.PAUSED),
         _playing(650),
     ]
+    if restart_after_focus:
+        frames[7] = replace(frames[7], state=GameState.COUNTDOWN)
     index = -1
     clock = 1.0
     stopped = False
@@ -153,16 +158,14 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
     on = tmp_path / "on"
     assert _run_synthetic(monkeypatch, on) == without_observer
     assert calls == [library]
-    assert len(observers) == 3
+    assert len(observers) == 2
     assert observers[0].calls == [
         ("observe", "0", True), ("observe", "1", False), ("interrupt", "transition"),
         ("observe", "3", False), ("observe", "4", True), ("interrupt", "rush_entered"),
         ("observe", "6", True), ("interrupt", "focus_lost"),
-    ]
-    assert observers[1].calls == [
         ("observe", "7", True), ("observe", "8", False), ("interrupt", "game_over_pending"),
     ]
-    assert observers[2].calls == [
+    assert observers[1].calls == [
         ("observe", "12", True), ("observe", "13", False), ("interrupt", "paused"),
         ("observe", "15", True), ("interrupt", "stopped"),
     ]
@@ -171,15 +174,17 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
     assert report["count"] == 1
     settled = report["records"][0]["lamp_evidence"]
     sidecars = report["unfinished_lamp_observations"]
-    assert [part["ended_by"] for part in sidecars] == ["focus_lost", "stopped"]
-    finished, = settled["encounters"]
-    assert finished["end_reason"] == "game_over_pending"
+    assert [part["ended_by"] for part in sidecars] == ["stopped"]
+    assert [entry["end_reason"] for entry in settled["encounters"]] == [
+        "transition", "rush_entered", "focus_lost", "game_over_pending",
+    ]
+    finished = settled["encounters"][-1]
     if library_status == "loaded":
         assert (finished["prediction"], finished["support"], finished["expected_next_ms"]) == ("multi", 3, 300)
     else:
         assert finished["prediction"] == "unknown"
     assert finished["actual_next_ms"] is None
-    assert settled["observation_timing"]["frames"] == 2
+    assert settled["observation_timing"]["frames"] == 7
     assert settled["observation_timing"]["max_ms"] >= settled["observation_timing"]["avg_ms"] >= 0
     for evidence in [settled, *(part["lamp_evidence"] for part in sidecars)]:
         assert evidence["library_status"] == library_status
@@ -188,6 +193,21 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
         if library_status != "loaded":
             assert all(entry["prediction"] == "unknown" for entry in evidence["encounters"])
         json.dumps(evidence, allow_nan=False)
+
+
+def test_countdown_after_focus_keeps_earlier_round_in_partial_records(monkeypatch, tmp_path):
+    monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")
+    _run_synthetic(monkeypatch, tmp_path, restart_after_focus=True)
+
+    report = summarize_runs(tmp_path, include_lamps=True)
+    summary, = report["records"]
+    assert [entry["end_reason"] for entry in summary["lamp_evidence"]["encounters"]] == ["game_over_pending"]
+    abandoned, stopped = report["unfinished_lamp_observations"]
+    assert abandoned["ended_by"] == "new_countdown"
+    assert [entry["end_reason"] for entry in abandoned["lamp_evidence"]["encounters"]] == [
+        "transition", "rush_entered", "focus_lost",
+    ]
+    assert stopped["ended_by"] == "stopped"
 
 
 def test_runner_with_only_clip_saving_records_lamps(monkeypatch, tmp_path):

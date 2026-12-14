@@ -27,7 +27,7 @@ from coinrush.bot.flight_log import (
 )
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.run_stats import RunStats
+from coinrush.bot.run_stats import LampRunStats, RunStats
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
 from coinrush.config import AppConfig
@@ -147,7 +147,7 @@ class BotRunner:
         save_enabled = bcfg.save_run_logs or bcfg.save_death_clip
         out_root = Path(self._cfg.recording.dir)
         lamp_factory = None
-        lamp_library_status = None
+        lamp_library_status = "missing"
         if save_enabled and bcfg.save_lamp_evidence:
             from coinrush.bot.lamp_layout import DEFAULT_LIBRARY_PATH, LampObserver, load_library
 
@@ -186,10 +186,8 @@ class BotRunner:
         last_restart_click_t = -1e9
         restart_rng = random.Random()
 
-        def _new_run() -> RunStats:
-            return RunStats(bcfg, vcfg, lamp_factory=lamp_factory, lamp_library_status=lamp_library_status)
-
-        run = _new_run()
+        run = RunStats(bcfg, vcfg)
+        lamps: LampRunStats | None = None
         pickup_ocr_slots = BoundedSemaphore(2)
         next_start_observed: bool | None = None
         last_countdown_t: float | None = None
@@ -202,7 +200,7 @@ class BotRunner:
 
         def _reset_run() -> None:
             nonlocal run, pending_settlement, pending_settlement_t0, last_settlement_canvas
-            run = _new_run()
+            run = RunStats(bcfg, vcfg)
             pending_settlement = False
             pending_settlement_t0 = 0.0
             last_settlement_canvas = None
@@ -221,16 +219,17 @@ class BotRunner:
                 if reserved:
                     pickup_ocr_slots.release()
 
-        def _submit_unsettled_observation(reason: str) -> None:
-            if not run.active:
-                return
-            run.interrupt_lamps(reason)
+        def _submit_unsettled_observation(reason: str, *, finish_lamps: bool = True) -> None:
+            nonlocal lamps
             stats = {}
-            lamps = run.lamp_summary()
-            if lamps is not None and lamps["encounters"]:
-                stats["lamp_evidence"] = lamps
+            if finish_lamps and lamps is not None:
+                lamps.interrupt(reason)
+                evidence = lamps.summary()
+                if evidence["encounters"]:
+                    stats["lamp_evidence"] = evidence
+                lamps = None
 
-            pickups = run.pickups
+            pickups = run.pickups if run.active else None
             if pickups is not None:
                 pickups.interrupt(reason)
                 if not pickups.has_evidence:
@@ -308,9 +307,12 @@ class BotRunner:
                     self._report_to_ui(f"[保存失败] {exc}")
 
         def _submit_pending_run() -> None:
-            nonlocal completed_runs
-            run.interrupt_lamps("settlement")
+            nonlocal completed_runs, lamps
             stats = run.summary()
+            if lamps is not None:
+                lamps.interrupt("settlement")
+                stats["lamp_evidence"] = lamps.summary()
+                lamps = None
             if not save_enabled:
                 self._report(
                     f"[本局结算] 帧数={stats['frames']} 跳跃={stats['jumps']} 钩爪={stats['grapples']} "
@@ -347,6 +349,8 @@ class BotRunner:
             terminal_guard.interrupt()
             self._reset_control()
             run.break_observation(reason)
+            if lamps is not None:
+                lamps.interrupt(reason)
             last_countdown_t = None
             opening_countdown_t = None
             restart_transition = False
@@ -361,7 +365,7 @@ class BotRunner:
             else:
                 if run.active:
                     next_start_observed = False if last_frame_playing else None
-                    _submit_unsettled_observation(reason)
+                    _submit_unsettled_observation(reason, finish_lamps=False)
                 elif next_start_observed is True:
                     next_start_observed = None
                 _reset_run()
@@ -478,6 +482,8 @@ class BotRunner:
                     if perc.state == GameState.PAUSED:
                         self._reset_control()
                         run.break_observation("paused")
+                        if lamps is not None:
+                            lamps.interrupt("paused")
                         if batch is not None:
                             batch.interrupt(now_t)
                             if batch.playing and run.active:
@@ -552,8 +558,15 @@ class BotRunner:
                             self._ctrl.release_all()
                             _submit_unsettled_observation("new_countdown")
                             _reset_run()
+                        elif lamps is not None:
+                            _submit_unsettled_observation("new_countdown")
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
+                        if (
+                            perc.state == GameState.SETTLEMENT and not perc.is_transition
+                            and not run.active and lamps is not None
+                        ):
+                            _submit_unsettled_observation("settlement_without_active_run")
 
                     # Time the tracking, policy and dispatch path only for actual SPACE input samples.
                     decision_t0 = (
@@ -601,9 +614,10 @@ class BotRunner:
                         run.timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
-                    if run.active and perc.state != GameState.PLAYING:
-                        run.interrupt_lamps("transition" if perc.is_transition else perc.state.value)
-                        if run.pickups is not None:
+                    if perc.state != GameState.PLAYING:
+                        if lamps is not None:
+                            lamps.interrupt("transition" if perc.is_transition else perc.state.value)
+                        if run.active and run.pickups is not None:
                             run.pickups.interrupt(perc.state.value)
 
                     if perc.state == GameState.PLAYING and (run.active or not perc.is_transition):
@@ -615,9 +629,14 @@ class BotRunner:
                             run.start(now_t, observed)
                             opening_countdown_t = None
                             next_start_observed = None
+                        space_pressed = input_sent and actual_down
+                        if lamps is None and lamp_factory is not None:
+                            lamps = LampRunStats(lamp_factory, lamp_library_status)
+                        if lamps is not None:
+                            lamps.observe(ts, dec.reason, space_pressed, input_interrupted=frame_interruption is not None)
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
-                            space_pressed=input_sent and actual_down, input_interrupted=frame_interruption is not None,
+                            space_pressed=space_pressed, input_interrupted=frame_interruption is not None,
                             raw_player=raw_player,
                         )
                         if frame_interruption is not None:
@@ -718,7 +737,9 @@ class BotRunner:
             if pending_settlement:
                 _submit_pending_run()
             else:
-                _submit_unsettled_observation(end_reason)
+                if lamps is not None:
+                    lamps.interrupt(end_reason)
+                _submit_unsettled_observation("stopped")
             executor.shutdown(wait=True)
             self._capture.close_thread()
             if self._debug_window:

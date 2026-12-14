@@ -122,23 +122,85 @@ class _DamageCandidate:
         })
 
 
+class LampRunStats:
+    """Keep lamp observations for a round even if the control session is interrupted."""
+
+    def __init__(self, factory: Callable[[], LampObserver], library_status: str) -> None:
+        self._library_status = library_status
+        self._observer: LampObserver | None = None
+        self._segment_open = False
+        self._failed = False
+        self._frames = 0
+        self._total_ms = 0.0
+        self._max_ms = 0.0
+        try:
+            self._observer = factory()
+        except Exception:
+            self._disable()
+
+    def _disable(self) -> None:
+        logger.exception("吊灯观察失败，本局采样已停用")
+        self._observer = None
+        self._segment_open = False
+        self._failed = True
+
+    def interrupt(self, reason: str) -> None:
+        if self._observer is None or not self._segment_open:
+            return
+        self._segment_open = False
+        try:
+            self._observer.interrupt(reason)
+        except Exception:
+            self._disable()
+
+    def observe(
+        self, tracked: TrackedState, reason: str, space_pressed: bool, *, input_interrupted: bool,
+    ) -> None:
+        observer = self._observer
+        if observer is None:
+            return
+        perc = tracked.perception
+        if input_interrupted:
+            self.interrupt(reason)
+            return
+        if perc.is_transition or perc.is_rush:
+            self.interrupt("transition" if perc.is_transition else "rush_entered")
+            return
+        self._segment_open = True
+        started = perf_counter()
+        try:
+            observer.observe(tracked, reason, space_pressed)
+        except Exception:
+            self._disable()
+        finally:
+            elapsed_ms = (perf_counter() - started) * 1000.0
+            self._frames += 1
+            self._total_ms += elapsed_ms
+            self._max_ms = max(self._max_ms, elapsed_ms)
+
+    def summary(self) -> dict:
+        evidence = {"schema_version": 1, "encounters": []}
+        if self._observer is not None:
+            try:
+                evidence = self._observer.summary()
+            except Exception:
+                self._disable()
+        return {
+            **evidence,
+            "library_status": self._library_status,
+            "observer_failed": self._failed,
+            "observation_timing": {
+                "frames": self._frames,
+                "avg_ms": self._total_ms / self._frames if self._frames else None,
+                "max_ms": self._max_ms if self._frames else None,
+            },
+        }
+
+
 class RunStats:
     """Own one round's observations until the runner submits or discards it."""
 
-    def __init__(
-        self, bot: BotConfig, vision: VisionConfig, *,
-        lamp_factory: Callable[[], LampObserver] | None = None,
-        lamp_library_status: str | None = None,
-    ) -> None:
-        self._lamp_factory = lamp_factory
-        self._lamp_library_status = lamp_library_status
-        self._lamp_observer: LampObserver | None = None
-        self._lamp_segment_open = False
-        self._lamp_failed = False
-        self._lamp_frames = 0
-        self._lamp_total_ms = 0.0
-        self._lamp_max_ms = 0.0
-
+    def __init__(self, bot: BotConfig, vision: VisionConfig) -> None:
         self._playfield = slice(vision.playfield_x1, vision.playfield_x2)
         save_enabled = bot.save_run_logs or bot.save_death_clip
         self.timing = RunTiming(bot.target_fps) if save_enabled else None
@@ -185,64 +247,8 @@ class RunStats:
     def start(self, t: float, observed: bool | None) -> None:
         self._start_t = t
         self.start_observed = observed
-        if self._lamp_factory is not None:
-            try:
-                self._lamp_observer = self._lamp_factory()
-            except Exception:
-                self._disable_lamps()
-
-    def _disable_lamps(self) -> None:
-        logger.exception("吊灯观察失败，本局采样已停用")
-        self._lamp_observer = None
-        self._lamp_segment_open = False
-        self._lamp_failed = True
-
-    def interrupt_lamps(self, reason: str) -> None:
-        if self._lamp_observer is None or not self._lamp_segment_open:
-            return
-        self._lamp_segment_open = False
-        try:
-            self._lamp_observer.interrupt(reason)
-        except Exception:
-            self._disable_lamps()
-
-    def _observe_lamps(self, tracked: TrackedState, reason: str, space_pressed: bool) -> None:
-        observer = self._lamp_observer
-        assert observer is not None
-        self._lamp_segment_open = True
-        started = perf_counter()
-        try:
-            observer.observe(tracked, reason, space_pressed)
-        except Exception:
-            self._disable_lamps()
-        finally:
-            elapsed_ms = (perf_counter() - started) * 1000.0
-            self._lamp_frames += 1
-            self._lamp_total_ms += elapsed_ms
-            self._lamp_max_ms = max(self._lamp_max_ms, elapsed_ms)
-
-    def lamp_summary(self) -> dict | None:
-        if self._lamp_factory is None:
-            return None
-        evidence = {"schema_version": 1, "encounters": []}
-        if self._lamp_observer is not None:
-            try:
-                evidence = self._lamp_observer.summary()
-            except Exception:
-                self._disable_lamps()
-        return {
-            **evidence,
-            "library_status": self._lamp_library_status,
-            "observer_failed": self._lamp_failed,
-            "observation_timing": {
-                "frames": self._lamp_frames,
-                "avg_ms": self._lamp_total_ms / self._lamp_frames if self._lamp_frames else None,
-                "max_ms": self._lamp_max_ms if self._lamp_frames else None,
-            },
-        }
 
     def break_observation(self, reason: str) -> None:
-        self.interrupt_lamps(reason)
         if self._hp_window:
             self._hp_gap_t = max(self._hp_gap_t, self._hp_window[-1][0])
         if self._pending_damage is not None:
@@ -278,13 +284,6 @@ class RunStats:
         if not perc.is_transition:
             self._terminal_frames = 0
 
-        if self._lamp_observer is not None:
-            if input_interrupted:
-                self.interrupt_lamps(decision.reason)
-            elif perc.is_transition or perc.is_rush:
-                self.interrupt_lamps("transition" if perc.is_transition else "rush_entered")
-            else:
-                self._observe_lamps(tracked, decision.reason, space_pressed)
         self._append_trace(canvas, tracked, decision, grab_ms, space_down, raw_player)
         if self.pickups is not None and not input_interrupted:
             self.pickups.observe(
@@ -491,6 +490,4 @@ class RunStats:
         }
         if self.timing is not None:
             stats["frame_timing"] = self.timing.summary()
-        if (lamps := self.lamp_summary()) is not None:
-            stats["lamp_evidence"] = lamps
         return stats
