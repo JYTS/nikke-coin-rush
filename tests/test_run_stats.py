@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.run_stats import RunStats
@@ -48,3 +50,33 @@ def test_run_stats_freezes_completed_and_pending_clips_at_their_own_tails() -> N
     ]
     assert events[0].detail == {"hp_before": 0.8, "hp_after": 0.55, "delta": 0.25}
     assert len(run.snapshot_trace()[0]) == len(entries) + 1
+
+
+@pytest.mark.parametrize(
+    ("samples", "expected"),
+    [
+        ([(0.06, .04), (0.09, .35), (0.12, .78), (0.15, .81), (0.18, .85), (0.21, .89)], 0),
+        ([(0.06, .72), (0.09, .72), (0.12, .90)], 1),
+        ([(0.06, .04), (0.09, .35), (0.12, .78), (0.15, .81), (0.34, .89)], 1),
+        ([(0.06, .04), (0.09, .35), (0.12, .78), (0.15, .81)], 1),
+    ],
+    ids=["rush-fill", "stable-hit-before-rush", "rush-too-late", "truncated-fill"],
+)
+def test_damage_waits_only_for_a_fast_rush_fill(samples, expected):
+    detector = VisionDetector()
+    frame = _jump_frame()
+    perception = detector.analyze(frame)
+    run = RunStats(BotConfig(), detector.config)
+    run.start(0.0, True)
+    for t, hp in [(0.0, .92), (0.03, .92), *samples]:
+        rush = (t, hp) == samples[-1] and hp >= .89
+        tracked = TrackedState(t, replace(perception, hp_ratio=hp, is_rush=rush), 600.0, 528.0, 0.0, True, ())
+        run.observe_playing(
+            frame, tracked, ActionDecision(False, "IDLE", "test"),
+            grab_ms=1.0, space_down=False, space_pressed=False, input_interrupted=False,
+        )
+    assert run.summary()["damage_hits"] == expected
+    hits = [event for event in run.snapshot_trace()[1] if event.kind == "damage_hit"]
+    assert len(hits) == expected
+    if hits:
+        assert hits[0].run_t == (0.09 if samples[0][1] == .72 else 0.15)

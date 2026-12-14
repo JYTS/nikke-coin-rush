@@ -829,6 +829,36 @@ def cmd_fault_eval(
             print(f"    - {comparison.event_id}{positions} | {timing}")
         if not verbose and len(comparisons) > 8:
             print(f"    另有 {len(comparisons) - 8} 条。使用全局 --verbose 展开。")
+    damage_counts = Counter(item.status for item in report.damage_comparisons)
+    print(
+        f"  历史受击片段={len(report.damage_comparisons)} | RUSH 回填疑似误报={damage_counts['rush_fill']} | "
+        f"血条持续下降={damage_counts['sustained_drop']} | 证据不足={damage_counts['insufficient']}"
+    )
+    damage_labels = {"rush_fill": "RUSH 回填疑似误报", "sustained_drop": "血条持续下降，支持受击", "insufficient": "证据不足"}
+    damage_items = report.damage_comparisons
+    for item in damage_items if verbose else damage_items[-8:]:
+        hp = f" | 帧={item.idx} 原血条={item.hp_before:.4f} → {item.hp_after:.4f}" if item.idx is not None else ""
+        if item.replay_hp is not None:
+            hp += f" 重读={item.replay_hp:.4f}"
+        if item.rush_ms is not None:
+            hp += f" | 回填谷值={item.trough:.4f} | {item.rush_ms:.1f} ms 后识别到 RUSH"
+        print(f"    - {item.event_id} | {damage_labels[item.status]}{hp}")
+    if not verbose and len(damage_items) > 8:
+        print(f"    另有 {len(damage_items) - 8} 条受击片段。使用全局 --verbose 展开。")
+
+    releases = report.release_comparisons
+    held = sum(item.replay_space_down for item in releases)
+    print(f"  原松手帧高度相差 ≥100 px={len(releases)}（去重） | 同帧重算仍按住空格={held}")
+    if releases:
+        print("  [松手帧对照] 固定画面仅提供观测与按键对照，策略成败需另行验证。")
+        for item in releases if verbose else releases[-8:]:
+            key = "按住" if item.replay_space_down else "已抬起"
+            print(
+                f"    - {item.clip_id} | 帧={item.idx} eff_y 原轨迹={item.recorded_y:.1f} → 重算={item.replay_y:.1f} px"
+                f" | 原轨迹松手 → 重算{key}（{item.replay_reason}）"
+            )
+        if not verbose and len(releases) > 8:
+            print(f"    另有 {len(releases) - 8} 条松手对照。使用全局 --verbose 展开。")
     skipped_data = [c for c in report.cases if not c.valid_frames or c.skipped_frames]
     if skipped_data:
         print("  [缺失或损坏样本数据]")

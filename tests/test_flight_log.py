@@ -147,7 +147,14 @@ def test_save_run_artifacts_replay_compatible_and_decoupled_modes(tmp_path: Path
     )
     assert run_dir is not None and run_dir.is_dir()
     assert (run_dir / "settlement.png").is_file()
-    assert (run_dir / "bot_trace.csv").is_file()
+    with (run_dir / "bot_trace.csv").open(encoding="utf-8", newline="") as f:
+        first = next(csv.DictReader(f))
+    assert first["eff_y"] == first["raw_y"] == "560.0"
+    assert first["player_detected"] == "1"
+    assert first["player_bbox"] == "425 505 465 560"
+    assert first["vy"] == "0.0"
+    assert first["is_rush"] == first["is_transition"] == "0"
+    assert first["next_ch_dist"] == ""
 
     # Replay loader compatibility + 0-based relative timestamps
     sess = load_session(run_dir)

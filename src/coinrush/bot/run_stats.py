@@ -19,6 +19,16 @@ from coinrush.vision.types import FramePerception
 _EVENT_CLIP_FRAMES = 60
 _EVENT_POST_FRAMES = 15
 _MAX_GAME_OVER_PENDING_FRAMES = 6
+RUSH_HP_CONFIRM_S = 0.15
+
+
+def looks_like_rush_hp_fill(baseline: float, trough: float, previous: float, hp: float) -> bool:
+    """The apparent hit occurs on the way back up from a collapsed bar."""
+    return baseline - trough >= 0.50 and hp - previous >= 0.02
+
+
+def confirms_rush_hp_fill(baseline: float, candidate_hp: float, rush_hp: float) -> bool:
+    return rush_hp >= baseline - 0.05 and rush_hp - candidate_hp >= 0.02
 
 
 @dataclass
@@ -30,6 +40,21 @@ class _PendingEvent:
 
     def with_clip(self, tail: list[TraceEntry]) -> RecordedEvent:
         return RecordedEvent(self.kind, self.run_t, self.detail, list(tail))
+
+
+@dataclass(frozen=True)
+class _DamageCandidate:
+    t: float
+    elapsed: float
+    baseline: float
+    hp: float
+
+    def event(self) -> _PendingEvent:
+        return _PendingEvent("damage_hit", self.elapsed, {
+            "hp_before": round(self.baseline, 4),
+            "hp_after": round(self.hp, 4),
+            "delta": round(self.baseline - self.hp, 4),
+        })
 
 
 class RunStats:
@@ -66,6 +91,7 @@ class RunStats:
         self._hp_window: deque[tuple[float, float]] = deque()
         self._damage_consecutive = 0
         self._damage_hits = 0
+        self._pending_damage: _DamageCandidate | None = None
         self._last_damage_t = float("-inf")
         self._last_non_normal_t = float("-inf")
 
@@ -82,6 +108,10 @@ class RunStats:
         self.start_observed = observed
 
     def break_observation(self, reason: str) -> None:
+        if self._pending_damage is not None:
+            self._record_damage(self._pending_damage)
+            self._hp_window.clear()
+            self._damage_consecutive = 0
         if self.timing is not None:
             self.timing.intervals.break_sequence()
         if self.pickups is not None:
@@ -127,6 +157,8 @@ class RunStats:
         self._previous_action = "IDLE"
         self._grapple_started_at = None
         self._whiff_consecutive = 0
+        if self._pending_damage is not None:
+            self._record_damage(self._pending_damage)
         self._reset_damage_window(tracked.t)
         if self._trace is not None and self._terminal_frames < _MAX_GAME_OVER_PENDING_FRAMES:
             self._terminal_frames += 1
@@ -152,31 +184,48 @@ class RunStats:
         self._last_non_normal_t = t
 
     def _observe_damage(self, t: float, elapsed: float, perc: FramePerception) -> None:
+        hp = perc.hp_ratio
+        candidate = self._pending_damage
+        if candidate is not None:
+            if t - candidate.t <= RUSH_HP_CONFIRM_S:
+                if perc.is_rush and hp is not None and confirms_rush_hp_fill(candidate.baseline, candidate.hp, hp):
+                    self._pending_damage = None
+                    self._reset_damage_window(t)
+                    return
+                if hp is None or hp >= candidate.hp - 0.02:
+                    return
+            self._record_damage(candidate)
         if perc.is_rush or perc.is_transition:
             self._reset_damage_window(t)
             return
-        hp = perc.hp_ratio
         if hp is None:
             return
 
         while self._hp_window and t - self._hp_window[0][0] > 0.25:
             self._hp_window.popleft()
         baseline = max((value for _, value in self._hp_window), default=None)
+        previous = self._hp_window[-1][1] if self._hp_window else hp
         self._hp_window.append((t, hp))
         if t - self._last_non_normal_t < 0.5 or baseline is None or not 0.08 <= baseline - hp <= 0.45:
             self._damage_consecutive = 0
             return
         self._damage_consecutive += 1
         if self._damage_consecutive >= 2 and t - self._last_damage_t >= 1.0:
-            self._damage_hits += 1
-            self._last_damage_t = t
-            self._queue_event("damage_hit", elapsed, {
-                "hp_before": round(baseline, 4),
-                "hp_after": round(hp, 4),
-                "delta": round(baseline - hp, 4),
-            })
+            candidate = _DamageCandidate(t, elapsed, baseline, hp)
+            trough = min(value for seen, value in self._hp_window if t - seen <= RUSH_HP_CONFIRM_S)
+            if looks_like_rush_hp_fill(baseline, trough, previous, hp):
+                self._pending_damage = candidate
+            else:
+                self._record_damage(candidate)
             self._hp_window.clear()
             self._damage_consecutive = 0
+
+    def _record_damage(self, candidate: _DamageCandidate) -> None:
+        self._pending_damage = None
+        self._damage_hits += 1
+        self._last_damage_t = candidate.t
+        if len(self._events) + len(self._pending) < self._event_limit:
+            self._pending.append(candidate.event())
 
     def _observe_action(self, t: float, elapsed: float, tracked: TrackedState, decision: ActionDecision) -> None:
         previous_action = self._previous_action
@@ -262,7 +311,9 @@ class RunStats:
         tail = entries[-_EVENT_CLIP_FRAMES:]
         events = list(self._events)
         events.extend(event.with_clip(tail) for event in self._pending)
-        return entries, events
+        if self._pending_damage is not None and len(events) < self._event_limit:
+            events.append(self._pending_damage.event().with_clip(tail))
+        return entries, sorted(events, key=lambda event: event.run_t)
 
     def summary(self) -> dict:
         duration_s = (
@@ -276,7 +327,7 @@ class RunStats:
             "frames": self.frames,
             "jumps": self._jumps,
             "grapples": self._grapples,
-            "damage_hits": self._damage_hits,
+            "damage_hits": self._damage_hits + int(self._pending_damage is not None),
             "grapple_whiffs": self._grapple_whiffs,
             "rush_entries": self._rush_entries,
             "max_vx": self._max_vx,
