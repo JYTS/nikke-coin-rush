@@ -458,14 +458,14 @@ class BotRunner:
                         _interrupt_observation("paused")
                         continue
 
+                    repeated_countdown = False
                     if perc.state == GameState.COUNTDOWN:
                         # A seen pause/load/terminal transition and a second nearby countdown
                         # frame are required to replace an already observed round.
-                        confirmed_restart = (
-                            (restart_transition or pending_settlement)
-                            and last_countdown_t is not None
-                            and now_t - last_countdown_t <= COUNTDOWN_MAX_GAP_S
+                        repeated_countdown = (
+                            last_countdown_t is not None and now_t - last_countdown_t <= COUNTDOWN_MAX_GAP_S
                         )
+                        confirmed_restart = (restart_transition or pending_settlement) and repeated_countdown
                         last_countdown_t = now_t
                         if (run.active or (batch is not None and batch.playing)) and not confirmed_restart:
                             perc = replace(perc, state=GameState.UNKNOWN)
@@ -558,15 +558,10 @@ class BotRunner:
                             self._ctrl.release_all()
                             _submit_unsettled_observation("new_countdown")
                             _reset_run()
-                        elif lamps is not None:
+                        elif lamps is not None and repeated_countdown:
                             _submit_unsettled_observation("new_countdown")
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
-                        if (
-                            perc.state == GameState.SETTLEMENT and not perc.is_transition
-                            and not run.active and lamps is not None
-                        ):
-                            _submit_unsettled_observation("settlement_without_active_run")
 
                     # Time the tracking, policy and dispatch path only for actual SPACE input samples.
                     decision_t0 = (
@@ -655,6 +650,12 @@ class BotRunner:
                             last_settlement_canvas = canvas.copy()
                         if batch_ready or is_settlement_ready(canvas, vcfg):
                             _submit_pending_run()
+                    elif (
+                        perc.state == GameState.SETTLEMENT and not perc.is_transition
+                        and not run.active and lamps is not None and is_settlement_ready(canvas, vcfg)
+                    ):
+                        # A pause card can briefly look like the settlement screen.
+                        _submit_unsettled_observation("settlement_without_active_run")
 
                     if pending_settlement and (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
                         _submit_pending_run()

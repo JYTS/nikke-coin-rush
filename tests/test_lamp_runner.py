@@ -31,7 +31,7 @@ def _playing(edge: int, **changes) -> FramePerception:
 
 def _run_synthetic(
     monkeypatch, out_root, *, save: bool = True, clip: bool = False, enabled: bool = True,
-    restart_after_focus: bool = False,
+    after_focus: str | None = None,
 ):
     cfg = AppConfig()
     cfg.recording.dir = str(out_root)
@@ -42,16 +42,23 @@ def _run_synthetic(
         _playing(650), _playing(625),
         _playing(600, is_rush=True),
         _playing(630),
-        _playing(650), _playing(625),
-        _playing(600, state=GameState.GAME_OVER_PENDING),
+        _playing(650), _playing(625), _playing(600),
+        _playing(575, state=GameState.GAME_OVER_PENDING),
         _playing(580, state=GameState.SETTLEMENT),
         _playing(600, state=GameState.COUNTDOWN),
         _playing(620), _playing(595),
         _playing(580, state=GameState.PAUSED),
         _playing(650),
     ]
-    if restart_after_focus:
-        frames[7] = replace(frames[7], state=GameState.COUNTDOWN)
+    if after_focus == "restart":
+        frames[7:7] = [_playing(650, state=GameState.COUNTDOWN)] * 2
+    elif after_focus == "false_countdown":
+        frames.insert(7, _playing(650, state=GameState.COUNTDOWN))
+    elif after_focus == "false_settlement":
+        frames[7:7] = [
+            _playing(650, state=GameState.SETTLEMENT), _playing(645, state=GameState.PAUSED),
+            _playing(700), _playing(675),
+        ]
     index = -1
     clock = 1.0
     stopped = False
@@ -70,7 +77,7 @@ def _run_synthetic(
         return TrackedState(t, perc, 600, perc.player.feet_y, 0, False, perc.chandeliers)
 
     def choose(tracked):
-        decision = ActionDecision(index in {0, 1, 4, 6, 7, 12, 13, 15}, "IDLE", str(index))
+        decision = ActionDecision(index in {0, 1, 4, 6, 7, 13, 14, 16}, "IDLE", str(index))
         decisions.append((tracked, decision))
         return decision
 
@@ -86,7 +93,9 @@ def _run_synthetic(
             stopped = True
 
     monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
-    monkeypatch.setattr(runner_module, "is_settlement_ready", lambda *_: True)
+    monkeypatch.setattr(
+        runner_module, "is_settlement_ready", lambda *_: after_focus != "false_settlement" or index != 7,
+    )
     controller = KeyController(
         backend=backend, is_foreground=lambda: foreground,
         humanizer=Humanizer(HumanizerConfig(enabled=False)), register_atexit=False,
@@ -163,11 +172,12 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
         ("observe", "0", True), ("observe", "1", False), ("interrupt", "transition"),
         ("observe", "3", False), ("observe", "4", True), ("interrupt", "rush_entered"),
         ("observe", "6", True), ("interrupt", "focus_lost"),
-        ("observe", "7", True), ("observe", "8", False), ("interrupt", "game_over_pending"),
+        ("observe", "7", True), ("observe", "8", False), ("observe", "9", False),
+        ("interrupt", "game_over_pending"),
     ]
     assert observers[1].calls == [
-        ("observe", "12", True), ("observe", "13", False), ("interrupt", "paused"),
-        ("observe", "15", True), ("interrupt", "stopped"),
+        ("observe", "13", True), ("observe", "14", False), ("interrupt", "paused"),
+        ("observe", "16", True), ("interrupt", "stopped"),
     ]
 
     report = summarize_runs(on, include_lamps=True)
@@ -184,7 +194,7 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
     else:
         assert finished["prediction"] == "unknown"
     assert finished["actual_next_ms"] is None
-    assert settled["observation_timing"]["frames"] == 7
+    assert settled["observation_timing"]["frames"] == 8
     assert settled["observation_timing"]["max_ms"] >= settled["observation_timing"]["avg_ms"] >= 0
     for evidence in [settled, *(part["lamp_evidence"] for part in sidecars)]:
         assert evidence["library_status"] == library_status
@@ -197,7 +207,7 @@ def test_runner_lamp_observation_preserves_actions_and_separates_segments(monkey
 
 def test_countdown_after_focus_keeps_earlier_round_in_partial_records(monkeypatch, tmp_path):
     monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")
-    _run_synthetic(monkeypatch, tmp_path, restart_after_focus=True)
+    _run_synthetic(monkeypatch, tmp_path, after_focus="restart")
 
     report = summarize_runs(tmp_path, include_lamps=True)
     summary, = report["records"]
@@ -208,6 +218,19 @@ def test_countdown_after_focus_keeps_earlier_round_in_partial_records(monkeypatc
         "transition", "rush_entered", "focus_lost",
     ]
     assert stopped["ended_by"] == "stopped"
+
+
+@pytest.mark.parametrize("after_focus", ["false_countdown", "false_settlement"])
+def test_unconfirmed_scene_change_keeps_earlier_lamp_segments(monkeypatch, tmp_path, after_focus):
+    monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")
+    _run_synthetic(monkeypatch, tmp_path, after_focus=after_focus)
+
+    report = summarize_runs(tmp_path, include_lamps=True)
+    summary, = report["records"]
+    assert [entry["end_reason"] for entry in summary["lamp_evidence"]["encounters"]] == [
+        "transition", "rush_entered", "focus_lost", "game_over_pending",
+    ]
+    assert [part["ended_by"] for part in report["unfinished_lamp_observations"]] == ["stopped"]
 
 
 def test_runner_with_only_clip_saving_records_lamps(monkeypatch, tmp_path):
@@ -225,6 +248,21 @@ def test_lamp_recording_can_be_disabled_in_config(tmp_path):
     cfg = load_config(path)
     assert cfg.bot.save_lamp_evidence is False
     assert cfg.bot.save_run_logs is True
+
+
+def test_lamp_observer_failure_preserves_input_and_key_release(monkeypatch, tmp_path):
+    class BrokenObserver(lamp_layout.LampObserver):
+        def observe(self, *_args):
+            raise RuntimeError("synthetic observer failure")
+
+    monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(lamp_layout, "LampObserver", BrokenObserver)
+    without_observer = _run_synthetic(monkeypatch, tmp_path / "off", enabled=False)
+    assert _run_synthetic(monkeypatch, tmp_path / "on") == without_observer
+    report = summarize_runs(tmp_path / "on", include_lamps=True)
+    evidence = report["records"][0]["lamp_evidence"]
+    assert evidence["observer_failed"] is True
+    assert evidence["encounters"] == []
 
 
 def test_runner_never_reads_lamp_library_with_all_saving_disabled(monkeypatch, tmp_path):
