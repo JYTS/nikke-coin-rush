@@ -175,7 +175,9 @@ def test_library_validates_version_and_numbers(tmp_path):
     assert load_library(path) == (row,)
     for raw in (r'{"schema_version":true,"samples":[]}', r'{"schema_version":2,"samples":[]}',
                 r'{"schema_version":1,"samples":[],"extra":NaN}',
-                r'{"schema_version":1,"samples":[],"extra":1e999}', r'[]'):
+                r'{"schema_version":1,"samples":[],"extra":1e999}', r'[]',
+                '{"schema_version":1,"samples":[],"extra":' + "[" * 1500 + "]" * 1500 + '}',
+                json.dumps({"schema_version": 1, "samples": [sample("bad", delay=1e308).record()]})):
         path.write_text(raw, encoding="utf-8")
         with pytest.raises(ValueError):
             load_library(path)
@@ -288,3 +290,20 @@ def test_oversized_conflicting_library_abstains_without_discarding_branches(monk
     result = recommend(prior[0].feature, (*prior, sample("s", "single")))
     assert result["refusal"] == "too_many_competing_samples"
     assert result["prediction"] == "unknown"
+
+
+def test_shielded_leading_region_leaves_late_lamp_unknown_even_after_landing():
+    feature = LampFeature(260, 310, frozenset(), frozenset())
+    observer = LampObserver(VisionConfig(), tuple(sample(str(i), feature=feature) for i in range(3)))
+    for i in range(21):
+        edge, bank = 700 - i * 32, 1040 - i * 32
+        x = edge + 260
+        landing = bank < 438
+        ts = frame(i * .04, edge, bank, (x,) if 375 < x < 925 else (),
+                   feet=562 if landing else 430, grounded=landing)
+        shielded = replace(ts.perception.player, shielded=True)
+        send(observer, replace(ts, perception=replace(ts.perception, player=shielded)))
+    [encounter] = observer.summary()["encounters"]
+    assert encounter["outcome"] == "crossed"
+    assert (encounter["prediction"], encounter["observed"]) == ("unknown", "unknown")
+    assert encounter["refusal"] == "leading_lamp_unobserved"
