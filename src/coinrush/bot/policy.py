@@ -15,6 +15,10 @@ from coinrush.vision.types import Chandelier, Collectible, FramePerception, Game
 # Nominal ground impulse from the closed-loop model. Both interception and
 # readiness use the same arc, with extra observation frames reserved for safety.
 _GROUND_JUMP_VY_PX_S = -1080.0
+# The visible claw rises about 1.19 px per forward pixel, from a line
+# passing 32 px below the shield center at the player's reference x.
+_SHIELD_CLAW_SLOPE = 1.19
+_SHIELD_CLAW_REF_Y_OFFSET_PX = 32.0
 _COIN_SCORE = {"gold_coin": total_score(0, 1, 0), "silver_coin": total_score(0, 0, 1)}
 
 
@@ -36,8 +40,9 @@ def _ray_intercepts_chandelier(
     max_catch_y: float,
     *,
     catch_top_ratio: float = 0.22,
+    claw_slope: float = 1.0,
 ) -> bool:
-    """Simulate the 45-degree claw trajectory and return True on safe chandelier intercept."""
+    """Project the claw against the moving chandelier and the safe catch height."""
     x_hand = float(ref_x) + cfg.grapple_hand_dx_px
     ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
     ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
@@ -58,7 +63,7 @@ def _ray_intercepts_chandelier(
         if y_feet > max_catch_y:
             return False
         x_claw = x_hand + cfg.grapple_claw_vx_px_s * (t - cfg.grapple_input_lag_s)
-        y_claw = (y_feet - cfg.grapple_hand_dy_px) - (x_claw - x_hand)
+        y_claw = (y_feet - cfg.grapple_hand_dy_px) - claw_slope * (x_claw - x_hand)
         if y_catch_lo <= y_claw <= y_catch_hi:
             cx1 = float(ch.bbox.x1) - vx * t
             cx2 = float(ch.bbox.x2) - vx * t
@@ -96,12 +101,15 @@ class BotPolicy:
     def reset(self) -> None:
         self._state = "IDLE"
         self._last_jump_start_t = -math.inf
+        self._last_jump_was_cliff = False
         self._tap_release_t = -math.inf
         self._jump_release_t = -math.inf
         self._grapple_start_t = -math.inf
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
         self._prev_ts_t: float | None = None
+        self._prev_shield_y: float | None = None
+        self._prev_shield_vy: float | None = None
         self._latched_hold_jitter_s = 0.0
         self._latched_dist_jitter_px = self._sample_dist_jitter()
 
@@ -121,6 +129,22 @@ class BotPolicy:
         if not self._cfg.enable_human_jitter or self._cfg.hold_jitter_s <= 0.0:
             return 0.0
         return self._rng.uniform(-self._cfg.hold_jitter_s, self._cfg.hold_jitter_s)
+
+    def _shield_velocity(
+        self, dt: float | None, shield_y: float | None,
+    ) -> tuple[float | None, float | None]:
+        """Return the observed shield speed and a conservative speed for aiming."""
+        prev_y, prev_vy = self._prev_shield_y, self._prev_shield_vy
+        self._prev_shield_y, self._prev_shield_vy = shield_y, None
+        if shield_y is None or prev_y is None or dt is None:
+            return None, None
+        g = self._cfg.gravity_px_s2
+        observed_vy = (shield_y - prev_y) / dt + 0.5 * g * dt
+        self._prev_shield_vy = observed_vy
+        if prev_vy is None:
+            return observed_vy, observed_vy
+        # One noisy circle fit cannot accelerate the jump arc faster than gravity.
+        return observed_vy, min(observed_vy, prev_vy + g * dt)
 
     def _has_laser_in(self, p: FramePerception, lo: float, hi: float) -> bool:
         return any(
@@ -325,6 +349,11 @@ class BotPolicy:
             self.reset()
             return ActionDecision(False, "IDLE", "transition_wait")
 
+        shield_y = p.player.shield_center_y
+        dt = ts.t - prev_t if prev_t is not None else 0.0
+        shield_dt = dt if 0.008 <= dt <= 0.070 else None
+        shield_vy, shield_aim_vy = self._shield_velocity(shield_dt, shield_y)
+
         base_grapple_max = min(
             max(cfg.grapple_max_dist_px, 345.0),
             cfg.grapple_max_dist_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * cfg.grapple_vx_lead_s,
@@ -522,29 +551,61 @@ class BotPolicy:
 
                     ray_max_catch_y = cfg.grapple_safe_catch_y if fast_fall_near_cliff else max_catch_y
                     catch_top_ratio = 0.12 if fast_fall_near_cliff else 0.22
-                    has_target_ch = any(
-                        not (ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0)
-                        and (
-                            (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
-                            or (
-                                (
-                                    ray_lo <= ch.dist_px <= eff_air_hi
-                                    or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
-                                )
+                    near_cliff_apex = (
+                        self._last_jump_was_cliff
+                        and not p.is_rush
+                        and not p.has_ground_under_player
+                        and shield_dt is not None
+                        and -700.0 <= (eff_vy if shield_vy is None else shield_vy) < 600.0
+                        and _GROUND_JUMP_VY_PX_S + cfg.gravity_px_s2 * (ts.t - self._last_jump_start_t) <= 400.0
+                    )
+                    shield_ray_hi = (
+                        max(base_grapple_max, ray_hi)
+                        if shield_aim_vy is not None and shield_aim_vy >= 300.0
+                        and (ts.t - self._jump_release_t) >= 0.14
+                        else base_grapple_max
+                    )
+                    has_target_ch = False
+                    for ch in ts.valid_chandeliers:
+                        if ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0:
+                            continue
+                        if near_cliff_apex and shield_y is not None and ch.dist_px > 0.85 * base_grapple_max:
+                            # Use the independently observed arc for distant lamps. Give
+                            # a newly observed shield one frame to establish its velocity.
+                            shield_ray_y = (
+                                shield_y + cfg.grapple_hand_dy_px + _SHIELD_CLAW_REF_Y_OFFSET_PX
+                                - _SHIELD_CLAW_SLOPE * cfg.grapple_hand_dx_px
+                            )
+                            has_target_ch = (
+                                shield_aim_vy is not None
+                                and ch.dist_px <= shield_ray_hi
                                 and _ray_intercepts_chandelier(
-                                    ray_y,
-                                    eff_vy,
-                                    ts.vx_px_s,
-                                    self._ref_x,
-                                    ch,
-                                    cfg,
-                                    ray_max_catch_y,
-                                    catch_top_ratio=catch_top_ratio,
+                                    shield_ray_y, shield_aim_vy, ts.vx_px_s, self._ref_x, ch, cfg,
+                                    cfg.grapple_safe_catch_y, catch_top_ratio=0.30, claw_slope=_SHIELD_CLAW_SLOPE,
                                 )
                             )
-                        )
-                        for ch in ts.valid_chandeliers
-                    )
+                        else:
+                            has_target_ch = (
+                                (in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
+                                or (
+                                    (
+                                        ray_lo <= ch.dist_px <= eff_air_hi
+                                        or (allow_ray_extend and eff_air_hi < ch.dist_px <= eff_ray_hi)
+                                    )
+                                    and _ray_intercepts_chandelier(
+                                        ray_y,
+                                        eff_vy,
+                                        ts.vx_px_s,
+                                        self._ref_x,
+                                        ch,
+                                        cfg,
+                                        ray_max_catch_y,
+                                        catch_top_ratio=catch_top_ratio,
+                                    )
+                                )
+                            )
+                        if has_target_ch:
+                            break
                 if has_target_ch:
                     worth = (
                         p.is_rush
@@ -665,6 +726,7 @@ class BotPolicy:
                 tap_dur = self._sample_tap_duration()
                 self._state = "JUMP_TAP"
                 self._last_jump_start_t = ts.t
+                self._last_jump_was_cliff = reason == "jump_cliff"
                 self._tap_release_t = ts.t + tap_dur
                 return ActionDecision(True, "JUMP_TAP", reason, pickup_target=pickup_target)
 

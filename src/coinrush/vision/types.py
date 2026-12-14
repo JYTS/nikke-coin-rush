@@ -74,6 +74,7 @@ class PlayerState:
     feet_y: float | None
     on_ground: bool
     shielded: bool
+    shield_center_y: float | None = None
 
 
 @dataclass(frozen=True)
