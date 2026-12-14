@@ -623,7 +623,7 @@ class BotPolicy:
                                 )
                                 or (
                                     steep_ray_y is not None
-                                    and cfg.grapple_min_dist_px <= ch.dist_px <= emergency_hi
+                                    and cfg.grapple_min_dist_px <= ch.dist_px <= eff_air_hi
                                     and _ray_intercepts_chandelier(
                                         steep_ray_y, eff_vy, ts.vx_px_s, self._ref_x, ch, cfg,
                                         ray_max_catch_y, claw_slope=_SHIELD_CLAW_SLOPE,

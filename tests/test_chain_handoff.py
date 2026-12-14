@@ -57,6 +57,13 @@ def test_laser_handoff_can_catch_before_distance_only_window() -> None:
     assert decision.reason == "grapple_chandelier"
 
 
+def test_laser_handoff_keeps_reachable_lamp_beyond_the_emergency_distance() -> None:
+    policy = _released_after_swing()
+    assert not policy.step(_airborne(0.917, 343, 797.0, 344, lamp_bottom=332, vx=740.0)).desired_space_down
+    decision = policy.step(_airborne(0.941, 375, 1009.0, 331, lamp_bottom=333, vx=740.0))
+    assert decision.reason == "grapple_chandelier"
+
+
 def test_laser_handoff_rejects_late_distance_only_shot() -> None:
     policy = _released_after_swing()
     decision = policy.step(_airborne(0.980, 412, 1099.0, 199, lamp_bottom=333, vx=810.0))
