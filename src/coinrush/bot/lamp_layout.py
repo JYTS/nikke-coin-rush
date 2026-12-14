@@ -26,6 +26,7 @@ _LAMP_WIDTH = 146.0
 _MIN_LAMP_SPACING = 105.0
 _PREDICTION_DISTANCE = 275.0
 _MAX_FRAME_GAP = 0.15
+_MAX_SCENE_S = 8.0
 _CELL_X, _CELL_Y = 19.35, 38.65
 _COIN_GRID_Y0 = 206
 _COIN_GRID_Y_ROWS = 10
@@ -99,7 +100,7 @@ class LampSample:
             raise ValueError("invalid lamp sample")
         if observed == "multi":
             next_ms, next_px = _number(next_ms), _number(next_px)
-            if next_ms <= 0 or next_px < _MIN_LAMP_SPACING:
+            if not 0 < next_ms <= _MAX_SCENE_S * 1000 or not _MIN_LAMP_SPACING <= next_px <= 10_000:
                 raise ValueError("invalid next lamp geometry or timing")
         elif next_ms is not None or next_px is not None:
             raise ValueError("single lamp sample has next lamp evidence")
@@ -124,12 +125,14 @@ def load_library(path: Path) -> tuple[LampSample, ...] | None:
     try:
         data = json.loads(raw, parse_float=lambda value: _number(float(value)),
                           parse_constant=lambda value: _number(float(value)))
+        if not isinstance(data, dict) or data.keys() != {"schema_version", "samples"}:
+            raise ValueError("invalid lamp layout library structure")
         if type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION:
             raise ValueError("unsupported lamp layout library version")
         if not isinstance(data["samples"], list) or len(data["samples"]) > MAX_LIBRARY_SAMPLES:
             raise ValueError("invalid lamp layout library samples")
         return tuple(LampSample.from_record(row) for row in data["samples"])
-    except (TypeError, KeyError, OverflowError) as exc:
+    except (TypeError, KeyError, OverflowError, RecursionError) as exc:
         raise ValueError("invalid lamp layout library") from exc
 
 
@@ -308,7 +311,7 @@ class LampObserver:
                   and p.has_ground_under_player
                   and scene.origin - scene.travel < self._vision.ref_player_x - 50):
                 self._finish("interrupted", "void_unconfirmed")
-            elif ts.t - scene.start_t > 8.0:
+            elif ts.t - scene.start_t > _MAX_SCENE_S:
                 self._finish("interrupted", "scene_timeout")
         self._last_vx = vx
 
@@ -512,8 +515,16 @@ class LampObserver:
             lamp.offset > first.offset and (scene.bank is None or lamp.offset < scene.bank + 15)
             for lamp in scene.lamps if lamp is not first
         )
-        scene.recommendation = ({"refusal": "next_already_visible"} if other_lamp_visible
-                                else recommend(scene.feature, self._library))
+        if other_lamp_visible:
+            scene.recommendation = {"refusal": "next_already_visible"}
+        elif not self._covered(scene, -25, first.offset - _MIN_LAMP_SPACING):
+            scene.recommendation = {"refusal": "leading_lamp_unobserved"}
+        else:
+            scene.recommendation = recommend(scene.feature, self._library)
+
+    @staticmethod
+    def _covered(scene: _Scene, lo: float, hi: float) -> bool:
+        return hi <= lo or any(start <= lo and end >= hi for start, end in scene.clear_spans)
 
     def _finish(self, outcome: str, reason: str | None) -> None:
         if self._scene is not None:
@@ -537,10 +548,9 @@ class LampObserver:
                         and (scene.bank is None or lamp.offset < scene.bank)),
                        key=lambda lamp: lamp.offset)
         first = lamps[0] if lamps else None
-        complete_scan = first is not None and scene.bank is not None and (
-            scene.bank + 15 <= first.offset + _MIN_LAMP_SPACING
-            or any(lo <= first.offset + _MIN_LAMP_SPACING and hi >= scene.bank + 15
-                   for lo, hi in scene.clear_spans)
+        complete_scan = (first is not None and scene.bank is not None
+                         and self._covered(scene, -25, first.offset - _MIN_LAMP_SPACING)
+                         and self._covered(scene, first.offset + _MIN_LAMP_SPACING, scene.bank + 15)
         )
         observed = "unknown"
         if len(lamps) >= 2:

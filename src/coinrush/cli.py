@@ -896,6 +896,45 @@ def cmd_fault_eval(
     return 0
 
 
+def cmd_lamp_eval(
+    cfg: AppConfig, recordings_dir: Path | None, through: str | None,
+    last_n: int | None, json_output: bool, export: Path | None,
+) -> int:
+    from coinrush.bot.lamp_eval import evaluate_lamps, export_library
+
+    root = recordings_dir or Path(cfg.recording.dir)
+    try:
+        report, samples = evaluate_lamps(root, cfg.vision, cfg.bot, through=through, last_n=last_n)
+        if not any(report["sources"].get(source) for source in ("digital", "tail")):
+            print(f"[错误] 未找到可用的吊灯录制数据。目录为 {root}", file=sys.stderr)
+            return 2
+        if export is not None:
+            export_library(export, root, samples)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 吊灯回测或导出失败。{exc}", file=sys.stderr)
+        return 2
+    if json_output:
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    print(f"共扫描 {len(report['runs'])} 局，建库 {report['training_samples']} 条"
+          f"（{report['training_runs']} 个独立局）")
+    for kind, name in (("cliff", "跨崖"), ("laser", "激光")):
+        scene = report[kind]
+        print(f"  {name} {scene['encounters']} 段，核定多灯 {scene['observed_multi']}，"
+              f"单灯 {scene['observed_single']}，未知 {scene['observed_unknown']}")
+        if kind == "cliff":
+            print(f"  提前提示多灯 {scene['predicted_multi']}，"
+                  f"后续检出 {scene['confirmed_multi']}，误报 {scene['false_multi']}，"
+                  f"未核定 {scene['unverified_multi']}，漏报 {scene['missed_multi']}")
+            if scene["timed_predictions"]:
+                print(f"  提前量中位数 {scene['lead_median_ms']:.1f} ms，"
+                      f"绝对误差中位数 {scene['error_median_ms']:.1f} ms，"
+                      f"最大 {scene['error_max_ms']:.1f} ms")
+    if export is not None:
+        print(f"已导出吊灯库到 {export}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -952,6 +991,13 @@ def build_parser() -> argparse.ArgumentParser:
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
+
+    lamp_p = sub.add_parser("lamp-eval", help="按局顺序回测跨崖吊灯提示及下一盏灯首次可见时间")
+    lamp_p.add_argument("--recordings-dir", type=Path, help="录制目录，默认使用配置")
+    lamp_p.add_argument("--through", help="纳入截至指定本地时间的跑局（YYYYMMDD-HHMMSS）")
+    lamp_p.add_argument("--last", type=int, help="仅使用所选范围内最近 N 局")
+    lamp_p.add_argument("--json", action="store_true", help="输出含逐段观察和拒判原因的 JSON")
+    lamp_p.add_argument("--export", type=Path, help="导出版本化吊灯库到新的 JSON 文件")
 
     fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
     fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
@@ -1026,6 +1072,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             recheck_ocr=args.recheck_ocr, json_output=args.json, show_review=args.review,
             show_timing=args.timing, show_pickups=args.pickups,
         )
+    if args.command == "lamp-eval":
+        return cmd_lamp_eval(cfg, args.recordings_dir, args.through, args.last, args.json, args.export)
     if args.command == "fault-eval":
         return cmd_fault_eval(
             cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through, verbose=args.verbose,
