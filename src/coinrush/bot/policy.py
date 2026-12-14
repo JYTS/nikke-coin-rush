@@ -108,6 +108,8 @@ class BotPolicy:
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
         self._prev_ts_t: float | None = None
+        self._was_in_rush: bool | None = None
+        self._prev_rush_air: tuple[float, float] | None = None
         self._prev_shield_y: float | None = None
         self._prev_shield_vy: float | None = None
         self._latched_hold_jitter_s = 0.0
@@ -294,7 +296,7 @@ class BotPolicy:
             return "jump_safe_coins", None
         return None, None
 
-    def _rush_coin_jump(self, ts: TrackedState) -> bool:
+    def _rush_coin_jump(self, ts: TrackedState, lamps: tuple[Chandelier, ...]) -> bool:
         feet_y = ts.eff_feet_y
         if (
             not ts.grounded or not ts.perception.has_ground_under_player or feet_y is None
@@ -322,7 +324,7 @@ class BotPolicy:
                     and item.bbox.y2 >= ch.bbox.y1
                     and ch.bbox.x1 <= item.bbox.cx <= ch.bbox.x2 + 0.18 * ts.vx_px_s
                 )
-                for ch in ts.valid_chandeliers
+                for ch in lamps
                 if 120.0 <= ch.dist_px <= 420.0
             ),
             default=0,
@@ -349,8 +351,33 @@ class BotPolicy:
             self.reset()
             return ActionDecision(False, "IDLE", "transition_wait")
 
-        shield_y = p.player.shield_center_y
+        if self._was_in_rush is not None and p.is_rush != self._was_in_rush:
+            self.reset()
+            self._was_in_rush = p.is_rush
+            return ActionDecision(False, "IDLE", "rush_boundary_wait")
+        self._was_in_rush = p.is_rush
+
         dt = ts.t - prev_t if prev_t is not None else 0.0
+        rush_aim_ok = True
+        verified_rush_fall = False
+        if p.is_rush:
+            feet_y = ts.eff_feet_y
+            prev_rush_air = self._prev_rush_air
+            self._prev_rush_air = None
+            rush_aim_ok = False
+            if p.player.detected and not ts.grounded and feet_y is not None:
+                self._prev_rush_air = (feet_y, eff_vy)
+                rush_aim_ok = not p.rush_ending
+                if prev_rush_air is not None and 0.0 < dt <= 0.07 and eff_vy > 600.0:
+                    expected_y, _ = predict_ballistic_y(
+                        *prev_rush_air, dt, cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+                    )
+                    # A somersault can move the detected feet well below the
+                    # ballistic arc for one frame, before the claw changes pose.
+                    rush_aim_ok = rush_aim_ok and feet_y <= expected_y + 40.0
+                    verified_rush_fall = prev_rush_air[1] >= 400.0
+
+        shield_y = p.player.shield_center_y
         shield_dt = dt if 0.008 <= dt <= 0.070 else None
         shield_vy, shield_aim_vy = self._shield_velocity(shield_dt, shield_y)
 
@@ -486,6 +513,7 @@ class BotPolicy:
             (self._state == "AIRBORNE" or not ts.grounded)
             and (ts.t - self._jump_release_t) >= cfg.grapple_after_jump_min_s
             and (ts.t - self._grapple_release_t) >= cfg.grapple_release_cooldown_s
+            and rush_aim_ok
         ):
             eff_min_player_y = (
                 min(cfg.grapple_min_player_y, 270.0)
@@ -604,7 +632,11 @@ class BotPolicy:
                             )
                         else:
                             has_target_ch = (
-                                (not laser_handoff and in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi)
+                                (
+                                    not laser_handoff
+                                    and in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi
+                                    and (not p.is_rush or verified_rush_fall)
+                                )
                                 or (
                                     (
                                         ray_lo <= ch.dist_px <= eff_air_hi
@@ -683,20 +715,23 @@ class BotPolicy:
             reason: str | None = None
             pickup_target: Collectible | None = None
             if p.is_rush:
-                if self._experimental_rush_routing and self._rush_coin_jump(ts):
+                feet_y = ts.eff_feet_y
+                if not ts.grounded or feet_y is None or not p.player.detected:
+                    return ActionDecision(False, self._state, "hold_none")
+                lamps = () if p.rush_ending else ts.valid_chandeliers
+                if self._experimental_rush_routing and self._rush_coin_jump(ts, lamps):
                     reason = "jump_rush_coins"
                 elif any(
                     (cfg.grapple_min_dist_px + ch_lead + dj)
                     <= ch.dist_px
                     <= (base_grapple_max + ch_lead + dj)
-                    for ch in ts.valid_chandeliers
+                    for ch in lamps
                 ):
                     reason = "jump_rush_chandelier"
                 elif (
                     not self._experimental_rush_routing
-                    and ts.grounded
                     and rush_post_land_ok
-                    and not any(120.0 <= ch.dist_px <= 420.0 for ch in ts.valid_chandeliers)
+                    and not any(120.0 <= ch.dist_px <= 420.0 for ch in lamps)
                     and any(
                         c.kind in ("gold_coin", "silver_coin")
                         and 345.0 <= c.bbox.cy < 495.0

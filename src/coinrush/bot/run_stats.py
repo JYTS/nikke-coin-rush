@@ -58,6 +58,7 @@ class RunStats:
         self._grapples = 0
         self._previous_action = "IDLE"
         self._grapple_started_at: float | None = None
+        self._grapple_started_in_rush = False
         self._whiff_consecutive = 0
         self._grapple_whiffs = 0
         self._last_whiff_t = float("-inf")
@@ -187,11 +188,16 @@ class RunStats:
             if previous_action != "GRAPPLING":
                 self._grapples += 1
                 self._grapple_started_at = t
+                self._grapple_started_in_rush = tracked.perception.is_rush
         else:
             self._grapple_started_at = None
 
+        p = tracked.perception
         feet_y = tracked.eff_feet_y
-        if feet_y is None or feet_y < 520.0:
+        if (
+            p.is_transition or self._grapple_started_in_rush != p.is_rush
+            or feet_y is None or feet_y < 520.0
+        ):
             self._whiff_consecutive = 0
             return
         entered_t = self._grapple_started_at
