@@ -22,6 +22,7 @@ class TrackedState:
     floor_y: float = VisionConfig().floor_surface_y
     floor_contact: bool = False
     fast_fall_near_floor: bool = False
+    obstacle_right_limit_x: int = VisionConfig().playfield_x2 - 4
 
 
 def predict_ballistic_y(
@@ -72,6 +73,7 @@ class PerceptionTracker:
         self._last_feet_t: float | None = None
         self._last_player_center_y: float | None = None
         self._floor_pose: tuple[float, float] | None = None
+        self._standing_center_y: float | None = None
         self._last_eff_feet_y: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
@@ -274,22 +276,31 @@ class PerceptionTracker:
         prior_floor_pose = self._floor_pose
         self._floor_pose = None
         if not perception.is_rush and perception.has_ground_under_player and prior_feet_y is not None:
-            floor_contact = (
-                not is_outlier
-                and raw_y is not None
-                and abs(raw_y - floor_y) <= 2.0
-                and player_box is not None
-                and prior_center_y is not None
+            if (
+                not is_outlier and raw_y is not None and abs(raw_y - floor_y) <= 2.0
+                and player_box is not None and prior_center_y is not None
                 and 0.008 <= sample_age <= 0.070
-                and (
-                    (prior_feet_y >= floor_y - 2.0 and abs(player_box.cy - prior_center_y) <= 3.0)
+            ):
+                center_delta = player_box.cy - prior_center_y
+                # Airborne pose changes can bring the feet to the line while
+                # the body is still high. Check the center against the standing
+                # pose (nominal player height is 55px before calibration).
+                standing_center_y = self._standing_center_y
+                if standing_center_y is None:
+                    standing_center_y = floor_y - 27.5
+                floor_contact = (
+                    (
+                        prior_feet_y >= floor_y - 2.0
+                        and abs(center_delta) <= 3.0
+                        and player_box.cy >= standing_center_y - 1.0
+                    )
                     or (
                         floor_y - prior_feet_y <= cfg.max_fall_vy_px_s * sample_age + 8.0
-                        and player_box.cy - prior_center_y >= 3.0
+                        and 3.0 <= center_delta <= cfg.max_fall_vy_px_s * sample_age + 3.0
                         and self._vy_ema >= -120.0
+                        and player_box.cy >= standing_center_y - 1.0
                     )
                 )
-            )
             if (
                 not is_outlier and raw_y is not None and raw_y >= floor_y - 42.0
                 and player_box is not None
@@ -301,7 +312,10 @@ class PerceptionTracker:
                         self._floor_pose = prior_floor_pose
                         # The bottom of a short running contour may never
                         # reach the floor line. A steady pose can confirm it.
-                        floor_contact = floor_contact or t - pose_t >= 0.105
+                        if t - pose_t >= 0.105:
+                            floor_contact = True
+                            if abs(raw_y - floor_y) <= 2.0:
+                                self._standing_center_y = pose_center_y
                 if self._floor_pose is None:
                     self._floor_pose = (t, center_y)
             approach_vy = self._vy_ema if bridged_vy is None else bridged_vy
@@ -312,6 +326,16 @@ class PerceptionTracker:
                 and 0.008 <= sample_age <= 0.070
                 and approach_vy >= 950.0
             )
+
+        if (
+            self._prev_t is None
+            and not perception.is_rush
+            and perception.has_ground_under_player
+            and raw_y is not None
+            and abs(raw_y - floor_y) <= 2.0
+            and player_box is not None
+        ):
+            self._standing_center_y = player_box.cy
 
         if perception.is_rush:
             land_y_min = max(cfg.grounded_y_min, 512.0)
@@ -428,4 +452,5 @@ class PerceptionTracker:
             floor_y=floor_y,
             floor_contact=floor_contact,
             fast_fall_near_floor=fast_fall_near_floor,
+            obstacle_right_limit_x=vcfg.playfield_x2 - 4,
         )

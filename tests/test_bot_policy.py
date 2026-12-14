@@ -1213,22 +1213,28 @@ def _approach_swing_obstacle(
     observations: list[tuple[int | None, int, float | None, str]],
     *,
     obstacle_width: int | None = None,
+    missing_obstacle_frame: int | None = None,
+    final_frame_time: float | None = None,
+    speed: float = 730.0,
 ) -> list[ActionDecision]:
-    cfg = BotConfig(default_vx_px_s=730.0, enable_human_jitter=False)
+    cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
     tracker = PerceptionTracker(cfg)
     policy = BotPolicy(cfg)
     lamp = Chandelier(BBox(685, 252, 831, 325), 758.0, 325.0, 313.0)
     decisions = []
     for index, (feet, dx, center, kind) in enumerate(observations):
         top, width = (539, 230) if kind == "laser" else (527, 50)
-        ob = Obstacle(kind, BBox(445 + dx, top, 445 + dx + (obstacle_width or width), 552), float(dx))
+        right_x = min(VisionConfig().playfield_x2 - 4, 445 + dx + (obstacle_width or width))
+        ob = Obstacle(kind, BBox(445 + dx, top, right_x, 552), float(dx))
         p = _perc(
-            feet_y=feet, detected=feet is not None, obstacles=(ob,),
+            feet_y=feet, detected=feet is not None,
+            obstacles=() if index == missing_obstacle_frame else (ob,),
             chandeliers=(lamp,) if index <= 3 else (),
         )
         if center is not None and feet is not None:
             p = replace(p, player=replace(p.player, bbox=BBox(425, round(2 * center - feet), 465, feet)))
-        decisions.append(policy.step(tracker.update(index * 0.03, p)))
+        t = final_frame_time if index == len(observations) - 1 and final_frame_time is not None else index * 0.03
+        decisions.append(policy.step(tracker.update(t, p)))
     assert any(d.reason == "grapple_chandelier" for d in decisions[:4])
     return decisions
 
@@ -1320,3 +1326,44 @@ def test_swing_lands_between_lasers_and_jumps_again_after_a_dropout() -> None:
     assert world.jumps == 1
     assert world.damage_hits == 0
     assert world.death_cause == "time_limit"
+
+
+
+def test_already_grounded_swing_does_not_wait_for_the_last_possible_frame() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (547, 132, None),
+        (None, 110, None), (549, 83, 525.5), (562, 64, None),
+    ]
+    observations = [(*sample, "table" if i > 3 else "laser") for i, sample in enumerate(samples)]
+    # The preceding interval is 26ms. A 35ms following frame would leave
+    # under 31ms of ascent before the table's leading edge.
+    decisions = _approach_swing_obstacle(observations, final_frame_time=0.296)
+    assert decisions[8].reason == "grapple_release"
+    assert decisions[10].reason == "jump_obstacle"
+
+
+def test_swing_ignores_a_clipped_laser_tail_for_the_new_handoff() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (547, 124, None),
+        (None, 76, None), (549, 54, 525.5), (562, 38, None),
+    ]
+    decisions = _approach_swing_obstacle(
+        [(*sample, "laser") for sample in samples], obstacle_width=550, speed=800.0,
+    )
+    assert decisions[8].reason == "grapple_hold"
+    assert decisions[10].reason == "grapple_release"
+
+
+def test_swing_waits_when_the_obstacle_disappears_and_feet_touch_before_the_body() -> None:
+    samples = [
+        (325, 280, None), (350, 260, None), (378, 240, None), (408, 220, None),
+        (440, 198, None), (475, 176, None), (510, 154, None), (547, 132, None),
+        (None, 110, None), (549, 88, 525.5), (562, 65, 529.5), (562, 44, 534.5),
+    ]
+    decisions = _approach_swing_obstacle([(*sample, "laser") for sample in samples], missing_obstacle_frame=9)
+    assert decisions[8].reason == "grapple_release"
+    assert not decisions[9].desired_space_down
+    assert not decisions[10].desired_space_down
+    assert decisions[11].reason == "jump_obstacle"

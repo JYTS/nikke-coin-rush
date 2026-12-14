@@ -193,13 +193,7 @@ class BotPolicy:
         )
 
     def _swing_landing_obstacle(self, p: FramePerception) -> Obstacle | None:
-        if (
-            p.is_rush
-            or not p.has_ground_under_player
-            or (p.next_cliff_dist_px is not None and p.next_cliff_dist_px <= 140.0)
-            or self._has_cliff_in(p, -20.0, 140.0)
-            or self._has_obstacle_in(p, -25.0, 16.0)
-        ):
+        if self._has_obstacle_in(p, -25.0, 16.0):
             return None
         return min(
             (ob for ob in p.obstacles if 16.0 < ob.bbox.x1 - self._ref_x <= 110.0),
@@ -208,7 +202,9 @@ class BotPolicy:
         )
 
     def _swing_jump_clears_tail(self, ts: TrackedState, obstacle: Obstacle, delay_s: float = 0.0) -> bool:
-        # A long laser may still be underneath the player on descent.
+        # A clipped edge gives no evidence that the beam ends there.
+        if obstacle.bbox.x2 >= ts.obstacle_right_limit_x:
+            return False
         leave_s = (obstacle.bbox.x2 - self._ref_x + 16.0) / ts.vx_px_s - delay_s
         cfg = self._cfg
         feet_at_tail, _ = predict_ballistic_y(
@@ -429,11 +425,14 @@ class BotPolicy:
             return ActionDecision(False, "AIRBORNE", "tap_release")
 
         following_grapple = self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
-        landing_obstacle = (
-            self._swing_landing_obstacle(p)
-            if self._state == "GRAPPLING" or following_grapple
-            else None
+        swing_platform = (
+            (self._state == "GRAPPLING" or following_grapple)
+            and not p.is_rush
+            and p.has_ground_under_player
+            and (p.next_cliff_dist_px is None or p.next_cliff_dist_px > 140.0)
+            and not self._has_cliff_in(p, -20.0, 140.0)
         )
+        landing_obstacle = self._swing_landing_obstacle(p) if swing_platform else None
 
         # 2. Active chandelier grapple hold
         if self._state == "GRAPPLING":
@@ -494,7 +493,7 @@ class BotPolicy:
                 self._swing_waits_for_contact = True
             if landing_obstacle is not None or (
                 self._swing_waits_for_contact
-                and not self._has_cliff_in(p, -20.0, 140.0)
+                and swing_platform
                 and self._has_laser_in(p, -25.0, 16.0)
             ):
                 hit_ground_abort = hold_elapsed >= 0.06 and ts.floor_contact
@@ -540,7 +539,14 @@ class BotPolicy:
 
         # 3. Landed transition (keep AIRBORNE when directly over a laser)
         over_laser = self._has_laser_in(p, -30.0, 50.0)
-        swing_landing = landing_obstacle is not None and self._swing_waits_for_contact
+        swing_landing = (
+            swing_platform and self._swing_waits_for_contact
+            and (landing_obstacle is not None or not ts.floor_contact)
+        )
+        dj = self._latched_dist_jitter_px
+        obs_trigger = _clamp(
+            ts.vx_px_s * cfg.obs_jump_ttc_s, cfg.obs_jump_min_px, cfg.obs_jump_max_px,
+        ) + dj
         swing_jump_ready = False
         if landing_obstacle is not None and ts.floor_contact:
             # Keep the usual launch timing when there is still room to confirm
@@ -555,8 +561,13 @@ class BotPolicy:
                 ts.floor_y, _GROUND_JUMP_VY_PX_S, enter_s - dt_step,
                 cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
             )
+            normal_jump_due = (
+                swing_landing and ts.grounded and not over_laser
+                and landing_obstacle.bbox.x1 - self._ref_x <= obs_trigger
+            )
             swing_jump_ready = (
-                feet_at_entry <= clearance_y < feet_if_wait
+                feet_at_entry <= clearance_y
+                and (normal_jump_due or clearance_y < feet_if_wait)
                 and self._swing_jump_clears_tail(ts, landing_obstacle)
             )
         if (
@@ -575,8 +586,6 @@ class BotPolicy:
             and ts.eff_feet_y < 470.0
         ):
             self._state = "AIRBORNE"
-
-        dj = self._latched_dist_jitter_px
 
         # A follow-up shot over a laser must connect before the pull-up limit.
         laser_handoff = (
@@ -778,11 +787,6 @@ class BotPolicy:
             and (swing_jump_ready or not (self._state == "AIRBORNE" and over_laser))
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
-            obs_trigger = _clamp(
-                ts.vx_px_s * cfg.obs_jump_ttc_s,
-                cfg.obs_jump_min_px,
-                cfg.obs_jump_max_px,
-            ) + dj
             cliff_trigger = _clamp(
                 ts.vx_px_s * cfg.cliff_jump_ttc_s,
                 cfg.cliff_jump_min_px,
