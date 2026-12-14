@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from coinrush import cli
 from coinrush.bot import BotConfig, evaluate_fault_bank
@@ -74,6 +76,7 @@ def test_fault_eval_passes_on_clean_synthetic_cases_and_detects_rush_stuck(tmp_p
     assert report_ok.total_rush_stuck == 0
     assert report_ok.total_missed_cliff_jumps == 0
     assert report_ok.total_midair_jump_taps == 0
+    assert [comparison.status for comparison in report_ok.whiff_comparisons] == ["insufficient"]
 
     # Raising grounded_y_min above RUSH standing feet (~537) simulates ground lock -> caught cleanly
     report_fail = evaluate_fault_bank(
@@ -278,3 +281,152 @@ def test_fault_eval_keeps_low_hp_playable_despite_legacy_pending_label(tmp_path:
     assert report.passed
     assert report.total_valid_frames == 2
     assert report.total_terminal_frames == 0
+
+
+
+@pytest.mark.parametrize(
+    ("shift", "missing", "status"),
+    [
+        (0, None, "same_frame"),
+        (-2, None, "earlier"),
+        (2, None, "later"),
+        (None, None, "not_replayed"),
+        (None, "both", "insufficient"),
+        (None, "trace", "insufficient"),
+        (0, "tail", "same_frame"),
+    ],
+)
+def test_whiff_compares_one_event_against_overlapping_death_tail(
+    tmp_path, monkeypatch, capsys, shift, missing, status,
+):
+    from coinrush.bot import fault_eval
+    from coinrush.bot.policy import ActionDecision
+    from coinrush.config import AppConfig
+    from coinrush.vision.types import BBox, Chandelier
+
+    run_dir = tmp_path / "run-20261214-010000"
+    event_dir = run_dir / "events" / "00-grapple_whiff"
+    # Both clips contain the same captured attempt, with independent time origins.
+    times = [i * 0.031 + i * i * 0.0003 for i in range(24)]
+    detail = {"hold_s": round(times[18] - times[12], 3), "feet_y": 562.0}
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(372, 908)])
+    _draw_player(frame, cx=445, cy=528, with_eyes=True, shield=False)
+
+    for clip, start, end in ((run_dir, 0, 24), (event_dir, 5, 21)):
+        clip.mkdir(parents=True, exist_ok=True)
+        with (clip / "bot_trace.csv").open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["idx", "t", "game_state", "eff_y", "bot_state", "reason", "space_down"])
+            for idx, source in enumerate(range(start, end)):
+                grappling = 2 <= source <= 4 or 12 <= source <= 19
+                reason = "grapple_hold" if grappling else "hold_none"
+                if source in (2, 12):
+                    reason = "grapple_chandelier"
+                writer.writerow([
+                    idx, f"{times[source] - times[start]:.6f}", "playing", 562.0 if source == 18 else 540,
+                    "GRAPPLING" if grappling else "IDLE", reason,
+                    "" if missing == "trace" and source == 8 else int(grappling),
+                ])
+                path = clip / "frames" / f"{idx:06d}.jpg"
+                if source == 12 and (missing == "both" or (missing == "tail" and clip == run_dir)):
+                    if clip == run_dir:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(b"not a frame")
+                else:
+                    _write_jpg(path, frame)
+
+    # The run summary is sufficient when a legacy clip lacks its own meta.json.
+    (run_dir / "meta.json").write_text(json.dumps({
+        "death_cause": "fell_in_cliff_after_grapple",
+        "events": [{"kind": "grapple_whiff", "dir": "events/00-grapple_whiff", "detail": detail}],
+    }), encoding="utf-8")
+    track = fault_eval.PerceptionTracker.update
+    chandelier = Chandelier(BBox(545, 150, 665, 270), 605, 200, 160)
+
+    def update_with_chandelier(self, t, perception):
+        return replace(track(self, t, perception), valid_chandeliers=(chandelier,))
+
+    calls = []
+    shot_t = times[12 + shift] if shift is not None else -1.0
+
+    def step(self, ts):
+        calls.append(ts.t)
+        expected_t = shot_t - times[5] if missing == "tail" else shot_t
+        if abs(ts.t - expected_t) < 0.000001:
+            return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+        return ActionDecision(False, "IDLE", "hold_none")
+
+    monkeypatch.setattr(fault_eval.PerceptionTracker, "update", update_with_chandelier)
+    monkeypatch.setattr(fault_eval.BotPolicy, "step", step)
+    cfg = AppConfig()
+    report = evaluate_fault_bank([run_dir], cfg.bot, cfg.vision)
+    assert report.passed
+    assert len(calls) == 40 - {"tail": 1, "both": 2}.get(missing, 0)
+    assert len(report.whiff_comparisons) == 1
+    comparison = report.whiff_comparisons[0]
+    assert comparison.status == status
+    expected_idx = 7 if missing == "tail" else 12
+    assert comparison.source == ("event" if missing == "tail" else "tail")
+    assert comparison.recorded_idx == expected_idx
+    if shift is not None:
+        assert comparison.replay_idx == expected_idx + shift
+        assert comparison.delta_ms == pytest.approx((times[12 + shift] - times[12]) * 1000)
+    else:
+        assert comparison.replay_idx is None
+        assert comparison.delta_ms is None
+
+    if shift == 2:
+        assert cli.cmd_fault_eval(cfg, [str(run_dir)]) == 0
+        output = capsys.readouterr().out
+        assert "历史空钩事件=1" in output
+        assert "延后 2 帧" in output
+        assert "回归判据全部通过" in output
+
+    if shift == 0 and missing is None:
+        # A recorded grapple and the fall classification alone do not label a whiff.
+        event_dir.rename(run_dir / "unlabelled")
+        (run_dir / "meta.json").write_text('{"death_cause":"fell_in_cliff_after_grapple"}', encoding="utf-8")
+        report = evaluate_fault_bank([run_dir], cfg.bot, cfg.vision)
+        assert report.passed
+        assert not report.whiff_comparisons
+
+
+
+def test_fault_eval_counts_metadata_without_clip_and_whiffs_without_event(tmp_path) -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _write_jpg(tmp_path / "frames" / "000000.jpg", frame)
+    (tmp_path / "meta.json").write_text(json.dumps({
+        "events": [{"kind": "grapple_whiff", "dir": "events/03-grapple_whiff"}],
+        "run_stats": {"grapple_whiffs": 3},
+    }), encoding="utf-8")
+    report = evaluate_fault_bank([tmp_path], BotConfig(), VisionConfig())
+    assert report.passed
+    assert len(report.whiff_comparisons) == 1
+    assert report.whiff_comparisons[0].status == "insufficient"
+    assert report.whiffs_without_event == 2
+
+
+
+def test_fault_eval_cli_summarizes_whiffs_with_recent_details_by_default(tmp_path, monkeypatch, capsys) -> None:
+    from coinrush.bot.fault_eval import FaultCaseResult, FaultEvalReport, WhiffComparison
+
+    report = FaultEvalReport(
+        runs_scanned=1,
+        cases=[FaultCaseResult("tail", "death_tail", 1)],
+        whiff_comparisons=[
+            WhiffComparison(f"run/{idx:02d}-grapple_whiff", "not_replayed") for idx in reversed(range(10))
+        ],
+    )
+    monkeypatch.setattr(cli, "evaluate_fault_bank", lambda *args, **kwargs: report)
+    assert cli.main(["fault-eval", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "窗口内未复现=10" in output
+    assert output.count("-grapple_whiff") == 8
+    assert "run/00-grapple_whiff" not in output
+    assert "run/09-grapple_whiff" in output
+    assert "另有 2 条" in output
+    assert cli.main(["--verbose", "fault-eval", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.count("-grapple_whiff") == 10

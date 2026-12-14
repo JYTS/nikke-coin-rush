@@ -9,6 +9,7 @@ import math
 import sys
 import time
 import tomllib
+from collections import Counter
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -725,6 +726,8 @@ def cmd_fault_eval(
     seed: int = 42,
     no_jitter: bool = False,
     through: str | None = None,
+    *,
+    verbose: bool = False,
 ) -> int:
     """Replay recorded fault events, death tails, and RUSH clips as a regression suite."""
     if last_n is not None and last_n <= 0:
@@ -774,6 +777,35 @@ def cmd_fault_eval(
         f"结算有输入帧={report.total_terminal_input_frames} "
         f"(原轨迹={report.total_legacy_terminal_input_frames})"
     )
+    print(
+        f"  历史空钩事件={len(report.whiff_comparisons)}（录制标记） | "
+        f"仅有跑局空钩计数={report.whiffs_without_event}"
+    )
+    counts = Counter(item.status for item in report.whiff_comparisons)
+    print(
+        f"  重算出爪同帧={counts['same_frame']} | 提前={counts['earlier']} | "
+        f"延后={counts['later']} | 窗口内未复现={counts['not_replayed']} | 证据不足={counts['insufficient']}"
+    )
+    if report.whiff_comparisons:
+        comparisons = sorted(report.whiff_comparisons, key=lambda item: item.event_id)
+        print("  [空钩出爪时机对照] 固定画面回放仅验证出爪决策时机。")
+        for comparison in comparisons if verbose else comparisons[-8:]:
+            timing = {
+                "same_frame": "同帧复现出爪",
+                "not_replayed": "窗口内未复现出爪",
+                "insufficient": "证据不足",
+            }.get(comparison.status)
+            if comparison.status in ("earlier", "later"):
+                direction = "提前" if comparison.status == "earlier" else "延后"
+                frames = abs(comparison.replay_idx - comparison.recorded_idx)
+                timing = f"{direction} {frames} 帧（{abs(comparison.delta_ms):.1f} ms）"
+            source = {"event": "事件片段", "tail": "终局尾段"}.get(comparison.source)
+            positions = f" | {source}原帧={comparison.recorded_idx}" if source else ""
+            if comparison.replay_idx is not None:
+                positions += f" | 重算帧={comparison.replay_idx}"
+            print(f"    - {comparison.event_id}{positions} | {timing}")
+        if not verbose and len(comparisons) > 8:
+            print(f"    另有 {len(comparisons) - 8} 条。使用全局 --verbose 展开。")
     skipped_data = [c for c in report.cases if not c.valid_frames or c.skipped_frames]
     if skipped_data:
         print("  [缺失或损坏样本数据]")
@@ -787,7 +819,7 @@ def cmd_fault_eval(
         for c in report.failed_cases:
             print(f"    - {c.case_id} ({c.kind}, {c.valid_frames}/{c.frames}f): {c.note}")
         return 1
-    print("  已评估的历史实机错题样本全部通过。")
+    print("  已评估样本的现有回归判据全部通过。")
     return 0
 
 
@@ -917,7 +949,9 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             show_timing=args.timing, show_pickups=args.pickups,
         )
     if args.command == "fault-eval":
-        return cmd_fault_eval(cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through)
+        return cmd_fault_eval(
+            cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through, verbose=args.verbose,
+        )
     if args.command == "sim-eval":
         return cmd_sim_eval(cfg, args.episodes, args.seed, args.fps, args.noisy, args.no_jitter, args.scoring)
     if args.command == "sim-tune":

@@ -9,6 +9,7 @@ import random
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -58,10 +59,29 @@ class FaultCaseResult:
         )
 
 
+@dataclass(frozen=True)
+class WhiffComparison:
+    event_id: str
+    status: Literal["same_frame", "earlier", "later", "not_replayed", "insufficient"] = "insufficient"
+    source: Literal["event", "tail"] | None = None
+    recorded_idx: int | None = None
+    replay_idx: int | None = None
+    delta_ms: float | None = None
+
+
+@dataclass
+class _ClipTrace:
+    recorded: dict[int, dict[str, str]] = field(default_factory=dict)
+    replay_times: dict[int, float] = field(default_factory=dict)
+    grapple_starts: list[int] = field(default_factory=list)
+
+
 @dataclass
 class FaultEvalReport:
     runs_scanned: int
     cases: list[FaultCaseResult] = field(default_factory=list)
+    whiff_comparisons: list[WhiffComparison] = field(default_factory=list)
+    whiffs_without_event: int = 0
 
     @property
     def total_cases(self) -> int:
@@ -150,6 +170,14 @@ def _load_trace(trace_csv: Path) -> dict[int, dict[str, str]]:
     return rows
 
 
+def _finite_number(value: object) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return math.nan
+    return number if math.isfinite(number) else math.nan
+
+
 def _recorded_terminal_start(trace: dict[int, dict[str, str]]) -> int | None:
     """Find the last pending block and its untracked suffix in the original trace."""
     pending_indices: list[int] = []
@@ -191,14 +219,18 @@ def _replay_clip(
     seed: int,
     *,
     death_cause: str = "",
+    clip_trace: _ClipTrace | None = None,
 ) -> FaultCaseResult:
     frames_dir = clip_dir / "frames"
     paths = sorted(p for p in frames_dir.glob("*") if p.suffix.lower() in (".jpg", ".png"))
-    if all(p.stem.isdecimal() for p in paths):
+    indexed_frames = all(p.stem.isdecimal() for p in paths)
+    if indexed_frames:
         frame_paths = {int(p.stem): p for p in reversed(paths)}
     else:
         frame_paths = dict(enumerate(paths))
     trace = _load_trace(clip_dir / "bot_trace.csv")
+    if clip_trace is not None:
+        clip_trace.recorded = trace
     indices = sorted(frame_paths.keys() | trace.keys())
     terminal_start = _recorded_terminal_start(trace) if kind != "event" else None
     confirmed_terminal_tail = False
@@ -221,12 +253,9 @@ def _replay_clip(
 
     for idx in indices:
         row = trace.get(idx, {})
-        try:
-            t = float(row["t"])
-        except (KeyError, TypeError, ValueError):
-            t = math.nan
-        if not math.isfinite(t) or t <= prev_t:
-            t = prev_t + (idx - prev_idx) * dt_default
+        recorded_t = _finite_number(row.get("t"))
+        use_recorded_t = recorded_t > prev_t
+        t = recorded_t if use_recorded_t else prev_t + (idx - prev_idx) * dt_default
         if idx != prev_idx + 1:
             guard.interrupt()
         prev_t, prev_idx = t, idx
@@ -237,6 +266,11 @@ def _replay_clip(
             result.skipped_frames += 1
             guard.interrupt()
             continue
+        if (
+            clip_trace is not None and indexed_frames and use_recorded_t and recorded_t >= 0
+            and row.get("bot_state") and row.get("space_down") in ("0", "1")
+        ):
+            clip_trace.replay_times[idx] = recorded_t
         raw = detector.analyze(bgr)
         perc = guard.update(t, raw)
         ts = tracker.update(t, perc)
@@ -272,6 +306,8 @@ def _replay_clip(
 
         # 2. Check grappling when a leaked self-bleed chandelier is present or no valid >=35px target exists
         if dec.state == "GRAPPLING" and prev_state != "GRAPPLING":
+            if clip_trace is not None and dec.desired_space_down and not prev_down:
+                clip_trace.grapple_starts.append(idx)
             leaked_self = (
                 ts.eff_feet_y is not None
                 and ts.eff_feet_y < 395.0
@@ -358,6 +394,120 @@ def _replay_clip(
     return result
 
 
+def _read_meta(path: Path) -> dict:
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _whiff_events(meta: dict) -> dict[str, dict]:
+    events = meta.get("events")
+    if not isinstance(events, list):
+        return {}
+    found = {}
+    for entry in events:
+        if not isinstance(entry, dict) or entry.get("kind") != "grapple_whiff":
+            continue
+        path = entry.get("dir")
+        if isinstance(path, str) and re.fullmatch(r"events/\d+-grapple_whiff", path):
+            found[path.split("/")[-1]] = entry
+    return found
+
+
+def _recorded_grapple_start(trace: dict[int, dict[str, str]], idx: int) -> bool:
+    row = trace[idx]
+    return (
+        row.get("bot_state") == "GRAPPLING"
+        and row.get("reason") == "grapple_chandelier"
+        and row.get("space_down") == "1"
+        and trace.get(idx - 1, {}).get("space_down") == "0"
+    )
+
+
+def _recorded_whiff_span(trace: dict[int, dict[str, str]], detail: object) -> tuple[int, int] | None:
+    if not isinstance(detail, dict):
+        return None
+    hold_s = _finite_number(detail.get("hold_s"))
+    if math.isnan(hold_s) or hold_s <= 0:
+        return None
+    feet_y = _finite_number(detail.get("feet_y"))
+    prev_idx, prev_t = -1, -math.inf
+    start_idx, start_t = None, math.nan
+    matches = []
+    for idx, row in sorted(trace.items()):
+        t = _finite_number(row.get("t"))
+        if idx != prev_idx + 1 or not t > prev_t:
+            start_idx = None
+        prev_idx, prev_t = idx, t
+        held = row.get("bot_state") == "GRAPPLING" and row.get("space_down") == "1"
+        released = row.get("reason") == "grapple_release" and row.get("space_down") == "0"
+        if t >= 0 and _recorded_grapple_start(trace, idx):
+            start_idx, start_t = idx, t
+        # Event metadata holds millisecond-rounded durations. CSV times are recorded to microseconds.
+        if (
+            start_idx is not None and idx > start_idx and (held or released)
+            and abs((t - start_t) - hold_s) <= 0.000501
+            and (math.isnan(feet_y) or _finite_number(row.get("eff_y")) == feet_y)
+        ):
+            matches.append((start_idx, idx))
+        if not held:
+            start_idx = None
+    return matches[0] if len(matches) == 1 else None
+
+
+def _overlapping_start(event: _ClipTrace, tail: _ClipTrace, start: int, stop: int) -> int | None:
+    # Each clip has its own time origin. Match the attempt's input trace and capture intervals.
+    def attempt(trace: _ClipTrace, first: int) -> list[tuple]:
+        rows = [trace.recorded.get(idx, {}) for idx in range(first, first + stop - start + 1)]
+        origin = _finite_number(rows[0].get("t"))
+        return [
+            (_finite_number(row.get("t")) - origin, row.get("bot_state"), row.get("reason"), row.get("space_down"))
+            for row in rows
+        ]
+
+    event_attempt = attempt(event, start)
+    matches = [
+        idx for idx in tail.recorded if _recorded_grapple_start(tail.recorded, idx) and all(
+            abs(a[0] - b[0]) <= 0.000003 and a[1:] == b[1:]
+            for a, b in zip(event_attempt, attempt(tail, idx))
+        )
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _compare_whiff(
+    event_id: str, trace: _ClipTrace, source: Literal["event", "tail"], start: int, hold_frames: int
+) -> WhiffComparison:
+    # Use the observed hold span on either side of the original press.
+    window = range(start - hold_frames, start + hold_frames + 1)
+    launches = [idx for idx in trace.grapple_starts if idx in window]
+    if not all(idx in trace.replay_times for idx in window) or len(launches) > 1:
+        return WhiffComparison(event_id, "insufficient", source, start)
+    if not launches:
+        return WhiffComparison(event_id, "not_replayed", source, start)
+    idx = launches[0]
+    status = "earlier" if idx < start else "later" if idx > start else "same_frame"
+    delta_ms = (trace.replay_times[idx] - trace.replay_times[start]) * 1000
+    return WhiffComparison(event_id, status, source, start, idx, delta_ms)
+
+
+def _diagnose_whiff(
+    event_id: str, event: _ClipTrace, detail: object, tail: _ClipTrace | None
+) -> WhiffComparison:
+    span = _recorded_whiff_span(event.recorded, detail)
+    if span is None:
+        return WhiffComparison(event_id)
+    start, stop = span
+    event_comparison = _compare_whiff(event_id, event, "event", start, stop - start)
+    if tail is not None and (tail_idx := _overlapping_start(event, tail, start, stop)) is not None:
+        tail_comparison = _compare_whiff(event_id, tail, "tail", tail_idx, stop - start)
+        if tail_comparison.status != "insufficient" or event_comparison.status == "insufficient":
+            return tail_comparison
+    return event_comparison
+
+
 def evaluate_fault_bank(
     run_dirs: list[Path],
     bot_cfg: BotConfig,
@@ -372,15 +522,10 @@ def evaluate_fault_bank(
         if not rdir.is_dir():
             report.cases.append(FaultCaseResult(rdir.name, "run", 0, note="missing_run_dir"))
             continue
-        meta_path = rdir / "meta.json"
-        death_cause = ""
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(meta, dict):
-                    death_cause = str(meta.get("death_cause") or "")
-            except (OSError, ValueError, TypeError):
-                death_cause = ""
+        meta = _read_meta(rdir / "meta.json")
+        death_cause = str(meta.get("death_cause") or "")
+        whiff_events = _whiff_events(meta)
+        whiff_traces: dict[str, _ClipTrace] = {}
 
         before = len(report.cases)
         events_dir = rdir / "events"
@@ -390,6 +535,10 @@ def evaluate_fault_bank(
                     "damage_hit", "grapple_whiff", "rush_entry",
                 ):
                     continue
+                if ev_dir.name.endswith("-grapple_whiff"):
+                    clip_meta = _read_meta(ev_dir / "meta.json")
+                    whiff_events.setdefault(ev_dir.name, {}).update(clip_meta)
+                    whiff_traces[ev_dir.name] = _ClipTrace()
                 report.cases.append(_replay_clip(
                     ev_dir,
                     case_id=f"{rdir.name}/{ev_dir.name}",
@@ -398,9 +547,12 @@ def evaluate_fault_bank(
                     bot_cfg=bot_cfg,
                     vision_cfg=vision_cfg,
                     seed=seed,
+                    clip_trace=whiff_traces.get(ev_dir.name),
                 ))
 
+        tail = None
         if (rdir / "frames").is_dir() or (rdir / "bot_trace.csv").is_file():
+            tail = _ClipTrace() if whiff_traces else None
             report.cases.append(_replay_clip(
                 rdir,
                 case_id=f"{rdir.name}/tail({death_cause or 'frames'})",
@@ -410,7 +562,22 @@ def evaluate_fault_bank(
                 vision_cfg=vision_cfg,
                 seed=seed,
                 death_cause=death_cause,
+                clip_trace=tail,
             ))
+
+        for name, event_meta in sorted(whiff_events.items()):
+            event_id = f"{rdir.name}/{name}"
+            event = whiff_traces.get(name)
+            report.whiff_comparisons.append(
+                _diagnose_whiff(event_id, event, event_meta.get("detail"), tail)
+                if event is not None else WhiffComparison(event_id)
+            )
+        stats = meta.get("run_stats")
+        if isinstance(stats, dict):
+            count = stats.get("grapple_whiffs")
+            if isinstance(count, int):
+                report.whiffs_without_event += max(0, count - len(whiff_events))
+
         if len(report.cases) == before:
             report.cases.append(FaultCaseResult(rdir.name, "run", 0, note="no_clips"))
 
