@@ -53,6 +53,29 @@ def test_lamp_cannot_replace_an_airborne_player_and_release_the_claw(wrong_feet:
     assert tracked.eff_feet_y == 439.0
 
 
+@pytest.mark.parametrize("lamp_disappeared", [False, True])
+def test_player_tracking_recovers_immediately_when_the_lamp_explanation_ends(lamp_disappeared: bool) -> None:
+    cfg = BotConfig(default_vx_px_s=800.0, enable_human_jitter=False)
+    tracker = PerceptionTracker(cfg)
+    tracker.update(0.0, _over_cliff(410, 475))
+    tracker.update(0.03, _over_cliff(425, 450))
+    glitch = _over_cliff(290, 427)
+    assert not tracker.update(0.06, glitch).perception.player.detected
+
+    if lamp_disappeared:
+        # With no lamp, even a player box at the rejected height is taken normally.
+        observed = replace(glitch, chandeliers=())
+    else:
+        # The player reappears below the same lamp while falling quickly.
+        observed = _over_cliff(488, 403)
+
+    recovered = tracker.update(0.09, observed)
+    assert recovered.perception.player.detected
+    assert recovered.eff_feet_y == observed.player.feet_y
+    if not lamp_disappeared:
+        assert recovered.vy_px_s > 600.0
+
+
 def test_real_fall_can_release_the_claw_near_a_lamp() -> None:
     cfg = BotConfig(default_vx_px_s=800.0, enable_human_jitter=False)
     tracker = PerceptionTracker(cfg)
@@ -73,15 +96,19 @@ def test_real_fall_can_release_the_claw_near_a_lamp() -> None:
 
 
 @pytest.mark.parametrize(
-    ("fps", "speed", "first_lead", "lamp_offsets", "seed"),
+    ("fps", "speed", "first_lead", "lamp_offsets", "seed", "false_feet"),
     [
-        (40, 830.0, 75.0, (0.0, 464.0, 912.0), 4),
-        (30, 750.0, 235.0, (0.0, 765.0), 4),
-        (40, 790.0, 235.0, (0.0, 765.0), 20),
+        (40, 830.0, 75.0, (0.0, 464.0, 912.0), 4, (283,)),
+        (30, 750.0, 235.0, (0.0, 765.0), 4, (283,)),
+        (40, 790.0, 235.0, (0.0, 765.0), 20, (283,)),
+        (30, 750.0, 235.0, (0.0, 765.0), 57, (290, 288, 286)),
+        (30, 790.0, 235.0, (0.0, 765.0), 15, (290, 288, 286)),
+        (36, 750.0, 200.0, (0.0, 720.0), 43, (290, 288, 286)),
     ],
 )
 def test_cliff_handoff_lands_after_a_false_player_box_in_closed_loop(
     fps: int, speed: float, first_lead: float, lamp_offsets: tuple[float, ...], seed: int,
+    false_feet: tuple[int, ...],
 ) -> None:
     cliff_start = 700.0
     lamp_centers = tuple(cliff_start + first_lead + offset for offset in lamp_offsets)
@@ -103,12 +130,12 @@ def test_cliff_handoff_lands_after_a_false_player_box_in_closed_loop(
     policy = BotPolicy(cfg, rng=random.Random(2_000_000 + seed))
     timing_rng = random.Random(3_000_000 + seed)
     caught = set()
-    injected = False
+    injected = 0
     landed = False
     while not world.done:
         frame = world.observe()
-        if (
-            not injected
+        starts_on_first_lamp = (
+            injected == 0
             and world.attached_ch is not None
             and world.attached_ch.cid == 1
             and world.attach_elapsed_s >= 0.12
@@ -116,10 +143,13 @@ def test_cliff_handoff_lands_after_a_false_player_box_in_closed_loop(
             and frame.player.feet_y is not None
             and frame.player.feet_y >= 385.0
             and any(ch.bbox.x1 <= 445 <= 462 <= ch.bbox.x2 for ch in frame.chandeliers)
-        ):
+        )
+        if starts_on_first_lamp or 0 < injected < len(false_feet):
             # Only the observation changes. The world still owns the swing, claw and landing.
-            frame = replace(frame, player=replace(frame.player, bbox=BBox(415, 254, 475, 290), feet_y=290.0))
-            injected = True
+            feet = false_feet[injected]
+            player = replace(frame.player, detected=True, bbox=BBox(415, 254, 475, feet), feet_y=float(feet))
+            frame = replace(frame, player=player)
+            injected += 1
 
         decision = policy.step(tracker.update(world.t, frame))
         dt_jitter = timing_rng.uniform(-noise.frame_dt_jitter_frac, noise.frame_dt_jitter_frac)
@@ -128,7 +158,7 @@ def test_cliff_handoff_lands_after_a_false_player_box_in_closed_loop(
             caught.add(world.attached_ch.cid)
         landed = landed or (world.world_x > cliff_end and world.on_ground)
 
-    assert injected
+    assert injected == len(false_feet)
     assert caught == set(range(1, len(lamp_centers) + 1))
     assert landed
     assert world.death_cause == "time_limit"

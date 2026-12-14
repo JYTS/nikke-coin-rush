@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 
 from coinrush.bot.config import BotConfig
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.types import Chandelier, FramePerception, GameState
+from coinrush.vision.types import BBox, Chandelier, FramePerception, GameState
 
 
 @dataclass(frozen=True)
@@ -76,6 +76,7 @@ class PerceptionTracker:
         self._vy_ema = 0.0
         self._vy_rev_pending = False
         self._outlier_rejected_prev = False
+        self._rejected_player_lamp: tuple[BBox, float] | None = None
 
     def update(self, t: float, perception: FramePerception) -> TrackedState:
         cfg = self._bot_cfg
@@ -158,6 +159,8 @@ class PerceptionTracker:
         #    + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
         player_box = perception.player.bbox
+        previous_lamp = self._rejected_player_lamp
+        self._rejected_player_lamp = None
         if (
             raw_y is not None
             and player_box is not None
@@ -168,18 +171,36 @@ class PerceptionTracker:
             and self._last_raw_airborne_t is not None
         ):
             since_player = t - self._last_raw_airborne_t
-            # The bright lamp or claw can win the player contour search during a swing.
+            # The bright lamp or claw can win the contour search during a swing.
             # Compare centers so feet curling below the lamp does not look like a teleport.
-            if (
-                0.0 < since_player <= self._MAX_BRIDGE_S
-                and self._last_raw_airborne_y - player_box.cy > max(58.0, 1500.0 * since_player + 18.0)
-                and any(
-                    ch.bbox.x1 <= player_box.cx <= ch.bbox.x2
-                    and ch.bbox.y1 - 10 <= player_box.cy <= ch.bbox.y2
-                    and self._last_feet_y > ch.bbox.y2 + 25.0
-                    for ch in perception.chandeliers
-                )
-            ):
+            unreachable = self._last_raw_airborne_y - player_box.cy > max(
+                58.0, 1500.0 * since_player + 18.0,
+            )
+            if 0.0 < since_player <= self._MAX_BRIDGE_S:
+                previous_box, rejected_center_y = previous_lamp or (None, player_box.cy)
+                for ch in perception.chandeliers:
+                    box = ch.bbox
+                    if not box.y1 - 10 <= player_box.cy <= box.y2:
+                        continue
+                    jumped_into_lamp = (
+                        unreachable
+                        and box.x1 <= player_box.cx <= box.x2
+                        and self._last_feet_y > box.y2 + 25.0
+                    )
+                    # After the first rejection, the physical travel bound widens with age.
+                    # Keep rejecting the same almost stationary player contour while its
+                    # lamp still overlaps it and continues to scroll past the player.
+                    still_on_lamp = (
+                        previous_box is not None
+                        and abs(player_box.cy - rejected_center_y) <= 12.0
+                        and min(box.x2, player_box.x2) - max(box.x1, player_box.x1) >= 8
+                        and abs(box.x2 - (previous_box.x2 - self._vx * dt)) <= 30.0
+                        and abs(box.y1 - previous_box.y1) <= 20
+                    )
+                    if still_on_lamp or jumped_into_lamp:
+                        self._rejected_player_lamp = (box, rejected_center_y if still_on_lamp else player_box.cy)
+                        break
+            if self._rejected_player_lamp is not None:
                 perception = replace(
                     perception,
                     player=replace(
