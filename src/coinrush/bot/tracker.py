@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from coinrush.bot.config import BotConfig
 from coinrush.vision.config import VisionConfig
@@ -157,6 +157,37 @@ class PerceptionTracker:
         # 2. Player dropout bridging (flat when grounded, ballistic when airborne)
         #    + 1-frame downward glitch rejection + 2-frame grounded confirmation
         raw_y = perception.player.feet_y if perception.player.detected else None
+        player_box = perception.player.bbox
+        if (
+            raw_y is not None
+            and player_box is not None
+            and not perception.is_rush
+            and not perception.has_ground_under_player
+            and self._last_feet_y is not None
+            and self._last_raw_airborne_y is not None
+            and self._last_raw_airborne_t is not None
+        ):
+            since_player = t - self._last_raw_airborne_t
+            # The bright lamp or claw can win the player contour search during a swing.
+            # Compare centers so feet curling below the lamp does not look like a teleport.
+            if (
+                0.0 < since_player <= self._MAX_BRIDGE_S
+                and self._last_raw_airborne_y - player_box.cy > max(58.0, 1500.0 * since_player + 18.0)
+                and any(
+                    ch.bbox.x1 <= player_box.cx <= ch.bbox.x2
+                    and ch.bbox.y1 - 10 <= player_box.cy <= ch.bbox.y2
+                    and self._last_feet_y > ch.bbox.y2 + 25.0
+                    for ch in perception.chandeliers
+                )
+            ):
+                perception = replace(
+                    perception,
+                    player=replace(
+                        perception.player, detected=False, bbox=None, feet_y=None,
+                        on_ground=False, shield_center_y=None,
+                    ),
+                )
+                raw_y = None
         is_outlier = False
         bridged_vy: float | None = None
         if raw_y is not None:
