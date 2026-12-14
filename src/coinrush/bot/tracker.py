@@ -20,6 +20,11 @@ class TrackedState:
     grounded: bool
     valid_chandeliers: tuple[Chandelier, ...]
     floor_y: float = VisionConfig().floor_surface_y
+    floor_contact: bool = False
+    fast_fall_near_floor: bool = False
+    obstacle_right_limit_x: int = VisionConfig().playfield_x2 - 4
+    measured_floor_approach: bool = False
+    floor_pose_age_s: float = 0.0
 
 
 def predict_ballistic_y(
@@ -68,6 +73,12 @@ class PerceptionTracker:
         self._prev_valid_ch_x1s: list[int] = []
         self._last_feet_y: float | None = None
         self._last_feet_t: float | None = None
+        self._last_player_center_y: float | None = None
+        self._last_player_center_vy: float | None = None
+        self._floor_pose: tuple[float, float, float, int] | None = None
+        self._floor_pose_missed = False
+        self._floor_pose_confirmed = False
+        self._standing_center_y: float | None = None
         self._last_eff_feet_y: float | None = None
         self._last_raw_airborne_y: float | None = None
         self._last_raw_airborne_t: float | None = None
@@ -210,6 +221,10 @@ class PerceptionTracker:
                     ),
                 )
                 raw_y = None
+        prior_feet_y = self._last_feet_y
+        prior_center_y = self._last_player_center_y
+        prior_center_vy = self._last_player_center_vy
+        sample_age = t - self._last_feet_t if self._last_feet_t is not None else 0.0
         is_outlier = False
         bridged_vy: float | None = None
         if raw_y is not None:
@@ -233,6 +248,7 @@ class PerceptionTracker:
                 eff_feet_y = clamped_y
                 self._last_feet_y = eff_feet_y
                 self._last_feet_t = t
+                self._last_player_center_y = player_box.cy if player_box is not None else None
         elif (
             self._last_feet_y is not None
             and self._last_feet_t is not None
@@ -257,6 +273,105 @@ class PerceptionTracker:
             eff_feet_y = None
         self._last_eff_feet_y = eff_feet_y
         self._outlier_rejected_prev = is_outlier
+
+        # The normal grounded latch also serves cliff rescue and can include
+        # predictions. The swing handoff needs separate measured evidence.
+        floor_y = vcfg.floor_surface_y
+        floor_contact = False
+        fast_fall_near_floor = False
+        measured_floor_approach = False
+        floor_pose_age_s = 0.0
+        have_measurement = raw_y is not None and player_box is not None and not is_outlier
+        have_center_pair = (
+            have_measurement and prior_center_y is not None and 0.008 <= sample_age <= 0.070
+        )
+        center_delta = player_box.cy - prior_center_y if have_center_pair else 0.0
+        center_vy = center_delta / sample_age if have_center_pair else None
+        if raw_y is not None and not is_outlier:
+            self._last_player_center_vy = center_vy
+
+        # Ignore a foot box and center that simultaneously jump to the
+        # standing pose when the earlier center trajectory cannot reach it.
+        continuing_fall = (
+            center_vy is not None
+            and prior_center_vy is not None
+            and prior_center_vy >= 40.0
+            and (
+                0.0 < center_delta
+                <= min(prior_center_vy, cfg.max_fall_vy_px_s) * sample_age
+                + 0.5 * cfg.gravity_px_s2 * sample_age**2 + 3.0
+            )
+        )
+        standing_center_y = self._standing_center_y
+        if standing_center_y is None:
+            standing_center_y = floor_y - 27.5
+        floor_platform = (
+            perception.has_ground_under_player and not perception.is_rush
+            and not any(
+                ob.bbox.x1 <= vcfg.ref_player_x + 16 and ob.bbox.x2 >= vcfg.ref_player_x - 16
+                for ob in perception.obstacles
+            )
+        )
+        if floor_platform:
+            if have_measurement and raw_y >= floor_y - 42.0:
+                center_y = player_box.cy
+                pose = self._floor_pose
+                stable_s = 0.0
+                pose_age_limit_s = 0.085 if self._floor_pose_missed else 0.070
+                if pose is not None and 0.008 <= sample_age <= pose_age_limit_s:
+                    pose_t, pose_min_y, pose_max_y, pose_height = pose
+                    center_min = min(center_y, pose_min_y)
+                    center_max = max(center_y, pose_max_y)
+                    # Bound travel over the entire window. A turning swing
+                    # can drift to both sides of one sample, while a running
+                    # contour can wobble between adjacent pixels at high FPS.
+                    if center_max - center_min <= 2.5:
+                        stable_s = t - pose_t
+                        self._floor_pose = (pose_t, center_min, center_max, pose_height)
+                        if abs(player_box.h - pose_height) <= 4:
+                            floor_pose_age_s = stable_s
+                if stable_s == 0.0:
+                    self._floor_pose = (t, center_y, center_y, player_box.h)
+                    self._floor_pose_confirmed = False
+                self._floor_pose_missed = False
+
+                full_height_contact = abs(raw_y - floor_y) <= 2.0
+                settled_floor_pose = stable_s >= 0.105
+                floor_contact = (
+                    self._floor_pose_confirmed or settled_floor_pose
+                    or (full_height_contact and continuing_fall and center_y >= standing_center_y - 1.0)
+                )
+                self._floor_pose_confirmed = floor_contact
+                if full_height_contact and (self._prev_t is None or settled_floor_pose):
+                    self._standing_center_y = center_y
+
+                # Near the floor, a fresh downwards trajectory can reserve the
+                # key-up frame even after the catch has slowed the descent.
+                center_gap = standing_center_y - center_y
+                measured_floor_approach = (
+                    continuing_fall and not floor_contact and center_vy >= 120.0
+                    and raw_y >= floor_y - 16.0
+                    and 0.5 <= center_gap <= min(16.0, center_vy * min(sample_age, 0.035))
+                )
+            elif raw_y is None and not self._floor_pose_missed and 0.008 <= sample_age <= 0.070:
+                # Retain the last measured pose through one missed frame.
+                self._floor_pose_missed = True
+            else:
+                self._floor_pose = None
+                self._floor_pose_missed = False
+                self._floor_pose_confirmed = False
+
+            approach_vy = self._vy_ema if bridged_vy is None else bridged_vy
+            fast_fall_near_floor = (
+                not is_outlier and (raw_y is None or continuing_fall)
+                and eff_feet_y is not None and eff_feet_y >= floor_y - 8.0
+                and 0.008 <= sample_age <= 0.070
+                and approach_vy >= 950.0
+            )
+        else:
+            self._floor_pose = None
+            self._floor_pose_missed = False
+            self._floor_pose_confirmed = False
 
         if perception.is_rush:
             land_y_min = max(cfg.grounded_y_min, 512.0)
@@ -370,5 +485,10 @@ class PerceptionTracker:
             vy_px_s=vy_px_s,
             grounded=grounded,
             valid_chandeliers=tuple(valid_chandeliers),
-            floor_y=vcfg.floor_surface_y,
+            floor_y=floor_y,
+            floor_contact=floor_contact,
+            fast_fall_near_floor=fast_fall_near_floor,
+            obstacle_right_limit_x=vcfg.playfield_x2 - 4,
+            measured_floor_approach=measured_floor_approach,
+            floor_pose_age_s=floor_pose_age_s,
         )

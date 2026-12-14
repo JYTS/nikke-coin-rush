@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.scoring import total_score
-from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState
+from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState, Obstacle
 
 
 # Nominal ground impulse from the closed-loop model. Both interception and
@@ -105,6 +105,8 @@ class BotPolicy:
         self._tap_release_t = -math.inf
         self._jump_release_t = -math.inf
         self._grapple_start_t = -math.inf
+        self._swing_waits_for_contact = False
+        self._measured_floor_release_t = -math.inf
         self._close_cliff_shot_dist: float | None = None
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
@@ -191,6 +193,27 @@ class BotPolicy:
             and not self._has_cliff_in(p, -10.0, cliff_clear_px)
             and not self._has_obstacle_in(p, -10.0, obstacle_clear_px)
         )
+
+    def _swing_landing_obstacle(self, p: FramePerception) -> Obstacle | None:
+        if self._has_obstacle_in(p, -25.0, 16.0):
+            return None
+        return min(
+            (ob for ob in p.obstacles if 16.0 < ob.bbox.x1 - self._ref_x <= 110.0),
+            key=lambda ob: ob.bbox.x1,
+            default=None,
+        )
+
+    def _swing_jump_clears_tail(self, ts: TrackedState, obstacle: Obstacle, delay_s: float = 0.0) -> bool:
+        # A clipped edge gives no evidence that the beam ends there.
+        if obstacle.bbox.x2 >= ts.obstacle_right_limit_x:
+            return False
+        leave_s = (obstacle.bbox.x2 - self._ref_x + 16.0) / ts.vx_px_s - delay_s
+        cfg = self._cfg
+        feet_at_tail, _ = predict_ballistic_y(
+            ts.floor_y, _GROUND_JUMP_VY_PX_S, leave_s,
+            cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+        )
+        return feet_at_tail <= obstacle.bbox.y1 + 2.0
 
     def _tap_arc_times(self) -> tuple[float, float]:
         cfg = self._cfg
@@ -432,6 +455,18 @@ class BotPolicy:
             self._latched_dist_jitter_px = self._sample_dist_jitter()
             return ActionDecision(False, "AIRBORNE", "tap_release")
 
+        following_grapple = self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
+        swing_platform = (
+            (self._state == "GRAPPLING" or following_grapple)
+            and not p.is_rush
+            and p.has_ground_under_player
+            and (p.next_cliff_dist_px is None or p.next_cliff_dist_px > 140.0)
+            and not self._has_cliff_in(p, -20.0, 140.0)
+        )
+        landing_obstacle = self._swing_landing_obstacle(p) if swing_platform else None
+        if not swing_platform or self._has_obstacle_in(p, -25.0, 16.0):
+            self._measured_floor_release_t = -math.inf
+
         # 2. Active chandelier grapple hold
         if self._state == "GRAPPLING":
             hold_elapsed = ts.t - self._grapple_start_t
@@ -487,6 +522,24 @@ class BotPolicy:
                     or not self._has_cliff_in(p, -20.0, 140.0)
                 )
             )
+            if landing_obstacle is not None and ts.grounded and not ts.floor_contact:
+                self._swing_waits_for_contact = True
+            if landing_obstacle is not None or (
+                self._swing_waits_for_contact
+                and swing_platform
+                and self._has_laser_in(p, -25.0, 16.0)
+            ):
+                hit_ground_abort = hold_elapsed >= 0.06 and ts.floor_contact
+            release_for_landing = False
+            if landing_obstacle is not None:
+                # Release a shot still falling fast enough to touch down by the
+                # next sample. Only a measured contact can consume the next tap.
+                release_for_landing = (
+                    hold_elapsed >= 0.12
+                    and (ts.fast_fall_near_floor or ts.measured_floor_approach)
+                    and landing_obstacle.bbox.x1 - self._ref_x > 16.0 + ts.vx_px_s * dt_step
+                    and self._swing_jump_clears_tail(ts, landing_obstacle, dt_step)
+                )
             handoff_hi = air_grapple_max + ts.vx_px_s * max(cfg.grapple_release_cooldown_s, 0.12) + 40.0
             chain_min_hold_s = min(target_hold_s, max(cfg.grapple_min_hold_s, 350.0 / ts.vx_px_s))
             hit_chain_handoff = (
@@ -503,12 +556,16 @@ class BotPolicy:
                 or hit_launched
                 or hit_post_apex_fall
                 or hit_ground_abort
+                or release_for_landing
                 or hit_chain_handoff
                 or self._close_cliff_handoff(ts, hold_elapsed, dt_step)
             ):
                 self._grapple_release_t = ts.t
+                self._swing_waits_for_contact |= release_for_landing
+                if release_for_landing and ts.measured_floor_approach:
+                    self._measured_floor_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
-                if hit_ground_abort and not self._has_laser_in(p, -30.0, 50.0):
+                if hit_ground_abort and landing_obstacle is None and not self._has_laser_in(p, -30.0, 50.0):
                     self._state = "IDLE"
                     self._last_land_t = ts.t
                     return ActionDecision(False, "IDLE", "grapple_release")
@@ -518,10 +575,49 @@ class BotPolicy:
 
         # 3. Landed transition (keep AIRBORNE when directly over a laser)
         over_laser = self._has_laser_in(p, -30.0, 50.0)
+        # After releasing on a measured descent, two coherent short
+        # frames can confirm landing even if neither outline reaches the line.
+        floor_contact = ts.floor_contact or (
+            self._swing_waits_for_contact
+            and 0.040 <= ts.t - self._measured_floor_release_t <= 0.115
+            and 0.016 <= ts.floor_pose_age_s <= ts.t - self._measured_floor_release_t
+        )
+        swing_landing = (
+            swing_platform and self._swing_waits_for_contact
+            and (landing_obstacle is not None or not floor_contact)
+        )
+        dj = self._latched_dist_jitter_px
+        obs_trigger = _clamp(
+            ts.vx_px_s * cfg.obs_jump_ttc_s, cfg.obs_jump_min_px, cfg.obs_jump_max_px,
+        ) + dj
+        swing_jump_ready = False
+        if landing_obstacle is not None and floor_contact:
+            # Keep the usual launch timing when there is still room to confirm
+            # landing. Take the first contact only if one more frame costs it.
+            enter_s = (landing_obstacle.bbox.x1 - self._ref_x - 16.0) / ts.vx_px_s
+            clearance_y = landing_obstacle.bbox.y1 + 2.0
+            feet_at_entry, _ = predict_ballistic_y(
+                ts.floor_y, _GROUND_JUMP_VY_PX_S, enter_s,
+                cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+            )
+            feet_if_wait, _ = predict_ballistic_y(
+                ts.floor_y, _GROUND_JUMP_VY_PX_S, enter_s - dt_step,
+                cfg.gravity_px_s2, cfg.max_fall_vy_px_s,
+            )
+            normal_jump_due = (
+                swing_landing and ts.grounded and not over_laser
+                and landing_obstacle.bbox.x1 - self._ref_x <= obs_trigger
+            )
+            swing_jump_ready = (
+                feet_at_entry <= clearance_y
+                and (normal_jump_due or clearance_y < feet_if_wait)
+                and self._swing_jump_clears_tail(ts, landing_obstacle)
+            )
         if (
             self._state == "AIRBORNE"
             and ts.grounded
             and not over_laser
+            and not swing_landing
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
             self._state = "IDLE"
@@ -534,8 +630,6 @@ class BotPolicy:
         ):
             self._state = "AIRBORNE"
 
-        dj = self._latched_dist_jitter_px
-
         # A follow-up shot over a laser must connect before the pull-up limit.
         laser_handoff = (
             not p.is_rush
@@ -546,7 +640,8 @@ class BotPolicy:
 
         # 4. Airborne grapple check
         if (
-            (self._state == "AIRBORNE" or not ts.grounded)
+            not swing_jump_ready
+            and (self._state == "AIRBORNE" or not ts.grounded)
             and (ts.t - self._jump_release_t) >= cfg.grapple_after_jump_min_s
             and (ts.t - self._grapple_release_t) >= cfg.grapple_release_cooldown_s
             and rush_aim_ok
@@ -716,6 +811,8 @@ class BotPolicy:
                     if worth:
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t
+                        self._swing_waits_for_contact = False
+                        self._measured_floor_release_t = -math.inf
                         self._close_cliff_shot_dist = (
                             aimed_lamp.dist_px
                             if aimed_lamp is not None
@@ -741,15 +838,10 @@ class BotPolicy:
             )
         )
         if (
-            (self._state == "IDLE" or ts.grounded or urgent_cliff_edge)
-            and not (self._state == "AIRBORNE" and over_laser)
+            (self._state == "IDLE" or ts.grounded or urgent_cliff_edge or swing_jump_ready)
+            and (swing_jump_ready or not (self._state == "AIRBORNE" and over_laser))
             and (ts.t - self._last_jump_start_t) >= cfg.jump_cooldown_s
         ):
-            obs_trigger = _clamp(
-                ts.vx_px_s * cfg.obs_jump_ttc_s,
-                cfg.obs_jump_min_px,
-                cfg.obs_jump_max_px,
-            ) + dj
             cliff_trigger = _clamp(
                 ts.vx_px_s * cfg.cliff_jump_ttc_s,
                 cfg.cliff_jump_min_px,
@@ -787,8 +879,9 @@ class BotPolicy:
                     )
                 ):
                     reason = "jump_rush_coins"
-            elif self._has_obstacle_in(p, -10.0, obs_trigger):
-                reason = "jump_obstacle"
+            elif swing_landing or swing_jump_ready or self._has_obstacle_in(p, -10.0, obs_trigger):
+                if not swing_landing or swing_jump_ready:
+                    reason = "jump_obstacle"
             elif p.next_cliff_dist_px is not None and 0.0 <= p.next_cliff_dist_px <= cliff_trigger:
                 reason = "jump_cliff"
             elif not p.has_ground_under_player and ts.eff_feet_y is not None and ts.eff_feet_y >= 485.0:
@@ -827,13 +920,14 @@ class BotPolicy:
             ):
                 reason = "jump_for_chandelier"
 
-            if reason is None and not p.is_rush:
+            if reason is None and not p.is_rush and not swing_landing:
                 reason, pickup_target = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
 
             if reason is not None:
                 tap_dur = self._sample_tap_duration()
                 self._state = "JUMP_TAP"
                 self._last_jump_start_t = ts.t
+                self._measured_floor_release_t = -math.inf
                 self._last_jump_was_cliff = reason == "jump_cliff"
                 self._tap_release_t = ts.t + tap_dur
                 return ActionDecision(True, "JUMP_TAP", reason, pickup_target=pickup_target)
