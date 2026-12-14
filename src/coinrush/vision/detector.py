@@ -25,6 +25,14 @@ _KERNEL_7X7 = np.ones((7, 7), np.uint8)
 _KERNEL_9X9 = np.ones((9, 9), np.uint8)
 _KERNEL_LASER = np.ones((5, 15), np.uint8)
 _KERNEL_CHANDELIER = np.ones((15, 25), np.uint8)
+_SHIELD_RADIUS_PX = 62
+_SHIELD_TEMPLATE_CENTER = _SHIELD_RADIUS_PX + 3
+_SHIELD_TEMPLATE_SIZE = _SHIELD_TEMPLATE_CENTER * 2 + 1
+_SHIELD_TEMPLATE = cv2.circle(
+    np.zeros((_SHIELD_TEMPLATE_SIZE, _SHIELD_TEMPLATE_SIZE), np.uint8),
+    (_SHIELD_TEMPLATE_CENTER, _SHIELD_TEMPLATE_CENTER), _SHIELD_RADIUS_PX, 1, 2,
+)
+_SHIELD_TEMPLATE_MIN_SCORE = 0.16 * 255 * int(_SHIELD_TEMPLATE.sum())
 
 
 def _overlaps(a: BBox, b: BBox) -> bool:
@@ -221,6 +229,10 @@ class VisionDetector:
             laser_bboxes=laser_bboxes,
             collectibles=collectibles,
         )
+        if state == GameState.PLAYING and not has_ground_under_player and chandeliers and player.bbox is not None:
+            shield_y = self._shield_center_y(pf_hsv, ox, player.bbox)
+            if shield_y is not None:
+                player = replace(player, shield_center_y=shield_y)
 
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return FramePerception(
@@ -754,6 +766,29 @@ class VisionDetector:
             on_ground=on_ground,
             shielded=shielded,
         )
+
+    def _shield_center_y(self, pf_hsv: np.ndarray, ox: int, bbox: BBox) -> float | None:
+        """Localize the upper shield arc even when the lower arc is occluded."""
+        if not 329 <= bbox.cy <= 485:
+            return None
+        cx = self._cfg.ref_player_x - ox
+        cy = round(bbox.cy)
+        x1, x2 = _clamp_span(cx - 73, cx + 74, pf_hsv.shape[1])
+        y1, y2 = cy - 110, cy + 111
+        if x2 - x1 < _SHIELD_TEMPLATE_SIZE:
+            return None
+        cyan = cv2.inRange(pf_hsv[y1:y2, x1:x2], (80, 48, 150), (105, 255, 255))
+        if cv2.countNonZero(cyan) < 150:
+            return None
+        scores = cv2.matchTemplate(cyan, _SHIELD_TEMPLATE, cv2.TM_CCORR)
+        _, score, _, (x, y) = cv2.minMaxLoc(scores)
+        if score < _SHIELD_TEMPLATE_MIN_SCORE:
+            return None
+        center = _SHIELD_TEMPLATE_CENTER
+        upper_arc = cyan[y:y + center, x:x + _SHIELD_TEMPLATE_SIZE] * _SHIELD_TEMPLATE[:center]
+        if min(cv2.countNonZero(upper_arc[:, :center]), cv2.countNonZero(upper_arc[:, center:])) < 60:
+            return None
+        return float(y1 + y + center)
 
     @staticmethod
     def _has_shield_ring(pf_hsv: np.ndarray, ox: int, bbox: BBox) -> bool:

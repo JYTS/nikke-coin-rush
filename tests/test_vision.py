@@ -171,6 +171,31 @@ def test_player_somersault_without_eyes_and_shield_ring_vs_partial_cyan() -> Non
     assert p2.player.shielded is True
 
 
+@pytest.mark.parametrize("jpeg", [False, True], ids=["capture", "jpeg"])
+def test_shield_center_from_a_partial_upper_arc_above_a_pit(jpeg: bool) -> None:
+    frame = _blank_frame()
+    _draw_hud(frame)
+    _draw_floor(frame, [(830, 908)])
+    _draw_player(frame, cx=445, cy=389)
+    cv2.rectangle(frame, (735, 245), (880, 338), (10, 10, 10), -1)
+    cv2.rectangle(frame, (742, 254), (873, 326), (170, 235, 250), -1)
+    # A cyan effect on one side provides no independent aim observation.
+    cv2.circle(frame, (495, 375), 17, (240, 220, 40), 3)
+    detector = VisionDetector()
+    assert detector.analyze(frame).player.shield_center_y is None
+
+    cv2.ellipse(frame, (446, 410), (62, 62), 0, 190, 340, (240, 220, 110), 3)
+    if jpeg:
+        ok, encoded = cv2.imencode(".jpg", frame, (cv2.IMWRITE_JPEG_QUALITY, 85))
+        assert ok
+        frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    result = detector.analyze(frame)
+    assert result.state == GameState.PLAYING
+    assert not result.has_ground_under_player
+    assert result.chandeliers
+    assert result.player.shield_center_y == pytest.approx(410.0, abs=2.0)
+
+
 def test_vision_config_toml_load_and_validation(tmp_path: Path) -> None:
     cfg_path = tmp_path / "vis.toml"
     cfg_path.write_text("[vision]\nref_player_x = 450\nenable_provisional_pickups = true\n", encoding="utf-8")
