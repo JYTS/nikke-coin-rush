@@ -106,6 +106,7 @@ class BotPolicy:
         self._jump_release_t = -math.inf
         self._grapple_start_t = -math.inf
         self._swing_waits_for_contact = False
+        self._measured_floor_release_t = -math.inf
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
         self._prev_ts_t: float | None = None
@@ -433,6 +434,8 @@ class BotPolicy:
             and not self._has_cliff_in(p, -20.0, 140.0)
         )
         landing_obstacle = self._swing_landing_obstacle(p) if swing_platform else None
+        if not swing_platform or self._has_obstacle_in(p, -25.0, 16.0):
+            self._measured_floor_release_t = -math.inf
 
         # 2. Active chandelier grapple hold
         if self._state == "GRAPPLING":
@@ -503,7 +506,7 @@ class BotPolicy:
                 # next sample. Only a measured contact can consume the next tap.
                 release_for_landing = (
                     hold_elapsed >= 0.12
-                    and ts.fast_fall_near_floor
+                    and (ts.fast_fall_near_floor or ts.measured_floor_approach)
                     and landing_obstacle.bbox.x1 - self._ref_x > 16.0 + ts.vx_px_s * dt_step
                     and self._swing_jump_clears_tail(ts, landing_obstacle, dt_step)
                 )
@@ -528,6 +531,8 @@ class BotPolicy:
             ):
                 self._grapple_release_t = ts.t
                 self._swing_waits_for_contact |= release_for_landing
+                if release_for_landing and ts.measured_floor_approach:
+                    self._measured_floor_release_t = ts.t
                 self._latched_dist_jitter_px = self._sample_dist_jitter()
                 if hit_ground_abort and landing_obstacle is None and not self._has_laser_in(p, -30.0, 50.0):
                     self._state = "IDLE"
@@ -539,16 +544,23 @@ class BotPolicy:
 
         # 3. Landed transition (keep AIRBORNE when directly over a laser)
         over_laser = self._has_laser_in(p, -30.0, 50.0)
+        # After releasing on a measured descent, two coherent short
+        # frames can confirm landing even if neither outline reaches the line.
+        floor_contact = ts.floor_contact or (
+            self._swing_waits_for_contact
+            and 0.040 <= ts.t - self._measured_floor_release_t <= 0.115
+            and 0.016 <= ts.floor_pose_age_s <= ts.t - self._measured_floor_release_t
+        )
         swing_landing = (
             swing_platform and self._swing_waits_for_contact
-            and (landing_obstacle is not None or not ts.floor_contact)
+            and (landing_obstacle is not None or not floor_contact)
         )
         dj = self._latched_dist_jitter_px
         obs_trigger = _clamp(
             ts.vx_px_s * cfg.obs_jump_ttc_s, cfg.obs_jump_min_px, cfg.obs_jump_max_px,
         ) + dj
         swing_jump_ready = False
-        if landing_obstacle is not None and ts.floor_contact:
+        if landing_obstacle is not None and floor_contact:
             # Keep the usual launch timing when there is still room to confirm
             # landing. Take the first contact only if one more frame costs it.
             enter_s = (landing_obstacle.bbox.x1 - self._ref_x - 16.0) / ts.vx_px_s
@@ -767,6 +779,7 @@ class BotPolicy:
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t
                         self._swing_waits_for_contact = False
+                        self._measured_floor_release_t = -math.inf
                         self._latched_hold_jitter_s = self._sample_hold_jitter()
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
 
@@ -872,6 +885,7 @@ class BotPolicy:
                 tap_dur = self._sample_tap_duration()
                 self._state = "JUMP_TAP"
                 self._last_jump_start_t = ts.t
+                self._measured_floor_release_t = -math.inf
                 self._last_jump_was_cliff = reason == "jump_cliff"
                 self._tap_release_t = ts.t + tap_dur
                 return ActionDecision(True, "JUMP_TAP", reason, pickup_target=pickup_target)
