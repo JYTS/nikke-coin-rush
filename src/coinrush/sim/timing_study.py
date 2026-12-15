@@ -125,23 +125,41 @@ class _TimingWorld(SimWorld):
 class _Transport:
     """Apply both edges after a fixed delay, including between capture ticks."""
 
-    def __init__(self, delay_s: float) -> None:
+    def __init__(self, delay_s: float, *, deadline_s: float) -> None:
         self.delay_s = delay_s
+        self.deadline_s = deadline_s
         self.requested = self.applied = False
         self.pending: deque[tuple[float, bool]] = deque()
 
     def step(self, world: SimWorld, dt: float, desired: bool) -> None:
+        if world.done:
+            return
         if self.requested != desired:
             self.requested = desired
             self.pending.append((world.t + self.delay_s, desired))
-        end = world.t + dt
-        while self.pending and self.pending[0][0] < end and not world.done:
+        end = min(world.t + dt, self.deadline_s)
+        while self.pending and self.pending[0][0] < end:
             at, state = self.pending.popleft()
             if at > world.t:
                 world.step(at - world.t, self.applied)
+                if world.done:
+                    if world.death_cause != "time_limit":
+                        return
+                    # The requested edge is before the deadline, even if the substeps rounded up.
+                    world.t = at
+                    world.done = False
+                    world.death_cause = None
             self.applied = state
-        if not world.done and end > world.t:
+        if end > world.t:
             world.step(end - world.t, self.applied)
+        if end == self.deadline_s:
+            # Summing the final substeps can miss the deadline by an ulp.
+            if not world.done:
+                world.t = end
+                world.done = True
+                world.death_cause = "time_limit"
+            else:
+                world.t = min(world.t, end)
 
 
 @dataclass(frozen=True)
@@ -206,7 +224,7 @@ def _run(
         policy.enable_lamp_planning(config.vision, active=lamp_mode == "active")
     if rush_mode != "off":
         policy.enable_rush_planning(active=rush_mode == "active")
-    transport = _Transport(transport_ms / 1000)
+    transport = _Transport(transport_ms / 1000, deadline_s=world_config.max_episode_s)
     frame = lamp_applied = rush_plans = 0
     while not world.done:
         observations.seed(obs_seeds.getrandbits(64))

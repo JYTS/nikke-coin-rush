@@ -3,6 +3,7 @@
 import csv
 import json
 from dataclasses import replace
+from math import nextafter
 from types import SimpleNamespace
 
 import cv2
@@ -11,7 +12,7 @@ import pytest
 
 from coinrush.config import AppConfig
 from coinrush.sim.timing_recordings import evaluate_recording
-from coinrush.sim.physics import SimChandelier, SimObstacle, WorldConfig
+from coinrush.sim.physics import SimChandelier, SimCollectible, SimObstacle, SimWorld, WorldConfig
 from coinrush.sim.scenarios import ScenarioTrack
 from coinrush.sim.timing_study import VARIANTS, _PairedPolicy, _Transport, _run, evaluate_timing
 from coinrush.vision.config import VisionConfig
@@ -46,7 +47,7 @@ def test_fixed_transport_preserves_short_pulse_across_capture_ticks():
             self.t += dt
 
     world = World()
-    transport = _Transport(0.030)
+    transport = _Transport(0.030, deadline_s=1.0)
     for desired in (True, False, False, False):
         transport.step(world, 0.020, desired)
     pressed = [(a, b) for a, b, down in world.chunks if down]
@@ -54,6 +55,43 @@ def test_fixed_transport_preserves_short_pulse_across_capture_ticks():
     assert pressed[-1][1] == pytest.approx(0.050)
     assert len(pressed) == 2
     assert world.t == pytest.approx(0.080)
+
+
+@pytest.mark.parametrize(
+    ("start_t", "edge_at", "apply_edge"),
+    [(2.997, 2.999, True), (2.989, nextafter(3.0, 0.0), True), (2.997, 3.0, False), (2.997, 3.002, False)],
+)
+def test_transport_clips_world_step_and_ignores_edges_at_or_after_deadline(start_t, edge_at, apply_edge):
+    physics = WorldConfig(start_vx_px_s=1000, max_vx_px_s=1000, vx_ramp_px_per_m=0, max_episode_s=3.0)
+    world = SimWorld(
+        (), (SimObstacle("laser", 20, 40, 540, 552),), (),
+        (SimCollectible(1, "gold_coin", 32, 42, 536, 546),),
+        world_cfg=physics,
+    )
+    world.t = start_t
+    world.world_x = (start_t - 2.997) * physics.start_vx_px_s
+    transport = _Transport(edge_at - world.t, deadline_s=physics.max_episode_s)
+
+    transport.step(world, 0.020, True)
+
+    assert world.t == 3.0
+    assert world.death_cause == "time_limit"
+    assert world.world_x == pytest.approx(3.0)
+    assert world.damage_hits == world.coins == 0
+    assert bool(world.jumps) is apply_edge
+    assert transport.applied is apply_edge
+
+
+def test_transport_finishes_when_world_substeps_round_below_deadline():
+    physics = WorldConfig(max_episode_s=3.0)
+    world = SimWorld((), (), (), world_cfg=physics)
+    world.t = 2.986  # Four equal substeps would otherwise end just below 3.0.
+    transport = _Transport(0, deadline_s=physics.max_episode_s)
+
+    transport.step(world, 0.020, False)
+
+    assert world.t == 3.0
+    assert world.done and world.death_cause == "time_limit"
 
 
 def test_closed_loop_pairs_are_deterministic_with_disjoint_splits():
