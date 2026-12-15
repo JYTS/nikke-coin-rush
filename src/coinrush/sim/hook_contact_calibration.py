@@ -12,6 +12,8 @@ from typing import Sequence
 import cv2
 import numpy as np
 
+_MAX_FRAME_GAP_S = 0.060
+
 
 @dataclass(frozen=True)
 class RopeSegment:
@@ -88,6 +90,8 @@ def first_visible_extension(samples: Sequence[RopeFrame]) -> VisibilityWindow | 
 
     The caller supplies the action frame followed by its immediately subsequent
     frames while the same action is held. Omit skipped or unreadable images.
+    Confirmation needs at least 10 px of visible rightward extension and frame
+    gaps of at most 60 ms.
     The interval brackets detection in the supplied images on the capture
     clock. A missing detection can also mean occlusion.
     """
@@ -98,13 +102,18 @@ def first_visible_extension(samples: Sequence[RopeFrame]) -> VisibilityWindow | 
     for before, first, after in zip(samples, samples[1:], samples[2:]):
         if not (
             before.idx + 1 == first.idx == after.idx - 1
-            and before.capture_s < first.capture_s < after.capture_s
+            and 0 < first.capture_s - before.capture_s <= _MAX_FRAME_GAP_S
+            and 0 < after.capture_s - first.capture_s <= _MAX_FRAME_GAP_S
         ):
             return None
         a, b = first.segment, after.segment
         if a is None:
             continue
-        if b is None or abs(a.rise_per_pixel - b.rise_per_pixel) > 0.08 or b.right[0] < a.right[0]:
+        if (
+            b is None
+            or abs(a.rise_per_pixel - b.rise_per_pixel) > 0.08
+            or b.right[0] - a.right[0] < 10
+        ):
             return None
         return VisibilityWindow(before, first, after)
     return None

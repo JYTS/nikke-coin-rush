@@ -59,11 +59,31 @@ def test_visibility_uses_capture_bracket_before_first_confirmed_segment():
     assert first_visible_extension((RopeFrame(10, 1.000, a), *samples[1:])) is None
 
 
-def test_shortening_rope_cannot_confirm_extension():
-    a = RopeSegment((490, 405), (560, 322))
-    b = RopeSegment((487, 420), (533, 365))
-    assert first_visible_extension((
+@pytest.mark.parametrize(
+    ("extension_px", "confirmed"),
+    [(-27, False), (0, False), (1, False), (9, False), (10, True)],
+)
+def test_visible_extension_requires_ten_pixels(extension_px, confirmed):
+    a = RopeSegment((490, 405), (560, 321))
+    b = RopeSegment((490, 405), (560 + extension_px, 321 - round(1.2 * extension_px)))
+    result = first_visible_extension((
         RopeFrame(10, 1.000, None),
         RopeFrame(11, 1.029, a),
         RopeFrame(12, 1.055, b),
-    )) is None
+    ))
+    assert (result is not None) is confirmed
+
+
+@pytest.mark.parametrize(
+    ("first_s", "second_s", "confirmed"),
+    [(0.030, 0.060, True), (0.450, 0.480, False), (0.030, 0.450, False)],
+)
+def test_visibility_requires_short_capture_gaps(first_s, second_s, confirmed):
+    a = RopeSegment((490, 405), (560, 321))
+    b = RopeSegment((490, 405), (610, 261))
+    result = first_visible_extension((
+        RopeFrame(10, 0.0, None),
+        RopeFrame(11, first_s, a),
+        RopeFrame(12, second_s, b),
+    ))
+    assert (result is not None) is confirmed
