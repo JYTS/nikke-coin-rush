@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
 from coinrush.bot.config import BotConfig
+from coinrush.bot.falling_relay import FallingRelay
 from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
 from coinrush.bot.laser_handoff import LaserHandoff
 from coinrush.bot.rush_planner import RushPlan, RushPlanner, RushStrategy
@@ -71,6 +72,7 @@ class BotPolicy:
         self._last_lamp_plan: LampPlan | None = None
         self._cliff_forecaster: CliffForecaster | None = None
         self._cliff_route: CliffRoutePlanner | None = None
+        self._falling_relay: FallingRelay | None = None
         self._laser_handoff: LaserHandoff | None = None
         self._last_cliff_plan: CliffPlan | None = None
         self._rush_planner: RushPlanner | None = None
@@ -102,6 +104,7 @@ class BotPolicy:
         self._cliff_forecaster = forecaster
         self._cliff_route = (CliffRoutePlanner(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                              if forecaster is not None else None)
+        self._falling_relay = FallingRelay(self._cfg, self._ref_x) if forecaster is not None else None
         self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                                if strategy == "route" else None)
         self._lamp_planning_active = active
@@ -170,12 +173,15 @@ class BotPolicy:
 
     def _reset_cliff_route(self, *, report_error: bool = False) -> None:
         try:
+            if self._falling_relay is not None:
+                self._falling_relay.reset()
             if self._cliff_route is not None:
                 self._cliff_route.reset()
             if self._cliff_forecaster is not None:
                 self._cliff_forecaster.reset()
         except Exception:
-            # Stop using both optional components if their state cannot be cleared.
+            # Stop using the optional components if their state cannot be cleared.
+            self._falling_relay = None
             self._cliff_route = None
             self._cliff_forecaster = None
             report_error = True
@@ -222,6 +228,11 @@ class BotPolicy:
             after_release = self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
             landing_frame = (self._cliff_route.observe_landing(ts, forecast, holding=holding)
                              if holding or after_release else None)
+            if self._falling_relay is not None:
+                self._falling_relay.observe(
+                    ts, after_release=after_release and not holding,
+                    bank_visible=horizon.bank_px is not None or (forecast is not None and forecast.bank_px is not None),
+                )
             return route_frame, landing_frame
         except Exception:
             self._reset_cliff_route(report_error=True)
@@ -1080,6 +1091,20 @@ class BotPolicy:
                     self._last_cliff_plan = landing_plan
                     if not has_target_ch:
                         route_target = landing_target
+
+                if (
+                    not has_target_ch and route_target is None and landing_plan is None
+                    and not laser_handoff and not over_laser and height_ok
+                    and self._state == "AIRBORNE" and self._falling_relay is not None
+                    and (self._last_cliff_plan is None or self._last_cliff_plan.reason != "planner_error")
+                ):
+                    try:
+                        relay = self._falling_relay.plan(ts)
+                    except Exception:
+                        self._reset_cliff_route(report_error=True)
+                    else:
+                        if relay is not None:
+                            self._last_cliff_plan, route_target = relay
 
                 route_wait = self._lamp_planning_active and route_wait_suggested
                 added_hook = self._lamp_planning_active and route_target is not None

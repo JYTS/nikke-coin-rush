@@ -322,6 +322,25 @@ def test_terminal_hook_evidence_is_written_and_read_by_run_report(monkeypatch, t
     assert "距岸 261.5 px · 预计余量 -18.25 px · 轨迹样本 6 帧" in sent
 
 
+def test_falling_relay_examples_keep_event_names_and_show_chinese_labels(tmp_path):
+    entries = [
+        {"action": "hook", "route": "falling_relay", "reason": "falling_relay_last_window", "at_ms": 1},
+        {"action": "baseline", "route": "falling_relay", "reason": "falling_relay_uncertain", "at_ms": 2},
+        {"action": "hook", "route": "laser_relay", "reason": "laser_catch_window", "at_ms": 3},
+    ]
+    save_run_observation(tmp_path, "stopped", {
+        "lamp_evidence": {"schema_version": 1, "encounters": [], "planning": {
+            "schema_version": 1, "mode": "shadow", "status": "ready", "cliff": {"examples": entries},
+        }},
+    })
+    parsed = _planning(tmp_path)["cliff"]["examples"]
+
+    assert [(row["route"], row["reason"]) for row in parsed] == [(e["route"], e["reason"]) for e in entries]
+    assert cliff_planning_example_text(parsed[0]).startswith("建议出钩 · 急坠接力 · 确认最后出钩窗口")
+    assert cliff_planning_example_text(parsed[1]).startswith("沿用原策略 · 急坠接力 · 裁边灯的出钩证据不足")
+    assert cliff_planning_example_text(parsed[2]).startswith("建议出钩 · 连续激光接灯 · laser_catch_window")
+
+
 def test_landing_evidence_missing_or_invalid_values_stay_unknown(tmp_path):
     variants = [
         ({}, (None, None, None)),

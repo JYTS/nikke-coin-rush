@@ -663,6 +663,11 @@ def _lamp_counts(evidence: dict | None) -> dict[str, int] | None:
 CLIFF_ACTIONS = ("jump", "hook", "wait")
 CLIFF_EXAMPLES_PER_KIND = 3
 _CLIFF_ACTION_LABELS = {"jump": "起跳", "hook": "出钩", "wait": "等待", "baseline": "沿用原策略"}
+_CLIFF_ROUTE_LABELS = {"laser_relay": "连续激光接灯", "falling_relay": "急坠接力"}
+_CLIFF_REASON_LABELS = {
+    "falling_relay_last_window": "确认最后出钩窗口",
+    "falling_relay_uncertain": "裁边灯的出钩证据不足",
+}
 _CLIFF_BLOCK_LABELS = {
     "focus_lost": "失焦", "paused": "暂停", "stopped": "停止", "batch_stopped": "批次停止",
     "input_failed": "发送失败", "release_failed": "松键失败", "space_held": "SPACE 仍处于按下状态",
@@ -882,8 +887,9 @@ def cliff_planning_example_text(example: dict) -> str:
         label = f"{_CLIFF_ACTION_LABELS[action]}被拦截（{_CLIFF_BLOCK_LABELS[block]}）"
     elif baseline := example.get("baseline_input"):
         label = f"原策略发送{_CLIFF_ACTION_LABELS[baseline]}"
-    route = "连续激光接灯" if example["route"] == "laser_relay" else example["route"]
-    fields = [label, route, example["reason"]]
+    route = _CLIFF_ROUTE_LABELS.get(example["route"], example["route"])
+    reason = _CLIFF_REASON_LABELS.get(example["reason"], example["reason"])
+    fields = [label, route, reason]
     if (target := example["target_px"]) is not None:
         fields.append(f"目标距离 {target:g} px")
     if (speed := example["speed_px_s"]) is not None:
