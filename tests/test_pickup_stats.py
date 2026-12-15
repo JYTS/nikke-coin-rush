@@ -20,9 +20,9 @@ from coinrush.vision.types import BBox, Collectible, FramePerception, GameState,
 def _frame(index: int, gold: int = 10, silver: int = 20) -> np.ndarray:
     canvas = np.zeros((720, 1280, 3), np.uint8)
     canvas[24, 368] = index % 255
-    canvas[25:42, 601:725] = 255
-    canvas[28:36, 607:616] = gold
-    canvas[28:36, 691:700] = silver
+    canvas[25:42, 601:728] = 255
+    canvas[28:36, 607:616] = 70 + gold
+    canvas[28:36, 691:700] = 70 + silver
     return canvas
 
 
@@ -121,11 +121,14 @@ def _fake_rows(png: bytes) -> list[tuple[int, str]]:
     from coinrush.bot.rush_stats import _TILE_H
 
     image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_GRAYSCALE)
-    return [
-        (row * _TILE_H + 30, str(int(image[row * _TILE_H + 10 + 6 * scale, 95 + 9 * scale])))
-        for row in range(image.shape[0] // _TILE_H)
-        for scale in (2 + row % 2,)
-    ]
+    rows = []
+    for row in range(image.shape[0] // _TILE_H):
+        scale = 2 + row % 2
+        y = row * _TILE_H + 11 + 5 * scale
+        x = 75 + row % 3 * 30 + 9 * scale
+        count = int(image[y, x]) // 2 - 15
+        rows.append((row * _TILE_H + 30, f"$ {count}"))
+    return rows
 
 
 @pytest.mark.parametrize("change_on_boundary", [False, True])
@@ -154,6 +157,57 @@ def test_rush_delta_uses_separate_stable_hud_boundaries(change_on_boundary):
         assert round_["unknown_reason"] is None
     stats.discard_images()
     assert stats.summary(_fake_rows)["rounds"][0]["unknown_reason"] == "hud_worker_busy"
+
+
+def _glyph_frame(index: int, gold: str, silver: str, *, clipped: bool = False) -> np.ndarray:
+    canvas = _frame(index)
+    canvas[25:42, 601:728] = 255
+    for x, digits in ((605, gold), (689, silver)):
+        for digit in digits:
+            cv2.putText(canvas, digit, (x, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (20, 20, 20), 1)
+            x += 6 if digit == "1" else 8
+    if clipped:
+        canvas[30:39, 641:650] = 20
+    return canvas
+
+
+@pytest.mark.parametrize(
+    ("first_gold", "rush_gold", "ocr_overrides", "clipped", "expected"),
+    [
+        pytest.param("1718", "1718", {2: ("1718", "171B"), 3: ("171", "17")}, False, None, id="neighbor"),
+        pytest.param("1718", "1719", {3: ("1718", "1718")}, False, "boundary_hud_unreadable", id="glyph-change"),
+        pytest.param("1718", "1719", {}, False, "boundary_counts_changed", id="direct-conflict"),
+        pytest.param("1718", "1718", dict.fromkeys(range(6), ("718", "718")), False,
+                     "boundary_hud_unreadable", id="missing-leading-digit"),
+        pytest.param("1718", "1718", dict.fromkeys(range(6), ("171B", "171B")), False,
+                     "boundary_hud_unreadable", id="letters"),
+        pytest.param("1718", "1718", {}, True, "boundary_hud_unreadable", id="clipped"),
+        pytest.param("1818", "1718", {}, False, "non_monotonic_hud", id="counter-decreases"),
+    ],
+)
+def test_rush_near_boundary_ocr_requires_matching_complete_digits(first_gold, rush_gold, ocr_overrides, clipped, expected):
+    from coinrush.bot.rush_stats import _TILE_H
+
+    stats = RushStats()
+    counts = [(first_gold, "637")] + [("1718", "637")] * 2 + [(rush_gold, "637")] * 3 + [("1818", "639")] * 6
+    for i, (gold, silver) in enumerate(counts):
+        canvas = _glyph_frame(i, gold, silver, clipped=clipped and i == 3)
+        stats.observe(i * 0.04, 3 <= i < 9, False, canvas)
+
+    def read_rows(_png: bytes) -> list[tuple[int, str]]:
+        return [
+            ((i * 4 + tile) * _TILE_H + 30, f"$ {token}")
+            for i, (gold, silver) in enumerate(counts)
+            for tile, token in enumerate((*ocr_overrides.get(i, (gold, gold)), silver, silver))
+        ]
+
+    round_ = stats.summary(read_rows)["rounds"][0]
+    assert round_["unknown_reason"] == expected
+    if expected is None:
+        assert round_["entry_hud"] == {"gold": 1718, "silver": 637}
+        assert round_["delta"] == {"gold": 100, "silver": 2, "coin_point": 202}
+    else:
+        assert round_["delta"] is None
 
 
 def test_duplicate_flash_and_slow_frames_do_not_bridge_an_episode():

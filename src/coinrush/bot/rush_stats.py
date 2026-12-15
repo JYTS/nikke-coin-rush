@@ -17,8 +17,10 @@ FRAME_GAP_S = 0.20
 _BOUNDARY_GAP_S = 1.25
 _SAMPLES = 3
 _MAX_ROUNDS = 12
-_TILE_H = 76
-_HUD_COLUMNS = (slice(603, 644), slice(687, 725))
+_TILE_H = 68
+_TILE_W = 380
+_HUD_COLUMNS = (slice(603, 646), slice(687, 726))
+_CONTRAST = np.clip((np.arange(256, dtype=np.int16) - 55) * 2, 0, 255).astype(np.uint8)
 _DIGITS = re.compile(r"[0-9]{1,5}")
 ReadRows = Callable[[bytes], list[tuple[int, str]]]
 
@@ -27,6 +29,23 @@ ReadRows = Callable[[bytes], list[tuple[int, str]]]
 class _Sample:
     t: float
     roi: tuple[np.ndarray, ...] = ()
+
+
+@dataclass
+class _DigitRead:
+    pixels: np.ndarray
+    ink_width: int
+    values: set[int] = field(default_factory=set)
+
+    @property
+    def exact(self) -> int | None:
+        return next(iter(self.values)) if len(self.values) == 1 else None
+
+    def matches(self, other: _DigitRead) -> bool:
+        # Ignore compression noise at glyph edges, but reject any ink/paper conflict.
+        a, b = self.pixels, other.pixels
+        ink_a, ink_b = a < 110, b < 110
+        return bool(np.any(ink_a & ink_b) and not np.any((ink_a & (b > 195)) | (ink_b & (a > 195))))
 
 
 @dataclass
@@ -52,58 +71,96 @@ class _Round:
 
 
 def _sample_hud(t: float, canvas: np.ndarray) -> _Sample:
-    # The light card under each number anchors reading to the gameplay HUD.
-    if canvas.shape == (720, 1280, 3) and np.count_nonzero(canvas[26:40, (643, 721)] > 210) > 70:
-        return _Sample(t, tuple(cv2.cvtColor(canvas[25:42, x], cv2.COLOR_BGR2GRAY) for x in _HUD_COLUMNS))
+    # Check the light strip above the digits so a long number cannot hide the card.
+    if canvas.shape == (720, 1280, 3) and np.count_nonzero(canvas[25:28, (609, 619, 629, 699, 709, 719)] > 210) > 46:
+        return _Sample(t, tuple(cv2.cvtColor(canvas[27:42, x], cv2.COLOR_BGR2GRAY) for x in _HUD_COLUMNS))
     return _Sample(t)
 
 
-def _ocr_samples(samples: list[_Sample], read_rows: ReadRows) -> dict[_Sample, tuple[int, int]]:
+def _ocr_samples(samples: list[_Sample], read_rows: ReadRows) -> dict[tuple[_Sample, int], _DigitRead]:
     samples = [sample for sample in dict.fromkeys(samples) if sample.roi]
     if not samples:
         return {}
-    tiles = np.full((len(samples) * 4 * _TILE_H, 220), 255, np.uint8)
+    tiles = np.full((len(samples) * 4 * _TILE_H, _TILE_W), 255, np.uint8)
+    reads: dict[tuple[_Sample, int], _DigitRead] = {}
     for i, sample in enumerate(samples):
         for j, roi in enumerate(sample.roi):
+            ink = np.flatnonzero(np.count_nonzero(roi < 155, axis=0) >= 2)
+            if ink.size < 2 or ink[0] == 0 or ink[-1] == roi.shape[1] - 1:
+                continue
+            reads[sample, j] = _DigitRead(roi, int(ink[-1] - ink[0] + 1))
+            contrast = cv2.LUT(roi, _CONTRAST)
             for k, scale in enumerate((2, 3)):
-                row = (i * 4 + j * 2 + k) * _TILE_H
-                enlarged = cv2.resize(roi, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-                tiles[row + 10 : row + 10 + enlarged.shape[0], 95 : 95 + enlarged.shape[1]] = enlarged
-                # A synthetic label helps WinRT segment isolated short digit strings.
-                cv2.putText(tiles[row : row + _TILE_H], "COIN", (6, 10 + 14 * scale),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.38 * scale, 0, 2)
+                tile = i * 4 + j * 2 + k
+                row = tile * _TILE_H
+                # Stagger rows to keep WinRT from treating the repeated prefix as a separate column.
+                left = 18 + tile % 3 * 30
+                x = left + 57
+                enlarged = cv2.resize(contrast, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+                tiles[row + 11 : row + 11 + enlarged.shape[0], x : x + enlarged.shape[1]] = enlarged
+                # A currency prefix makes isolated strings such as 111 more likely to be read as digits.
+                cv2.putText(tiles[row : row + _TILE_H], "$", (left, 11 + 12 * scale),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45 * scale, 0, 2, cv2.LINE_AA)
+    if not reads:
+        return {}
     ok, png = cv2.imencode(".png", tiles)
     if not ok:
         return {}
 
-    reads: list[set[int]] = [set() for _ in range(len(samples) * 2)]
     for y, line in read_rows(png.tobytes()):
         tile, offset = divmod(y, _TILE_H)
-        token = line.strip().removeprefix("COIN ").strip()
-        if 0 <= tile < len(samples) * 4 and 15 <= offset <= 55 and _DIGITS.fullmatch(token):
-            reads[tile // 2].add(int(token))
-    return {
-        sample: (next(iter(gold)), next(iter(silver)))
-        for sample, gold, silver in zip(samples, reads[::2], reads[1::2])
-        if len(gold) == len(silver) == 1
-    }
+        if not (0 <= tile < len(samples) * 4 and 15 <= offset <= 54):
+            continue
+        read = reads.get((samples[tile // 4], tile % 4 // 2))
+        token = line.strip().removeprefix("$").strip()
+        if read is not None and _DIGITS.fullmatch(token):
+            # In this HUD a "1" is narrower. Reject text that cannot span the visible ink.
+            if read.ink_width <= 8 * len(token) - 2 * token.count("1") + 1:
+                read.values.add(int(token))
+    return reads
 
 
-def _counts(boundary: _Boundary, reads: dict[_Sample, tuple[int, int]]) -> tuple[tuple[int, int] | None, str | None]:
+def _boundary_count(before: list[_DigitRead | None], after: list[_DigitRead | None]) -> tuple[int | None, str | None]:
+    a, b = before[-1], after[0]
+    if a is None or b is None:
+        return None, "boundary_hud_unreadable"
+    if a.exact is not None and b.exact is not None and a.exact != b.exact:
+        return None, "boundary_counts_changed"
+    if not a.matches(b):
+        return None, "boundary_hud_unreadable"
+
+    def votes(side: list[_DigitRead | None]) -> list[int]:
+        return [
+            read.exact
+            for read in side
+            if read is not None and read.exact is not None and a.matches(read) and b.matches(read)
+        ]
+
+    left, right = votes(before), votes(after)
+    if not left or not right:
+        return None, "boundary_hud_unreadable"
+    count = left[-1]
+    if len(left) + len(right) < 3 or set((*left, *right)) != {count}:
+        return None, "boundary_hud_unconfirmed"
+    if any(read.values and count not in read.values for read in (a, b)):
+        return None, "boundary_hud_unconfirmed"
+    neighbors = [read.exact for read in (*before, *after) if read is not None and read.exact is not None]
+    if any(earlier > later for earlier, later in zip(neighbors, neighbors[1:])):
+        return None, "non_monotonic_hud"
+    return count, None
+
+
+def _counts(
+    boundary: _Boundary, reads: dict[tuple[_Sample, int], _DigitRead]
+) -> tuple[tuple[int, int] | None, str | None]:
     before, after = boundary.before, boundary.after
     if after[0].t - before[-1].t > _BOUNDARY_GAP_S:
         return None, "boundary_gap"
-    a, b = reads.get(before[-1]), reads.get(after[0])
-    if a is None or b is None:
-        return None, "boundary_hud_unreadable"
-    if a != b:
-        return None, "boundary_counts_changed"
-    neighbors = [reads[s] for s in (*before, *after) if s in reads]
-    if any(g > h or s > t for (g, s), (h, t) in zip(neighbors, neighbors[1:])):
-        return None, "non_monotonic_hud"
-    if neighbors.count(a) < 3:
-        return None, "boundary_hud_unconfirmed"
-    return a, None
+    gold, gold_reason = _boundary_count([reads.get((s, 0)) for s in before], [reads.get((s, 0)) for s in after])
+    silver, silver_reason = _boundary_count([reads.get((s, 1)) for s in before], [reads.get((s, 1)) for s in after])
+    if gold is None or silver is None:
+        return None, gold_reason or silver_reason
+    return (gold, silver), None
 
 
 class RushStats:
