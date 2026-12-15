@@ -1108,22 +1108,25 @@ def build_parser() -> argparse.ArgumentParser:
     se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
     se_p.add_argument("--scoring", action="store_true", help="加入道具和 Coin Rush，输出离线收益估算")
 
-    from coinrush.sim import lamp_routes
+    from coinrush.sim import lamp_hook_study, lamp_routes
 
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument(
-        "--case", choices=[case.name for case in (*lamp_routes.CASES, lamp_routes.LONG_CASE)],
-        help="仅运行指定场景，long-5 用于 --height-study 或 --planner-study",
+        "--case", choices=[case.name for case in lamp_hook_study.HOOK_CASES],
+        help="仅运行指定场景，fast-* 和 long-3 用于 --hook-study",
     )
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
     lr_p.add_argument(
         "--launch", "--la", "--l", type=int, choices=(*lamp_routes.LAUNCH_SPEEDS, lamp_routes.HEIGHT_STUDY_EXTRA_LAUNCH),
-        help="仅运行指定的固定上抛速度，905 用于 --height-study 或 --planner-study",
+        help="仅运行指定的固定上抛速度，905 用于 --height-study、--planner-study 或 --hook-study",
     )
     lr_modes = lr_p.add_mutually_exclusive_group()
     lr_modes.add_argument("--height-study", action="store_true", help="比较固定上抛和高度相关上抛下的双次松手")
     lr_modes.add_argument("--planner-study", action="store_true", help="离线配对验证真实吊灯策略和三灯五灯同前缀")
-    lr_p.add_argument("--lamp-library", type=Path, help="仅为 --planner-study 的动态策略加载指定的历史样本库")
+    lr_modes.add_argument("--hook-study", action="store_true", help="配对验证实际出钩命中、接灯顺序与无伤落地")
+    lr_p.add_argument(
+        "--lamp-library", type=Path, help="为 --planner-study 或 --hook-study 加载指定的历史样本库",
+    )
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
     rr_p = sub.add_parser("rush-routes", help="在固定合成 RUSH 段配对比较三种策略模式")
@@ -1161,9 +1164,15 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             return 2
 
     if args.command == "lamp-routes":
-        from coinrush.sim.lamp_routes import HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, show_comparison, show_planner_study
+        from coinrush.sim.lamp_hook_study import show_hook_study
+        from coinrush.sim.lamp_routes import (
+            CASES, HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, HookStudyUnavailableError, show_comparison, show_planner_study,
+        )
 
-        if args.planner_study:
+        legacy_cases = {case.name for case in (*CASES, LONG_CASE)}
+        if not args.hook_study and args.case is not None and args.case not in legacy_cases:
+            parser.error(f"lamp-routes 的 --case {args.case} 仅用于 --hook-study")
+        if args.planner_study or args.hook_study:
             library = None
             if args.lamp_library is not None:
                 from coinrush.bot.lamp_layout import load_library
@@ -1174,11 +1183,16 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
                     parser.error(f"无法加载 --lamp-library {args.lamp_library}（{exc}）")
                 if library is None:
                     parser.error(f"--lamp-library 指定的文件不存在（{args.lamp_library}）")
+            if args.hook_study:
+                try:
+                    return show_hook_study(args.case, args.seed, args.launch, args.json, library=library)
+                except HookStudyUnavailableError as exc:
+                    parser.error(str(exc))
             return show_planner_study(args.case, args.seed, args.launch, args.json, library=library)
         if args.lamp_library is not None:
-            parser.error("lamp-routes 的 --lamp-library 仅用于 --planner-study")
+            parser.error("lamp-routes 的 --lamp-library 仅用于 --planner-study 或 --hook-study")
         if not args.height_study and (args.case == LONG_CASE.name or args.launch == HEIGHT_STUDY_EXTRA_LAUNCH):
-            parser.error("lamp-routes 的 --case long-5 和 --launch 905 仅用于 --height-study 或 --planner-study")
+            parser.error("lamp-routes 的 --case long-5 和 --launch 905 仅用于 --height-study、--planner-study 或 --hook-study")
         return show_comparison(args.case, args.seed, args.launch, args.json, height_study=args.height_study)
 
     try:

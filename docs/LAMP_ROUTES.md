@@ -81,7 +81,7 @@ A／B 场景保留旧试验的灯位、146 px 灯宽和末灯中心至对岸的 
 .venv\Scripts\python run.py lamp-routes --planner-study --case a-39 --launch 735 --lamp-library path\to\library.json --json
 ```
 
-`--planner-study` 在每组场景、物理假设和种子下运行基线 `baseline`、固定前两爪早松 `double_release` 和真实动态策略 `dynamic`。动态路线启用同一个 `BotPolicy` 的主动松爪接口，并把实际按键决策送入模拟器。每条路线都用相同的出爪与模拟时序、观测噪声和策略随机流初值。策略每帧收到跟踪后的可见观测与名义参数，物理假设、灯位和崖段终点由模拟器保管。默认两条真实策略均可脱离历史库运行。显式传入 `--lamp-library` 才会读取该文件，样本仅用于动态策略。新模式与 `--height-study` 互斥。
+`--planner-study` 在每组场景、物理假设和种子下运行基线 `baseline`、固定前两爪早松 `double_release` 和真实动态策略 `dynamic`。动态路线显式选择同一个 `BotPolicy` 的旧版主动松爪策略，并把实际按键决策送入模拟器。每条路线都用相同的出爪与模拟时序、观测噪声和策略随机流初值。策略每帧收到跟踪后的可见观测与名义参数，物理假设、灯位和崖段终点由模拟器保管。默认两条真实策略均可脱离历史库运行。显式传入 `--lamp-library` 才会读取该文件，样本仅用于动态策略。新模式与 `--height-study` 互斥。
 
 默认常见 7 组各跑 520／735／810 px/s 固定抛速和两条高度曲线。长崖使用 905 px/s 压力档及两条高度曲线。五个默认种子共形成 205 个场景、模型和种子组合，每组运行三条路线。`--launch` 为选中的场景指定一个固定抛速，两条高度曲线仍各跑一次，因此也可在长崖上单独复测 520／735／810 px/s。重传同一种子只计一次。
 
@@ -90,3 +90,22 @@ A／B 场景保留旧试验的灯位、146 px 灯宽和末灯中心至对岸的 
 - 每个场景和物理模型单独记录落地、无伤落地、受伤局数和次数、空钩及其他未接灯的尝试。终端在同一物理模型下汇总常见场景，并分别列出三灯与五灯。JSON 保留全部配对。
 - 救回和丢失指相同场景、物理模型和种子下相对基线的落地变化。`new_injury_seeds` 记录基线未受伤而该路线受伤的种子。`uninjured_landing_lost_seeds` 记录基线无伤落地、该路线带伤或未落地的种子。
 - `release_frames` 记录策略发出 `grapple_release` 的帧号。`lamp_plans` 记录动态策略逐帧的建议、路线、理由、目标距离和对应的实际动作理由。`applied_release_frames` 只收录策略确认改变松手动作的帧。`proposal_reasons` 和 `rejection_reasons` 按观察帧计数，同一局可以出现多次判定。
+
+## 出钩命中、实际接灯与无伤落地
+
+```powershell
+.venv\Scripts\python run.py lamp-routes --hook-study
+.venv\Scripts\python run.py lamp-routes --hook-study --case fast-6-30 --launch 905 --seed 1200 --json
+.venv\Scripts\python run.py lamp-routes --hook-study --case b-laser --launch 735 --seed 2401 --lamp-library path\to\library.json --json
+```
+
+`--hook-study` 对同一场景、物理假设和种子运行四遍实际策略。`baseline` 未启用灯路规划，`release` 主动运行旧版提前松爪，`shadow` 只生成新规划的建议，`active` 允许新规划改变按键。每一对按帧序号对齐观测噪声、帧间隔扰动和按键抖动的随机输入，逐帧核对观察路线和基线的跟踪输入、策略动作、按键随机流及世界结果。旧 `--planner-study` 的动态路线继续选择提前松爪策略。出钩实验与另外两种研究模式互斥。
+
+默认覆盖 7 个常见场景、原有长三灯与五灯、30 和 40 FPS 两组六灯和各自的短三灯。高速组的首灯离崖边 80 px，灯间约 460 px，推进速度 970 px/s，取自高手画面提供的量级。高速两组均采用 32 ms 的钩爪延迟与 105 px 的自动脱离距离，这两项和不同抛速均为合成世界的物理假设。每组三灯仅复用其长版的前三盏及设定，短版将对岸设在第三盏后 220 px。模拟世界持有真实灯位和对岸，策略只收到逐帧可见的跟踪结果。同一前缀的建议和动作在观测首次分化前应一致，未看到对岸时没有对岸输入。`--case long-5`、`--case fast-6-30` 和 `--case fast-6-40` 会自动带上相应短版。
+
+默认种子为 1200、1201、2401。常见场景用 520／735／810 px/s 固定抛速，长短前缀组用 905 px/s，各场景均另跑两条高度曲线。`--launch` 指定其中一个固定抛速时仍保留两条高度曲线。可重复使用 `--seed` 指定种子，重复值合并。`--lamp-library` 仅在显式传入时加载样本。
+
+- `grapple_attempts` 是模拟世界从空中空闲状态真正发出的钩爪次数。接灯时按出爪归属计入 `grapple_hits`，同爪连续握持只计一中，两次独立接到同一灯分别计数。`grapple_whiffs` 由钩爪达到伸长上限产生。提前松手、落地、死亡和超时打断的未命中也保留在分母，归入 `other_uncaught_attempts`。零出钩的命中率为 `null`。
+- `first_jump` 和 `attempts` 保留世界动作发生的 0 起始帧号和从开局计的秒数。命中和空钩另有子步结算时间。`caught_lamps` 是按实际挂上顺序排列的灯编号。`cliff_plans` 和 `lamp_plans` 分别保留出钩路线建议和松手建议，包含策略的动作理由与干预标记。`cliff_plans` 的窗口秒数仍相对于所在帧。
+- 同时比较命中次数及分母、接灯次序、落地和无伤落地。救回、新增失败、新增受伤、无伤落地增减均按相同场景、物理假设和种子与基线配对。少出钩或提高命中比例的路线仍会报告落地退化。
+- JSON 中的 `shadow_check` 和 `prefix_comparisons` 定位首次逐帧差异。若观察路线改变随机流或结果，或者动作及建议在共同观测前缀内分化，命令仍会输出报告并返回退出码 1。
