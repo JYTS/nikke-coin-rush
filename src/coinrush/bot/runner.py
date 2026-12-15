@@ -725,7 +725,7 @@ class BotRunner:
                         if planning_scope == "rush" and rush_mode == "shadow":
                             rush_status, rush_failure = "failed", "observer_error"
                             _sync_rush_status()
-                            self._report("[RUSH预测提示] 观察读取失败，已停止 RUSH 评估。")
+                            self._report("[RUSH预测提示] 读取失败，已停止记录 RUSH 建议。")
                         else:
                             failure = planning_scope
                             if failure == "both":

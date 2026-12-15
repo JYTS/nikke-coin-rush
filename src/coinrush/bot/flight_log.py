@@ -748,7 +748,7 @@ def rush_planning_text(planning: dict | None) -> str:
         "saving_disabled": "跳过评估",
         "init_error": "初始化失败，已恢复 RUSH 原策略",
         "policy_error": "运行失败，已恢复 RUSH 原策略",
-        "observer_error": "观察读取失败，已停止评估",
+        "observer_error": "读取失败，已停止记录建议",
     }.get(str(planning.get("failure_reason")))
     status = f"（{reason}）" if reason else ""
 

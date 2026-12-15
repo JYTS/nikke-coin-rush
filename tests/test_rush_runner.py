@@ -1,4 +1,5 @@
 from dataclasses import dataclass, replace
+import random
 from types import SimpleNamespace
 
 import numpy as np
@@ -6,7 +7,9 @@ import pytest
 
 from coinrush.bot import lamp_layout, runner as runner_module
 from coinrush.bot.flight_log import summarize_runs
-from coinrush.bot.policy import ActionDecision
+from coinrush.bot.lamp_horizon import LampHorizonTracker
+from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.rush_planner import RushPlanner
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import TrackedState
 from coinrush.cli import cmd_run_report
@@ -15,7 +18,9 @@ from coinrush.humanizer import Humanizer
 from coinrush.input import KeyController
 from coinrush.vision.types import GameState
 from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, FakeWindowProvider, _win
+from tests.test_lamp_planner import _frame as _lamp_frame, _hold_frame, _lamp
 from tests.test_lamp_runner import _playing
+from tests.test_rush_phase import _coin, _tracked as _rush_frame, _word
 
 
 @dataclass(frozen=True)
@@ -28,20 +33,23 @@ class _Plan:
     speed_px_s: float = 600.0
 
 
-def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
+def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None, tracks=None):
     cfg = AppConfig()
     cfg.recording.dir = str(root)
     cfg.bot = replace(
         cfg.bot, rush_planning=mode, lamp_planning=lamp_mode, save_run_logs=save,
-        save_death_clip=False, save_event_clips=False,
+        save_death_clip=False, save_event_clips=False, target_fps=40 if tracks else cfg.bot.target_fps,
     )
     rush = _playing(650, is_rush=True)
     frames = [rush] * 6 + [replace(rush, is_rush=False), replace(rush, state=GameState.SETTLEMENT)]
     if fault == "gap":
         frames[1] = replace(rush, state=GameState.UNKNOWN)
+    if tracks:
+        frames = [track.perception for track in tracks]
     canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
     frame, clock, foreground, stopped = -1, 1.0, True, False
     reports, sends, rush_enabled, lamp_enabled = [], [], [], []
+    rng = random.Random(31)
 
     class Backend(FakeKeyBackend):
         def send(self, scancode, up):
@@ -107,8 +115,10 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
         Policy.enable_rush_planning = None
 
     def grab(*_args):
-        nonlocal frame
+        nonlocal frame, clock
         frame += 1
+        if tracks:
+            clock = 1.0 + tracks[frame].t
         return canvas
 
     def wait(delay):
@@ -118,10 +128,17 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
         foreground = True
 
     def update(t, perception):
+        if tracks:
+            return replace(tracks[frame], t=t, perception=perception)
         return TrackedState(t, perception, 600, perception.player.feet_y, 0, False, perception.chandeliers)
 
+    def make_policy(*_args, **_kwargs):
+        if tracks:
+            return BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=rng)
+        return Policy()
+
     monkeypatch.setattr(lamp_layout, "load_library", lambda _: None)
-    monkeypatch.setattr(runner_module, "BotPolicy", lambda *_args, **_kwargs: Policy())
+    monkeypatch.setattr(runner_module, "BotPolicy", make_policy)
     monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
     monkeypatch.setattr(runner_module, "is_settlement_ready", lambda *_: True)
     controller = KeyController(
@@ -133,7 +150,7 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
         window_provider=FakeWindowProvider([_win()], lambda _: foreground), key_controller=controller,
         detector=SimpleNamespace(analyze=lambda _: frames[frame]),
         tracker=SimpleNamespace(update=update, reset=lambda: None),
-        policy=Policy(), cfg=cfg, active_hwnd_box=[0], ocr_backend=FakeOcrBackend(), report=reports.append,
+        policy=make_policy(), cfg=cfg, active_hwnd_box=[0], ocr_backend=FakeOcrBackend(), report=reports.append,
         hotkeys=SimpleNamespace(
             is_active=True, pause_count=0, stop_event=SimpleNamespace(is_set=lambda: stopped, wait=wait),
         ),
@@ -144,6 +161,8 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
     return SimpleNamespace(
         sends=sends, rush=rush_enabled, lamp=lamp_enabled, reports=reports,
         planning=row["rush_planning"] if row else None, unfinished=report["unfinished_rush_observations"],
+        lamp_planning=row["lamp_evidence"]["planning"] if row and row["lamp_evidence"] else None,
+        random_state=rng.getstate(),
     )
 
 
@@ -243,6 +262,67 @@ def test_shadow_observation_failure_preserves_baseline_input(monkeypatch, tmp_pa
     assert result.sends == baseline.sends and result.lamp == baseline.lamp
     assert not result.unfinished
     assert (result.planning["status"], result.planning["failure_reason"]) == (status, reason)
+
+
+def _lamp_then_rush():
+    frames = [_lamp_frame(0.0, 449.0, (_lamp(210.0),), vy=300.0)]
+    frames.extend(_hold_frame(tick, 350, 160) for tick in range(1, 15))
+    start_rush = len(frames)
+    upper = tuple(_coin(x, 270) for x in (795, 836, 874))
+    for tick in range(9):
+        elapsed = tick / 40
+        coins = _word(1000 - 970 * elapsed, letters="S") + upper
+        frames.append(_rush_frame((start_rush + tick) / 40, coins))
+    frames.append(_rush_frame(len(frames) / 40, state=GameState.SETTLEMENT))
+    return frames, start_rush
+
+
+def test_real_policy_combines_coin_prediction_and_dynamic_lamp_release(monkeypatch, tmp_path):
+    frames, start_rush = _lamp_then_rush()
+
+    off = _run(monkeypatch, tmp_path / "off", "off", lamp_mode="active", tracks=frames)
+    shadow = _run(monkeypatch, tmp_path / "shadow", "shadow", lamp_mode="active", tracks=frames)
+    both = _run(monkeypatch, tmp_path / "both", "active", lamp_mode="active", tracks=frames)
+    rush_only = _run(monkeypatch, tmp_path / "rush-only", "active", lamp_mode="off", tracks=frames)
+    assert off.sends == shadow.sends and off.random_state == shadow.random_state
+    assert shadow.planning["recommended_jumps"] == 1
+    assert off.planning["jump_inputs"] == shadow.planning["jump_inputs"] == 1
+    assert shadow.planning["jump_interventions"] == 0
+    assert [event for event in both.sends if event[0] < start_rush] == [
+        event for event in off.sends if event[0] < start_rush
+    ]
+    # The RUSH entry release still closes the normal hold when early release was off.
+    assert [event for event in rush_only.sends if event[0] == start_rush] == [(start_rush, True, True, True)]
+    assert not any(event[0] == start_rush for event in both.sends)
+    assert [event for event in both.sends if event[0] > start_rush] == [
+        event for event in rush_only.sends if event[0] > start_rush
+    ]
+    assert both.lamp_planning["sent_releases"] == 1 and rush_only.lamp_planning["sent_releases"] == 0
+    assert both.planning["jump_inputs"] == both.planning["jump_interventions"] == 1
+    sample, = both.planning["jump_samples"]
+    assert sample["reason"] == "jump_rush_chandelier" and sample["recommended"] == "jump"
+    baseline_sample, = off.planning["jump_samples"]
+    assert baseline_sample["at_ms"] - sample["at_ms"] == pytest.approx(50.0)
+
+
+def test_real_policy_retains_the_other_mode_after_observer_failures(monkeypatch, tmp_path):
+    frames, _ = _lamp_then_rush()
+
+    def broken(*_args):
+        raise RuntimeError("synthetic observer failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RushPlanner, "coin_band", broken)
+        result = _run(patch, tmp_path / "rush-failed", "active", lamp_mode="active", tracks=frames)
+        assert result.planning["jump_inputs"] == 1
+        assert result.planning["jump_interventions"] == 0
+        assert result.lamp_planning["sent_releases"] == 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LampHorizonTracker, "update", broken)
+        result = _run(patch, tmp_path / "lamp-failed", "active", lamp_mode="active", tracks=frames)
+        assert result.lamp_planning["failure_reason"] == "horizon_error"
+        assert result.planning["jump_interventions"] == 1
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
