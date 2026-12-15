@@ -29,6 +29,7 @@ _CLIFF_ENTRY_LEAD = 150
 _GROUND_CONFIRM_S = 0.10
 _GROUND_MAX_GAP_S = 0.085
 _LAMP_WIDTH = 146.0
+_MIN_CLIPPED_WIDTH = 55
 _MIN_FULL_LAMP_WIDTH = 120
 _MAX_FULL_LAMP_WIDTH = 165
 _MIN_LAMP_SPACING = 105.0
@@ -59,6 +60,10 @@ def _matches_cliff_edge(gap: CliffSegment, edge: float, left: int) -> bool:
         abs(gap.x1 - max(edge, left)) <= _CLIFF_EDGE_TOLERANCE
         and (gap.x1 <= left + 3 or edge >= left - _CLIFF_EDGE_TOLERANCE)
     )
+
+
+def _cliff_floor_agrees(gap: CliffSegment, ref: int, has_ground: bool) -> bool:
+    return gap.x2 > ref and (gap.x1 <= ref) != has_ground
 
 
 def _has_lamp_shape(box: BBox, *, full: bool) -> bool:
@@ -329,12 +334,14 @@ class _Lamp:
     last_anchor_y: float = 0.0
     anchor_box: BBox | None = None
     anchor_continued: bool = False
+    clipped_exit_speed: float = 0.0
     bounded_full_hits: int = 0
     full_width_confirmed: bool = False
 
     def anchor(self, t: float, offset: float, box: BBox, full: bool, before_cutoff: bool) -> None:
         y = box.y2
-        continuous = (t - self.last_anchor_t <= _GROUND_MAX_GAP_S
+        dt = t - self.last_anchor_t
+        continuous = (0 < dt <= _GROUND_MAX_GAP_S
                       and abs(offset - self.last_anchor_x) <= _LAMP_ANCHOR_TOLERANCE
                       and abs(y - self.last_anchor_y) <= 16)
         if not continuous:
@@ -346,6 +353,11 @@ class _Lamp:
             else:
                 self.bounded_full_hits = 0
                 self.full_width_confirmed = False
+        previous_box = self.anchor_box
+        self.clipped_exit_speed = 0.0
+        if (continuous and previous_box is not None and box.x1 == previous_box.x1
+                and box.x2 < previous_box.x2):
+            self.clipped_exit_speed = (previous_box.x2 - box.x2) / dt
         self.anchor_box, self.anchor_continued = box, continuous
         if not continuous and not self.confirmed:
             self.anchor_streak = self.full_hits = 0
@@ -412,6 +424,8 @@ class _Scene:
     feature: LampFeature | None = None
     cutoff_t: float | None = None
     matches: _LayoutMatches | None = None
+    last_cliff_seen: float | None = None
+    layout_expired: bool = False
     open_right_x: int | None = None
     last_open_anchor_t: float | None = None
     last_open_reading: tuple[float, _OpenCliffSpan] | None = None
@@ -517,6 +531,7 @@ class LampObserver:
         """Read an active first-to-second match as first offset, spacing interval and run count."""
         scene = self._scene
         if (scene is None or self._last_t is None or scene.feature is None
+                or scene.layout_expired or scene.last_cliff_seen != self._last_t
                 or scene.recommendation.get("prediction") != "multi"):
             return None
         if scene.prediction_t != scene.cutoff_t and scene.live_open_reading is None:
@@ -601,6 +616,9 @@ class LampObserver:
                     break
         else:
             bank_reading = scene.open_right_x = None
+            last_seen = scene.start_t if scene.last_cliff_seen is None else scene.last_cliff_seen
+            # Retire the layout while retaining the encounter's history and scan.
+            scene.layout_expired |= ts.t - last_seen > _GROUND_CONFIRM_S
             for gap in p.cliffs:
                 # A far-offscreen left edge can only match a gap clipped by the viewport.
                 if gap.x2 - gap.x1 < 55 or not _matches_cliff_edge(gap, edge, self._left):
@@ -610,11 +628,14 @@ class LampObserver:
                 if gap.x1 > self._left + 3 and scene.origin_known:
                     scene.travel = scene.origin - gap.x1
                     edge = gap.x1
+                floor_agrees = _cliff_floor_agrees(gap, ref, p.has_ground_under_player)
+                if floor_agrees:
+                    scene.last_cliff_seen = ts.t
                 if gap.x1 <= ref < gap.x2 and not p.has_ground_under_player:
                     scene.saw_void = True
                 if gap.x2 < self._right - 3:
                     bank_reading = gap.x2 - edge
-                elif gap.x2 >= self._right and (gap.x1 <= ref < gap.x2) != p.has_ground_under_player:
+                elif gap.x2 >= self._right and floor_agrees:
                     scene.open_right_x = self._right
                 if scene.bank is not None and abs(gap.x2 - min(edge + scene.bank, self._right)) > 38:
                     scene.bank = None
@@ -710,7 +731,8 @@ class LampObserver:
         return visible, coins
 
     def _freeze(self, scene: _Scene, ts: TrackedState) -> None:
-        if scene.kind != "cliff" or not scene.entry_visible or scene.cutoff_t is not None:
+        if (scene.kind != "cliff" or not scene.entry_visible or scene.cutoff_t is not None
+                or scene.layout_expired or scene.last_cliff_seen != ts.t):
             return
         first = min(scene.lamps, key=lambda lamp: lamp.offset, default=None)
         if scene.coin_lamp is not first:
@@ -785,7 +807,7 @@ class LampObserver:
 
     def _recheck_open_cliff(self, scene: _Scene, ts: TrackedState) -> None:
         first = scene.coin_lamp
-        if scene.matches is None or scene.cutoff_t is None or first is None:
+        if scene.matches is None or scene.cutoff_t is None or first is None or scene.layout_expired:
             return
         late = scene.prediction_t is not None and scene.prediction_t != scene.cutoff_t
         if not late and (ts.t - scene.cutoff_t > _MAX_OPEN_CHECK_S
@@ -849,13 +871,20 @@ class LampObserver:
     def _carry_open_cliff(
         self, scene: _Scene, first: _Lamp, ts: TrackedState, active: tuple[float, float] | None,
     ) -> None:
-        # Only an uninterrupted, already valid estimate can outlive its anchor.
+        # An active estimate can outlive its anchor only during a verified exit.
         box = first.anchor_box
-        if (active is None or box is None or box.x1 > self._left + 3
+        if (active is None or box is None or box.x1 > self._left + 3 or box.w >= _LAMP_WIDTH / 2
+                or first.clipped_exit_speed <= 0 or ts.vx_px_s <= 0
                 or ts.t - active[0] > _GROUND_MAX_GAP_S):
             return
-        if first.last_t == ts.t and (first.last_anchor_t != ts.t or box.w >= _LAMP_WIDTH / 2):
-            return
+        if first.last_anchor_t != ts.t:
+            age = ts.t - first.last_anchor_t
+            if first.last_t == ts.t or age > _GROUND_CONFIRM_S:
+                return
+            speed = min(first.clipped_exit_speed, ts.vx_px_s)
+            remaining_width = box.x2 - self._left - speed * age
+            if remaining_width >= _MIN_CLIPPED_WIDTH:
+                return
         upper = active[1] + max(ts.vx_px_s, 0) * (ts.t - active[0]) + _GEOMETRY_TOLERANCE
         if upper < scene.recommendation["expected_next_px_range"][0]:
             scene.live_open_reading = (ts.t, upper)

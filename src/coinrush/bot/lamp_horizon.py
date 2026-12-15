@@ -14,9 +14,11 @@ from coinrush.bot.lamp_layout import (
     _GROUND_MAX_GAP_S,
     _LAMP_WIDTH,
     _MAX_FRAME_GAP,
+    _MIN_CLIPPED_WIDTH,
     _MIN_LAMP_SPACING,
     _PREDICTION_DISTANCE,
     _LampCoverage,
+    _cliff_floor_agrees,
     _has_lamp_shape,
     _matches_cliff_edge,
     recommend,
@@ -30,7 +32,6 @@ _BANK_POSITION_TOLERANCE = 24
 _LAMP_POSITION_TOLERANCE = 24
 _LAMP_TRACK_TOLERANCE = 55
 _LAMP_HEIGHT_TOLERANCE = 12
-_MIN_CLIPPED_WIDTH = 55
 _MIN_CLIPPED_REVEAL = 16
 
 
@@ -149,13 +150,6 @@ class LampHorizonTracker:
             return LampHorizon()
 
         underfoot = gap.x1 <= self._ref < gap.x2
-        if underfoot == p.has_ground_under_player:
-            # Suppress the entire reading while the two floor measurements disagree.
-            scene.hide_floor()
-            if self._template is not None:
-                self._template.invalidate_open_cliff()
-            return LampHorizon()
-
         if dt > _GROUND_MAX_GAP_S:
             scene.hide_floor()
         scene.right_hits = scene.right_hits + 1 if gap.x2 >= self._right else 0
@@ -249,7 +243,8 @@ class LampHorizonTracker:
             if (crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S
                     or (ts.t - scene.start) * 1000 > MAX_SCENE_MS):
                 self._end_cliff()
-            elif gap is not None and gap.x2 > self._ref and gap.x2 - gap.x1 >= 55:
+            elif (gap is not None and gap.x2 - gap.x1 >= 55
+                  and _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player)):
                 if gap.x1 <= self._left + 3:
                     scene.left_clipped = True
                 elif not scene.left_clipped:
@@ -257,13 +252,13 @@ class LampHorizonTracker:
                 scene.last_seen = ts.t
                 return scene, gap
             else:
-                # A floor fragment can split an open cliff in a single frame.
+                # Missing or contradictory terrain does not renew this cliff.
                 scene.hide_floor()
                 return None, None
 
         gap = min((g for g in p.cliffs if g.x2 > self._ref and g.x2 - g.x1 >= 75),
                   key=lambda g: g.x1, default=None)
-        if gap is None or (gap.x1 <= self._ref) == p.has_ground_under_player:
+        if gap is None or not _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player):
             return None, None
 
         scene = self._cliff = _Cliff(

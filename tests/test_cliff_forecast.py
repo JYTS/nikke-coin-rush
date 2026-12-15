@@ -3,8 +3,10 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from coinrush.bot.cliff_forecast import CliffForecast, CliffForecaster
+from coinrush.bot.lamp_eval import _sample
 from coinrush.bot.lamp_horizon import LampHorizon, LampHorizonTracker
 from coinrush.bot.lamp_layout import LampFeature, LampObserver, LampSample
+from coinrush.bot.policy import BotPolicy
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
@@ -413,3 +415,120 @@ def test_open_cliff_recheck_cannot_skip_an_interrupted_observation(interruption)
 
     [row] = observer.summary()["encounters"]
     assert row["prediction_ms"] == pytest.approx(733.33)
+
+
+
+def _late_cliff_replay(monkeypatch, frame_s, *, spacing=725):
+    first = 1085
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    samples = tuple(LampSample(str(i), feature, "multi", 720, spacing) for i in range(3))
+    library = (*samples, LampSample("single", feature, "single", None, None, 240))
+    policy = BotPolicy(ref_player_x=REF)
+    policy.enable_lamp_planning(VISION, library, active=True)
+    results = []
+    forecast = policy._cliff_forecaster.update
+
+    def observe_forecast(ts, horizon):
+        result = forecast(ts, horizon)
+        results.append((horizon, result))
+        return result
+
+    monkeypatch.setattr(policy._cliff_forecaster, "update", observe_forecast)
+    observer = LampObserver(VISION, library)
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+
+    def replay(i, *, missing_lamp=False, later_lamp=None, interruption=None, delay=0.0):
+        lamps = () if missing_lamp else (first,)
+        if later_lamp is not None:
+            lamps += (first + later_lamp,)
+        ts = frame(i * frame_s + delay, travel=24 * i, edge=700,
+                   lamps=lamps, coins=coins, vx=24 / frame_s)
+        if interruption == "gap_missing":
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif interruption == "floor_conflict":
+            ts = replace(ts, perception=replace(ts.perception, has_ground_under_player=True))
+        policy.step(ts)
+        observer.observe(ts, "", False)
+        seen, forecasted = results[-1]
+        return observer.cliff_spacing(), seen, forecasted
+
+    return replay, observer
+
+
+@pytest.mark.parametrize(("missing", "recover"), [((23,), 25), ((23, 24), 27), ((28,), None), ((28, 29), None)])
+def test_template_spacing_never_bridges_a_wide_first_lamp_missed_by_policy(monkeypatch, missing, recover):
+    replay, observer = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(34):
+        direct, horizon, forecast = replay(i, missing_lamp=i in missing,
+                                          interruption="gap_missing" if i == 20 else None)
+        if i == 22 or i == recover or (missing[0] == 28 and i == 27):
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if i in missing or (missing[-1] < i < (recover or 34)):
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(733.33)
+
+
+@pytest.mark.parametrize(("interruption", "count", "frame_s"), [
+    ("gap_missing", 4, 1 / 30),
+    ("floor_conflict", 4, 1 / 30),
+    ("floor_conflict", 2, .055),
+    ("gap_missing", 2, .055),
+    ("elapsed", 0, 1 / 30),
+    ("frame_gap", 0, 1 / 30),
+])
+def test_long_cliff_visibility_loss_does_not_revive_an_old_match(monkeypatch, interruption, count, frame_s):
+    replay, observer = _late_cliff_replay(monkeypatch, frame_s)
+    for i in range(35):
+        invalid = ("gap_missing" if i == 20 and frame_s < .05
+                   else interruption if 23 <= i < 23 + count else None)
+        delay = {"elapsed": .085, "frame_gap": .16}.get(interruption, 0.0) if i >= 23 else 0.0
+        direct, horizon, forecast = replay(i, interruption=invalid, delay=delay)
+        if i == 22:
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if i >= 23:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    if interruption != "frame_gap":
+        # Real later sightings still complete the original historical evidence.
+        for i in range(35, 45):
+            replay(i, later_lamp=725)
+
+    history = observer.summary()["encounters"]
+    [historical] = [row for row in history if row["prediction"] == "multi"]
+    assert historical["prediction_ms"] <= round(22 * frame_s * 1000, 2)
+    if interruption != "frame_gap":
+        assert len(history) == 1
+        assert historical["observed"] == "multi"
+        assert _sample("synthetic", historical) is not None
+
+
+
+def test_first_missing_sliver_needs_time_to_scroll_out_of_detector_range(monkeypatch):
+    replay, _ = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(32):
+        direct, horizon, forecast = replay(i, missing_lamp=i == 31, delay=-.025 if i == 31 else 0.0)
+        if i == 30:
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        elif i == 31:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+
+def test_first_suspected_later_contour_blocks_policy_spacing_until_revalidated(monkeypatch):
+    replay, observer = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(29):
+        direct, horizon, forecast = replay(i, later_lamp=220 if i == 23 else None)
+        if i in (22, 28):
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if 23 <= i < 28:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(666.67)
