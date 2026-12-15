@@ -34,6 +34,7 @@ from coinrush.bot.flight_log import (
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
+    CliffPlanObservation,
     LampPlanningStats,
     LampPlanningStatus,
     LampRunStats,
@@ -61,6 +62,7 @@ from coinrush.vision.types import GameState
 from coinrush.window import Rect, WindowInfo
 
 logger = logging.getLogger(__name__)
+_NO_CLIFF_PLAN = object()
 
 
 class PlayfieldCaptureSource(Protocol):
@@ -205,6 +207,7 @@ class BotRunner:
 
         lamp_observer_failed = False
         reported_planner_error = False
+        reported_cliff_read_error = False
         reported_rush_error = False
 
         def _report_lamp_observer_failure() -> None:
@@ -354,9 +357,11 @@ class BotRunner:
                 evidence = lamps.summary()
                 flight = evidence.get("release_flight", {})
                 planning = evidence["planning"]
+                cliff = planning.get("cliff", {})
                 if (
                     evidence["encounters"] or flight.get("events") or flight.get("omitted_events")
                     or planning["examples"] or planning["error_frames"] or planning["status"] == "failed"
+                    or cliff.get("examples") or cliff.get("read_error_frames")
                 ):
                     stats["lamp_evidence"] = evidence
                 lamps = None
@@ -740,7 +745,30 @@ class BotRunner:
                     if horizon_failed:
                         _disable_planning("horizon_error")
                         self._report("[接灯提示] 接灯视野更新失败，已恢复原策略。")
-                    if not reported_planner_error and plan is not None and plan.reason == "planner_error":
+                    cliff_plan: CliffPlanObservation | None = None
+                    cliff_observed = cliff_read_failed = False
+                    if (
+                        planning_status == "ready" and last_frame_playing and not perc.is_rush
+                        and (save_lamps or planning_mode == "active")
+                    ):
+                        try:
+                            observation = getattr(self._policy, "last_cliff_plan", _NO_CLIFF_PLAN)
+                        except Exception:
+                            # Telemetry must not discard the decision, including a required release.
+                            cliff_read_failed = True
+                            if not reported_cliff_read_error:
+                                reported_cliff_read_error = True
+                                logger.exception("读取接灯路线记录失败")
+                                self._report("[接灯提示] 路线记录读取失败，当前控制模式继续运行。")
+                        else:
+                            if observation is not _NO_CLIFF_PLAN:
+                                cliff_observed = True
+                                cliff_plan = observation
+
+                    if not reported_planner_error and (
+                        (plan is not None and plan.reason == "planner_error")
+                        or (cliff_plan is not None and cliff_plan.reason == "planner_error")
+                    ):
                         reported_planner_error = True
                         self._report("[接灯提示] 接灯评估出现异常，该帧沿用原策略。")
                     if not reported_rush_error and rush_plan is not None and rush_plan.reason == "planner_error":
@@ -758,7 +786,10 @@ class BotRunner:
                         continue
                     elif (
                         (
-                            (planning_mode == "active" and plan is not None and plan.applied)
+                            (planning_mode == "active" and (
+                                (plan is not None and plan.applied)
+                                or (cliff_plan is not None and cliff_plan.applied)
+                            ))
                             or (rush_mode == "active" and rush_plan is not None and rush_plan.applied)
                         )
                         and not self._window_provider.is_foreground(cached_win.hwnd)
@@ -818,13 +849,14 @@ class BotRunner:
                             lamps = LampRunStats(
                                 lamp_factory, lamp_library_status,
                                 LampPlanningStats(planning_mode, planning_status, failure_reason=planning_failure),
-                                _report_lamp_observer_failure,
+                                _report_lamp_observer_failure, started_at=now_t,
                             )
                         if lamps is not None:
                             lamps.observe(
-                                ts, dec.reason, space_pressed, space_released=input_sent and not actual_down,
+                                ts, dec, space_pressed, space_released=input_sent and not actual_down,
                                 input_interrupted=frame_interruption is not None,
                                 space_down=actual_down, plan=plan,
+                                cliff_plan=cliff_plan, cliff_observed=cliff_observed, cliff_read_failed=cliff_read_failed,
                             )
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,

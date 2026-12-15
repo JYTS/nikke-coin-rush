@@ -1,0 +1,231 @@
+from dataclasses import dataclass, replace
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from coinrush.bot import lamp_layout, runner as runner_module
+from coinrush.bot.flight_log import summarize_runs
+from coinrush.bot.policy import ActionDecision
+from coinrush.bot.run_stats import CliffPlanningStats
+from coinrush.bot.runner import BotRunner
+from coinrush.bot.tracker import TrackedState
+from coinrush.cli import main
+from coinrush.config import AppConfig, HumanizerConfig
+from coinrush.gui import Console, GuiServices
+from coinrush.humanizer import Humanizer
+from coinrush.input import KeyController
+from coinrush.vision.types import BBox, FramePerception, GameState, PlayerState
+from tests.test_bot_runner import FakeOcrBackend, FakeWindowProvider, _win
+
+
+@dataclass(frozen=True)
+class _Plan:
+    action: str
+    applied: bool = False
+    route: str = "relay"
+    reason: str = "synthetic_window"
+    target_px: float | None = 729.25
+    speed_px_s: float = 626.04
+    speed_trusted: bool = True
+    window_start_s: float | None = -0.025
+    window_end_s: float | None = -0.025
+    launch_delay_s: float | None = 0.02
+    observed_lamps: int = 2
+    template_support: int = 0
+
+
+def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
+    cfg = AppConfig()
+    cfg.bot = replace(cfg.bot, target_fps=40, lamp_planning=mode, save_run_logs=save, save_death_clip=False)
+    cfg.recording.dir = str(out_root)
+    player = PlayerState(True, BBox(421, 425, 469, 470), 470, False, False)
+    playing = FramePerception(GameState.PLAYING, 0.9, player, True, (), None, (), (), (), 2.0)
+    rush = replace(playing, is_rush=True)
+    transition = replace(playing, is_transition=True)
+    settlement = replace(playing, state=GameState.SETTLEMENT)
+    frames = [playing] * 4 + [rush, transition] + [playing] * 3 + [settlement]
+    canvas = np.zeros((720, 1280, 3), np.uint8)
+    index = -1
+    clock = 1.0
+    stopped = False
+    foreground = True
+    keys, reports, reads = [], [], []
+
+    class Policy:
+        active = False
+        last_lamp_plan = None
+
+        def enable_lamp_planning(self, _vision, _library, *, active=False):
+            self.active = active
+
+        def reset(self):
+            pass
+
+        def step(self, _tracked):
+            nonlocal foreground, stopped
+            if index == 7 and fault in ("focus", "stop"):
+                if fault == "focus":
+                    foreground = False
+                else:
+                    stopped = True
+                return ActionDecision(False, "AIRBORNE", "grapple_release")
+            if not self.active and index < 2:
+                return ActionDecision(True, "JUMP_TAP", "jump_cliff" if index == 0 else "tap_hold")
+            if self.active:
+                if index == 2:
+                    return ActionDecision(True, "JUMP_TAP", "jump_cliff")
+                if index == 6:
+                    return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+                if index == 7:
+                    return ActionDecision(True, "GRAPPLING", "grapple_hold")
+            return ActionDecision(False, "AIRBORNE", "tap_release" if index <= 3 else "hold_none")
+
+        @property
+        def last_cliff_plan(self):
+            reads.append(index)
+            if index == 3 and fault == "read":
+                raise RuntimeError("synthetic telemetry read failure")
+            action = {0: "wait", 1: "wait", 2: "jump", 6: "hook", 7: "hook"}.get(index)
+            if index == 7 and fault in ("focus", "stop"):
+                action = "wait"
+            return _Plan(action, self.active) if action is not None else None
+
+    if fault == "legacy":
+        monkeypatch.delattr(Policy, "last_cliff_plan")
+
+    def grab(*_args):
+        nonlocal index
+        index += 1
+        return canvas
+
+    def wait(delay):
+        nonlocal clock, foreground, stopped
+        clock += delay
+        foreground = True
+        stopped = index == len(frames) - 1
+
+    def send(scancode, up):
+        assert scancode == 0x39
+        keys.append((index, up, foreground))
+        return not (fault == "input" and index == 6 and not up)
+
+    monkeypatch.setattr(lamp_layout, "load_library", lambda _path: None)
+    monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
+    monkeypatch.setattr(runner_module, "is_settlement_ready", lambda *_: True)
+    controller = KeyController(
+        backend=SimpleNamespace(send=send), is_foreground=lambda: foreground,
+        humanizer=Humanizer(HumanizerConfig(enabled=False)), register_atexit=False,
+    )
+    runner = BotRunner(
+        capture_source=SimpleNamespace(grab_playfield_canvas=grab, close_thread=lambda: None),
+        window_provider=FakeWindowProvider([_win()], lambda _: foreground),
+        key_controller=controller,
+        detector=SimpleNamespace(analyze=lambda _: frames[index]),
+        tracker=SimpleNamespace(
+            update=lambda t, perc: TrackedState(t, perc, 600, 470, 0, False, ()), reset=lambda: None,
+        ),
+        policy=Policy(),
+        hotkeys=SimpleNamespace(
+            is_active=True, pause_count=0,
+            stop_event=SimpleNamespace(is_set=lambda: stopped, wait=wait),
+        ),
+        cfg=cfg, active_hwnd_box=[0], ocr_backend=FakeOcrBackend(), report=reports.append,
+    )
+    assert runner.run() == 0
+    assert not controller.pressed_keys
+    return keys, reports, reads
+
+
+def _planning(out_root: Path) -> dict:
+    report = summarize_runs(out_root, include_lamps=True)
+    rows = [*report["records"], *report["unfinished_lamp_observations"]]
+    planning, = [row["lamp_evidence"]["planning"] for row in rows if row["lamp_evidence"] is not None]
+    return planning
+
+
+def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys):
+    original, _, off_reads = _run(monkeypatch, tmp_path / "off", "off")
+    shadow, _, _ = _run(monkeypatch, tmp_path / "shadow", "shadow")
+    active, _, reads = _run(monkeypatch, tmp_path / "active")
+    assert original == shadow == [(0, False, True), (2, True, True)]
+    assert active == [(2, False, True), (3, True, True), (6, False, True), (8, True, True)]
+    assert not off_reads and reads == [0, 1, 2, 3, 6, 7, 8]
+    assert "cliff" not in _planning(tmp_path / "off")
+    for mode, executed in (("shadow", 0), ("active", 1)):
+        cliff = _planning(tmp_path / mode)["cliff"]
+        assert cliff["actions"] == {
+            action: {"suggested_frames": frames, "suggested_episodes": 1, "executed": executed}
+            for action, frames in (("jump", 1), ("hook", 2), ("wait", 2))
+        }
+    expected = next(row for row in cliff["examples"] if row["action"] == "hook" and row["executed"])
+    assert expected["route"] == "relay" and expected["target_px"] == 729.2
+    assert expected["speed_px_s"] == 626 and expected["speed_trusted"] is True
+    assert expected["window_start_ms"] == expected["window_end_ms"] == -25
+    assert expected["launch_delay_ms"] == 20 and expected["observed_lamps"] == 2 and expected["template_support"] == 0
+
+    args = ["run-report", "--recordings-dir", str(tmp_path / "active"), "--lamps"]
+    assert main(args + ["--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["records"][0]["lamp_evidence"]["planning"]["cliff"] == cliff
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "起跳发送 1 次 · 出钩发送 1 次 · 主动等待 1 段" in text
+    assert "已发送出钩 · relay" in text and "相对窗口 -25 ～ -25 ms" in text
+
+    cfg = AppConfig()
+    cfg.recording.dir = str(tmp_path / "active")
+    ui = Console.__new__(Console)
+    ui.rows = GuiServices(cfg).history(recheck_ocr=False, cancelled=lambda: False)["records"]
+    lines = []
+    ui.details = SimpleNamespace(configure=lambda **values: lines.append(values["text"]))
+    ui.tree = SimpleNamespace(selection=lambda: ("0",))
+    ui._show_details()
+    assert "断崖建议（帧 / 段）" in lines[0]
+    assert "已发送出钩 · relay" in lines[0] and "建议出钩 · relay" not in lines[0]
+
+
+def test_optional_route_read_failure_keeps_required_key_release(monkeypatch, tmp_path):
+    keys, reports, _ = _run(monkeypatch, tmp_path, fault="read")
+    assert (3, True, True) in keys
+    assert sum("路线记录读取失败" in message for message in reports) == 1
+    cliff = _planning(tmp_path)["cliff"]
+    assert cliff["read_error_frames"] == 1 and cliff["actions"]["hook"]["executed"] == 1
+
+
+def test_failed_hook_send_remains_a_suggestion(monkeypatch, tmp_path):
+    keys, _, _ = _run(monkeypatch, tmp_path, fault="input")
+    assert (6, False, True) in keys and (7, False, True) in keys and (8, True, True) in keys
+    assert _planning(tmp_path)["cliff"]["actions"]["hook"] == {
+        "suggested_frames": 2, "suggested_episodes": 2, "executed": 0,
+    }
+
+
+@pytest.mark.parametrize(("fault", "foreground"), [("focus", False), ("stop", True)])
+def test_route_wait_cancelled_after_decision_still_releases(monkeypatch, tmp_path, fault, foreground):
+    keys, _, _ = _run(monkeypatch, tmp_path, fault=fault)
+    assert (7, True, foreground) in keys
+    assert _planning(tmp_path)["cliff"]["actions"]["wait"]["executed"] == 1
+
+
+def test_legacy_route_is_unknown_and_active_without_save_keeps_dispatch(monkeypatch, tmp_path, capsys):
+    _run(monkeypatch, tmp_path / "legacy", "shadow", fault="legacy")
+    assert "cliff" not in _planning(tmp_path / "legacy")
+    assert main(["run-report", "--lamps", "--recordings-dir", str(tmp_path / "legacy")]) == 0
+    assert "断崖路线记录未知" in capsys.readouterr().out
+    keys, _, _ = _run(monkeypatch, tmp_path / "unsaved", save=False)
+    assert (2, False, True) in keys and (6, False, True) in keys
+    assert not (tmp_path / "unsaved").exists()
+
+
+def test_cliff_examples_are_bounded_and_route_change_starts_an_episode():
+    stats = CliffPlanningStats("active", 0.0)
+    jump = ActionDecision(True, "JUMP_TAP", "jump_cliff")
+    for frame in range(20):
+        plan = _Plan("jump", True, route="relay" if frame % 2 == 0 else "shore")
+        stats.observe(frame / 40, plan, jump, space_pressed=True, space_down=True, input_interrupted=False)
+    result = stats.summary()
+    assert result["actions"]["jump"] == {"suggested_frames": 20, "suggested_episodes": 20, "executed": 20}
+    assert len(result["examples"]) == 6 and result["omitted_examples"] == 34

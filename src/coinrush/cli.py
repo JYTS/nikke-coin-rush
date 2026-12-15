@@ -23,6 +23,8 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
 from coinrush.bot.flight_log import (
+    cliff_planning_example_text,
+    cliff_planning_text,
     lamp_encounter_counts,
     lamp_omitted_encounters,
     lamp_planning_example_text,
@@ -672,6 +674,12 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
             print(f"    {lamp_planning_example_text(example)}")
         if planning["omitted_examples"]:
             print(f"    省略接灯样本 {planning['omitted_examples']} 条")
+    print(f"    {cliff_planning_text(planning)}")
+    if (cliff := (planning or {}).get("cliff")) is not None:
+        for example in cliff["examples"]:
+            print(f"    {cliff_planning_example_text(example)}")
+        if cliff["omitted_examples"]:
+            print(f"    省略断崖样本 {cliff['omitted_examples']} 条")
     if evidence is None:
         print(f"  吊灯 {run_id} | 遭遇未知（无有效记录）{terminal}")
         return
@@ -1081,7 +1089,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
-    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯证据与 RUSH 预测起跳记录")
+    rep_p.add_argument("--lamps", action="store_true", help="显示吊灯证据、断崖起跳与出钩建议和执行，以及 RUSH 起跳记录")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
