@@ -366,6 +366,35 @@ class _Observation:
         return self.p.has_ground_under_player and self.row.get("has_ground") == "1"
 
 
+def _input_edge(frame: _Observation, prev: _Observation | None) -> Literal["press", "release"] | None:
+    if prev is not None:
+        if prev.down == "0" and frame.down == "1":
+            return "press"
+        if prev.down == "1" and frame.down == "0":
+            return "release"
+    return None
+
+
+@dataclass
+class _FlightInput:
+    """Keep launch and release evidence across terrain boundaries, within a continuous flight."""
+
+    launch_observed: bool = False
+    last_release_t: float | None = None
+
+    def observe(self, frame: _Observation, jump: bool, release: bool) -> None:
+        if jump or (frame.floor and frame.row.get("grounded") == "1"):
+            self.launch_observed = True
+            self.last_release_t = None
+        elif release:
+            self.last_release_t = frame.t
+
+    def hook_phase(self, now: float) -> tuple[Phase | None, float | None]:
+        if self.last_release_t is not None:
+            return "relay", now - self.last_release_t
+        return ("first_hook" if self.launch_observed else None), None
+
+
 class _Shore:
     """Consecutive terrain and contact observations shared by both offline readers."""
 
@@ -389,12 +418,29 @@ class _Shore:
         crossing_gap = next((g for g in p.cliffs if g.x1 < ref - 12 and g.x2 - g.x1 >= 30), None)
         if not floor and any(g.x1 < ref < g.x2 for g in p.cliffs):
             self.on_gap = True
-        if self.on_gap and crossing_gap is not None and crossing_gap.x2 < cfg.playfield_x2 - 8:
+        if self.bank_crossed or (self.on_gap and (crossing_gap is not None or self.next_edge is not None)):
+            # Watch the next gap before crossing the current bank. Both gaps may pass in one sample gap.
+            ahead = min(
+                (g.x1 - ref for g in p.cliffs if g.x1 > ref + 3
+                 and (self.bank_crossed or crossing_gap is None or g.x1 > crossing_gap.x2)),
+                default=None,
+            )
+            if not self._follow_next_edge(t, ahead, speed):
+                self._lose_bank()
+                return
+        if self.on_gap and not self.bank_crossed and crossing_gap is not None and (
+            crossing_gap.x2 < cfg.playfield_x2 - 8
+        ):
             edge = crossing_gap.x2
             if self.bank:
                 previous_t, x = self.bank[-1]
                 dt = t - previous_t
-                if dt > _MAX_FRAME_GAP_S or not -3 <= x - edge <= 1550 * dt + 16:
+                travel_limit = 1550 * dt + 16
+                min_travel = max(-3.0, (speed or 0) * 0.55 * dt - 14)
+                if dt > _MAX_FRAME_GAP_S or not min_travel <= x - edge <= travel_limit:
+                    if self.bank_seen and x - ref <= travel_limit:
+                        self._lose_bank()
+                        return
                     self.bank.clear()
             self.bank.append((t, edge))
             if len(self.bank) >= 3 and self.bank[0][1] - edge >= 20:
@@ -403,13 +449,12 @@ class _Shore:
                     self.bank_crossed = True
         if not self.bank_crossed:
             return
-        if not self._shore_continues(t, p.cliffs, floor, ref, speed):
-            self.lost_bank = True
-            self.landed = None
-            self.contact_frames = 0
+        if not floor or any(g.x1 <= ref + 3 and g.x2 > ref + 5 for g in p.cliffs):
+            self._lose_bank()
             return
-        contact = (floor and y is not None and grounded
-                   and cfg.floor_surface_y - 24 <= y <= cfg.floor_surface_y + 12)
+        contact = (
+            y is not None and grounded and cfg.floor_surface_y - 24 <= y <= cfg.floor_surface_y + 12
+        )
         if contact:
             self.contact_frames += 1
             if self.landed is None:
@@ -418,12 +463,12 @@ class _Shore:
             self.landed = None
             self.contact_frames = 0
 
-    def _shore_continues(
-        self, t: float, gaps: tuple[CliffSegment, ...], floor: bool, ref: int, speed: float | None,
-    ) -> bool:
-        if not floor or any(gap.x1 <= ref + 3 and gap.x2 > ref + 5 for gap in gaps):
-            return False
-        ahead = min((gap.x1 - ref for gap in gaps if gap.x1 > ref + 3), default=None)
+    def _lose_bank(self) -> None:
+        self.lost_bank = True
+        self.landed = None
+        self.contact_frames = 0
+
+    def _follow_next_edge(self, t: float, ahead: float | None, speed: float | None) -> bool:
         if self.next_edge is None:
             if ahead is not None:
                 self.next_edge = t, ahead
@@ -459,7 +504,6 @@ class _Scene:
         self.hook_lowest: float | None = None
         self.active_hook: float | None = None
         self.lift_at_s: list[float] = []
-        self.last_release: float | None = None
         self.min_hp: float | None = None
         self.reconstructed = False
 
@@ -485,7 +529,8 @@ class _Scene:
                            _number(frame.row.get("vx")))
 
     def observe(
-        self, frame: _Observation, prev: _Observation | None, gap: CliffSegment | None, cfg: VisionConfig,
+        self, frame: _Observation, gap: CliffSegment | None, cfg: VisionConfig, flight: _FlightInput,
+        edge: Literal["press", "release"] | None, jump: bool, just_released: bool,
     ) -> None:
         self.clips.update(frame.clips)
         self.reconstructed |= frame.replayed is not None
@@ -499,26 +544,22 @@ class _Scene:
         feet = _number(frame.row.get("eff_y"))
         vy, lamp = frame.vy, frame.lamp
         reason = frame.row.get("reason")
-        press = prev is not None and prev.down == "0" and frame.down == "1"
-        release = prev is not None and prev.down == "1" and frame.down == "0"
-        hook = press and reason == "grapple_chandelier"
-        just_released = release and reason == "grapple_release"
+        hook = edge == "press" and reason == "grapple_chandelier"
         phase: Phase | None = None
+        since_release_s = None
         if (not self.checkpoints and gap is not None and 0 <= gap.x1 - cfg.ref_player_x <= 220
                 and frame.floor and frame.row.get("grounded") == "1"):
             phase = "approach"
         elif hook and frame.row.get("grounded") == "0":
-            phase = "relay" if self.last_release is not None else "first_hook"
+            phase, since_release_s = flight.hook_phase(frame.t)
         if (phase is not None and gap is not None and frame.y is not None
                 and speed is not None and feet is not None and vy is not None):
-            query = _query(frame.p, gap, cfg, phase, speed, feet, vy,
-                           t - self.last_release if phase == "relay" else None, lamp)
+            query = _query(frame.p, gap, cfg, phase, speed, feet, vy, since_release_s, lamp)
             if _valid_query(query):
                 self.checkpoints.append(RouteCheckpoint(round(t, 4), query))
         if feet is not None and vy is not None:
             kind = ("hook" if hook else "release" if just_released else
-                    "jump" if press and reason in _JUMP_REASONS else
-                    "jump_release" if release and reason == "tap_release" else None)
+                    "jump" if jump else "jump_release" if edge == "release" and reason == "tap_release" else None)
             if kind is not None:
                 self.actions.append(RouteAction(kind, round(t, 4), feet, vy, lamp))
         if hook:
@@ -527,7 +568,6 @@ class _Scene:
             self.hook_lowest = None
         if just_released:
             self.active_hook = None
-            self.last_release = t
 
     def result(self, run_id: str, index: int, outcome: Outcome, end: str, t: float) -> ObservedRoute:
         return ObservedRoute(
@@ -547,6 +587,7 @@ def _extract_timeline(
     results = []
     scene = None
     prev = None
+    flight = _FlightInput()
     recent_fall: deque[_Observation] = deque(maxlen=6)
 
     for frame in frames:
@@ -566,9 +607,16 @@ def _extract_timeline(
                                         end, prev.t))
             scene = None
             recent_fall.clear()
+        if missing or not frame.playing:
+            flight = _FlightInput()
         if not frame.playing:
             prev = None
             continue
+        edge = _input_edge(frame, prev if not missing else None)
+        reason = frame.row.get("reason")
+        jump = edge == "press" and (reason in _JUMP_REASONS or frame.row.get("bot_state") == "JUMP_TAP")
+        just_released = edge == "release" and reason == "grapple_release"
+        flight.observe(frame, jump, just_released)
         if scene is not None:
             scene.observe_shore(frame, cfg)
             if scene.shore.lost_bank:
@@ -581,7 +629,7 @@ def _extract_timeline(
             scene = _Scene(frame.t)
             scene.observe_shore(frame, cfg)
         if scene is not None:
-            scene.observe(frame, prev if not missing else None, gap, cfg)
+            scene.observe(frame, gap, cfg, flight, edge, jump, just_released)
             if not frame.floor and any(g.x1 < cfg.ref_player_x < g.x2 for g in frame.p.cliffs):
                 if frame.y is not None and (frame.vy or 0) > 100:
                     recent_fall.append(frame)

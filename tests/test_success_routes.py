@@ -334,3 +334,47 @@ def test_hook_on_the_first_frame_of_the_second_gap_goes_to_that_encounter():
     assert [a.kind for a in first.actions] == ["jump", "jump_release", "hook", "release"]
     assert [a.kind for a in second.actions] == ["hook", "release"]
     assert second.actions[0].at_s == second.checkpoints[0].at_s == 0.0
+    assert second.checkpoints[0].query.phase == "relay"
+    assert second.checkpoints[0].query.since_release_s == pytest.approx(0.32)
+
+
+def test_two_adjacent_gaps_cannot_share_a_bank_crossing_before_floor_returns():
+    frame0 = _frame(0, CliffSegment(372, 530), 380)
+    frame1 = _frame(1, CliffSegment(372, 492), 400)
+    frame2 = _frame(2, CliffSegment(372, 456), 427)
+    frame2 = replace(frame2, p=replace(frame2.p, cliffs=(*frame2.p.cliffs, CliffSegment(466, 541))))
+    frames = [frame0, frame1, frame2]
+    for i in range(6):
+        frame = _frame(5 + i, CliffSegment(372, 435) if i == 0 else None, 558, ground=True, contact=True)
+        row = {**frame.row, "vx": "922"}
+        frames.append(replace(frame, t=frame2.t + 0.115 + 0.04 * i, row=row))
+
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    assert route.evidence.bank_seen
+    assert not route.evidence.bank_crossed
+    assert route.outcome == "incomplete" and route.evidence.end == "bank_contact_lost"
+
+
+def test_landing_and_new_jump_reset_the_previous_airborne_release():
+    frames = _crossing()[:27]
+    frames.extend([
+        _frame(27, CliffSegment(590, 908), 562, ground=True, contact=True, reason="jump_cliff", down=True),
+        _frame(28, CliffSegment(548, 908), 470, ground=True, reason="tap_release"),
+        _frame(29, CliffSegment(521, 908), 436, ground=True, reason="grapple_chandelier", down=True),
+    ])
+    first, second = _extract_timeline(frames, _RUN, _CFG, "")
+    assert first.outcome == "landed"
+    query = second.checkpoints[-1].query
+    assert query.phase == "first_hook" and query.since_release_s is None
+
+
+def test_interrupted_airborne_history_cannot_supply_a_hook_phase():
+    gap = CliffSegment(372, 908)
+    frames = _crossing()[:18]
+    for i in range(23, 26):
+        frames.append(_frame(i, gap, 408, reason="grapple_chandelier" if i == 24 else "hold_none",
+                             down=i >= 24))
+    first, second = _extract_timeline(frames, _RUN, _CFG, "")
+    assert first.evidence.end == "frame_gap"
+    assert [a.kind for a in second.actions] == ["hook"]
+    assert second.checkpoints == ()
