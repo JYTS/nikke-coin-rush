@@ -7,6 +7,7 @@ import random
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
 from coinrush.bot.rush_planner import RushPlan, RushPlanner, RushStrategy
@@ -15,7 +16,8 @@ from coinrush.scoring import total_score
 from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState, Obstacle
 
 if TYPE_CHECKING:
-    from coinrush.bot.lamp_horizon import LampHorizonTracker
+    from coinrush.bot.cliff_forecast import CliffForecaster
+    from coinrush.bot.lamp_horizon import LampHorizon, LampHorizonTracker
     from coinrush.bot.lamp_layout import LampSample
     from coinrush.vision.config import VisionConfig
 
@@ -66,6 +68,9 @@ class BotPolicy:
         self._lamp_planning_active = False
         self._lamp_horizon_failed = False
         self._last_lamp_plan: LampPlan | None = None
+        self._cliff_forecaster: CliffForecaster | None = None
+        self._cliff_route: CliffRoutePlanner | None = None
+        self._last_cliff_plan: CliffPlan | None = None
         self._rush_planner: RushPlanner | None = None
         self._rush_planning_active = False
         self._last_rush_plan: RushPlan | None = None
@@ -77,15 +82,34 @@ class BotPolicy:
         library: tuple[LampSample, ...] | None = None,
         *,
         active: bool = False,
+        strategy: str = "route",
     ) -> None:
-        """Observe lamp routes and optionally advance a verified grapple release."""
+        """Evaluate cliff routes, or select the existing release-only comparison."""
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
+        if strategy not in ("route", "release"):
+            raise ValueError(f"Unknown lamp planning strategy: {strategy!r}")
+        forecaster = None
+        if strategy == "route":
+            try:
+                from coinrush.bot.cliff_forecast import CliffForecaster
+            except ModuleNotFoundError as exc:
+                if exc.name != "coinrush.bot.cliff_forecast":
+                    raise
+                # The forecast is shipped by the companion change. The
+                # standalone action checkpoint is compatible with #59.
+            else:
+                forecaster = CliffForecaster(self._ref_x)
+
         self._lamp_horizon = LampHorizonTracker(vision, library)
-        self._lamp_planner = LampPlanner(self._cfg, self._ref_x)
+        self._lamp_planner = LampPlanner(self._cfg, self._ref_x) if forecaster is None else None
+        self._cliff_forecaster = forecaster
+        self._cliff_route = (CliffRoutePlanner(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
+                             if forecaster is not None else None)
         self._lamp_planning_active = active
         self._lamp_horizon_failed = False
         self._last_lamp_plan = None
+        self._last_cliff_plan = None
 
     @property
     def lamp_horizon_failed(self) -> bool:
@@ -95,6 +119,10 @@ class BotPolicy:
     @property
     def last_lamp_plan(self) -> LampPlan | None:
         return self._last_lamp_plan
+
+    @property
+    def last_cliff_plan(self) -> CliffPlan | None:
+        return self._last_cliff_plan
 
     def enable_rush_planning(self, *, active: bool = False, strategy: RushStrategy = "coins") -> None:
         """Observe fixed-wave RUSH decisions and optionally use them."""
@@ -116,6 +144,8 @@ class BotPolicy:
         if self._lamp_planner is not None:
             self._lamp_planner.reset()
         self._last_lamp_plan = None
+        self._reset_cliff_route()
+        self._last_cliff_plan = None
         if self._rush_planner is not None:
             self._rush_planner.reset()
         self._last_rush_plan = None
@@ -138,6 +168,27 @@ class BotPolicy:
         self._prev_shield_vy: float | None = None
         self._latched_hold_jitter_s = 0.0
         self._latched_dist_jitter_px = self._sample_dist_jitter()
+
+    def _reset_cliff_route(self) -> None:
+        if self._cliff_route is not None:
+            self._cliff_route.reset()
+        if self._cliff_forecaster is not None:
+            try:
+                self._cliff_forecaster.reset()
+            except Exception:
+                self._cliff_forecaster = None
+
+    def _observe_cliff_route(
+        self, ts: TrackedState, horizon: LampHorizon | None, eff_vy: float,
+    ) -> _RouteFrame | None:
+        if self._cliff_route is None or self._cliff_forecaster is None or horizon is None:
+            return None
+        try:
+            forecast = self._cliff_forecaster.update(ts, horizon)
+            return self._cliff_route.observe(ts, forecast, eff_vy)
+        except Exception:
+            self._reset_cliff_route()
+            return None
 
     def _sample_dist_jitter(self) -> float:
         if not self._cfg.enable_human_jitter or self._cfg.dist_jitter_px <= 0.0:
@@ -419,6 +470,7 @@ class BotPolicy:
 
     def step(self, ts: TrackedState) -> ActionDecision:
         self._last_lamp_plan = None
+        self._last_cliff_plan = None
         self._last_rush_plan = None
         horizon = None
         if self._lamp_horizon is not None:
@@ -430,6 +482,7 @@ class BotPolicy:
                 self._lamp_horizon_failed = True
                 self._lamp_horizon = None
                 self._lamp_planner = None
+                self._reset_cliff_route()
         cfg = self._cfg
         p = ts.perception
         prev_t = self._prev_ts_t
@@ -456,6 +509,7 @@ class BotPolicy:
                 self._rush_planner.begin(ts.t)
             return ActionDecision(False, "IDLE", "rush_boundary_wait")
         self._was_in_rush = p.is_rush
+        route_frame = self._observe_cliff_route(ts, horizon, eff_vy)
 
         dt = ts.t - prev_t if prev_t is not None else 0.0
         rush_planner = self._rush_planner if p.is_rush else None
@@ -719,6 +773,16 @@ class BotPolicy:
         )
 
         # 4. Airborne grapple check
+        hook_ready_s = max(
+            cfg.grapple_after_jump_min_s - (ts.t - self._jump_release_t),
+            cfg.grapple_release_cooldown_s - (ts.t - self._grapple_release_t),
+        )
+        if route_frame is not None and hook_ready_s > 0.0 and not ts.grounded:
+            try:
+                self._last_cliff_plan, _ = self._cliff_route.air_plan(route_frame, None, hook_ready_s)
+            except Exception:
+                self._reset_cliff_route()
+                route_frame = None
         if (
             not swing_jump_ready
             and (self._state == "AIRBORNE" or not ts.grounded)
@@ -945,6 +1009,21 @@ class BotPolicy:
                     if not self._rush_planning_active:
                         aimed_lamp = baseline_lamp
                     has_target_ch = aimed_lamp is not None
+                route_wait = False
+                added_hook = False
+                if route_frame is not None:
+                    try:
+                        plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
+                    except Exception:
+                        self._reset_cliff_route()
+                        route_frame = None
+                    else:
+                        self._last_cliff_plan = plan
+                        if self._lamp_planning_active and plan is not None:
+                            route_wait = plan.action == "wait" and has_target_ch
+                            if target is not None and not has_target_ch:
+                                aimed_lamp, has_target_ch = target, True
+                                added_hook = True
                 if has_target_ch:
                     worth = (
                         p.is_rush
@@ -956,7 +1035,11 @@ class BotPolicy:
                         )
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
-                    if worth:
+                    if worth and route_wait:
+                        self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
+                    if worth and not route_wait:
+                        if added_hook:
+                            self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t
                         self._swing_waits_for_contact = False
@@ -1100,6 +1183,21 @@ class BotPolicy:
 
             if reason is None and not p.is_rush and not swing_landing:
                 reason, pickup_target = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
+
+            if route_frame is not None and not urgent_cliff_edge and not swing_landing and not swing_jump_ready:
+                try:
+                    plan = self._cliff_route.ground_plan(route_frame, reason, cliff_trigger, hook_ready_s)
+                except Exception:
+                    self._reset_cliff_route()
+                else:
+                    if plan is not None:
+                        self._last_cliff_plan = plan
+                        if self._lamp_planning_active and plan.action == "jump" and reason is None:
+                            reason = "jump_cliff" if plan.reason == "next_lamp_from_edge_jump" else "jump_for_chandelier"
+                            self._last_cliff_plan = replace(plan, applied=True)
+                        elif self._lamp_planning_active and plan.action == "wait" and reason == "jump_for_chandelier":
+                            reason = None
+                            self._last_cliff_plan = replace(plan, applied=True)
 
             if reason is not None:
                 tap_dur = self._sample_tap_duration()
