@@ -712,9 +712,9 @@ def _relay_after_high_release(policy):
     assert policy.step(release) == ActionDecision(False, "AIRBORNE", "grapple_release")
 
 
-def _high_relay_frame(tick, y, vy, *, distance=344.0):
+def _high_relay_frame(tick, y, vy, *, distance=344.0, top=252):
     speed = 780.0
-    lamp = _lamp(distance + speed * (36 - tick) * _DT)
+    lamp = _lamp(distance + speed * (36 - tick) * _DT, top)
     lamp = replace(lamp, anchor_x=lamp.bbox.cx, dist_px=lamp.bbox.cx - _REF)
     return replace(_frame(tick, y, vy, -300.0, (lamp,)), vx_px_s=speed)
 
@@ -725,8 +725,15 @@ def _approach_distant_relay(policy):
         assert policy.step(_high_relay_frame(tick, feet, 250.0)) == ActionDecision(False, "AIRBORNE", "hold_none")
 
 
-@pytest.mark.parametrize("next_y, next_vy", [(363, 930.0), (363, 300.0), (352, 300.0)])
-def test_active_rechecks_a_distant_relay_after_a_single_impossible_drop(next_y, next_vy):
+@pytest.mark.parametrize(
+    "next_y, next_vy, hooks",
+    [
+        pytest.param(363, 930.0, True, id="ordinary-hook"),
+        pytest.param(363, 300.0, True, id="steep-hook"),
+        pytest.param(352, 300.0, False, id="shallow-only-at-nominal-delay"),
+    ],
+)
+def test_active_rechecks_a_distant_relay_after_a_single_impossible_drop(next_y, next_vy, hooks):
     base, shadow, active = _policy(), _policy(active=False), _policy(active=True)
     for policy in (base, shadow, active):
         _approach_distant_relay(policy)
@@ -738,12 +745,83 @@ def test_active_rechecks_a_distant_relay_after_a_single_impossible_drop(next_y, 
     assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
 
     ts = _high_relay_frame(37, next_y, next_vy)
-    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
-    if next_vy == 300.0:
-        assert active.last_cliff_plan.reason == "falling_relay_rechecked_hook"
-        assert active.last_cliff_plan.applied
+    decision = active.step(ts)
+    if hooks:
+        assert decision == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+        if next_vy == 300.0:
+            assert active.last_cliff_plan.reason == "falling_relay_rechecked_hook"
+            assert active.last_cliff_plan.applied
+    else:
+        assert decision == ActionDecision(False, "AIRBORNE", "hold_none")
     paused = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
     assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+
+
+@pytest.mark.parametrize(
+    "next_y, next_vy, lamp_visible, hooks",
+    [
+        pytest.param(330, 300.0, True, True, id="small-correction"),
+        pytest.param(327, 300.0, True, False, id="large-correction"),
+        pytest.param(330, -300.0, True, False, id="rising-track"),
+        pytest.param(330, 300.0, False, False, id="missing-lamp"),
+    ],
+)
+def test_relay_recheck_allows_small_box_correction_while_still_falling(next_y, next_vy, lamp_visible, hooks):
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for tick, y in enumerate((248, 265, 276, 294, 331), start=32):
+        frame = _high_relay_frame(tick, y, 1200.0 if tick == 36 else 250.0, distance=328.0, top=238)
+        assert active.step(frame) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
+
+    lamps = (_lamp(315.0, 238),) if lamp_visible else ()
+    current = replace(_frame(37, next_y, next_vy, -300.0, lamps), t=0.917, vx_px_s=780.0)
+    decision = active.step(current)
+    if hooks:
+        assert decision == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+        assert active.last_cliff_plan.reason == "falling_relay_rechecked_hook"
+        assert active.last_cliff_plan.applied
+    else:
+        assert decision == ActionDecision(False, "AIRBORNE", "hold_none")
+
+
+@pytest.mark.parametrize("mismatch_tick", [35, 37], ids=["before-wait", "after-wait"])
+def test_relay_recheck_checks_both_edges_of_a_full_lamp(mismatch_tick):
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for tick, y in enumerate((275, 274, 295, 298, 343, 347), start=32):
+        vy = {36: 1200.0, 37: 300.0}.get(tick, 250.0)
+        ts = _high_relay_frame(tick, y, vy, distance=326.0, top=247)
+        if tick == mismatch_tick:
+            box = BBox(718, 247, 838, 325) if tick == 35 else BBox(679, 247, 799, 325)
+            lamps = (Chandelier(box, box.cx, box.y2, box.cx - _REF),)
+            ts = replace(ts, perception=replace(ts.perception, chandeliers=lamps), valid_chandeliers=lamps)
+        decision = active.step(ts)
+        if tick == 36 and mismatch_tick == 35:
+            assert decision == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+            assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "falling_relay_recheck_drop"
+            return
+        assert decision == ActionDecision(False, "AIRBORNE", "hold_none")
+        if tick == 36:
+            assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
+
+
+def test_relay_can_wait_on_a_newly_uncropped_lamp_with_one_nominal_steep_fit():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for tick, y in enumerate((275, 274, 295, 298, 334), start=32):
+        ts = _high_relay_frame(tick, y, 1200.0 if tick == 36 else 250.0, distance=372.0, top=238)
+        if tick == 35:
+            assert ts.valid_chandeliers[0].bbox.x2 == _RIGHT
+        assert active.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert ts.valid_chandeliers[0].bbox.x2 < _RIGHT - 3
+    # The slower fit reaches the steep angle at longer delays only on the predicted frame.
+    assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
+
+    # The new pose gives both fits steep contact at the nominal delay.
+    current = _high_relay_frame(37, 365, 300.0, distance=372.0, top=238)
+    assert active.step(current) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan.reason == "falling_relay_rechecked_hook"
 
 
 @pytest.mark.parametrize("scene", ["consistent_drop", "repeated_spike", "visible_bank", "laser", "rescue_distance"])

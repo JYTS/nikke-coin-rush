@@ -35,13 +35,20 @@ class _Recheck:
     sample: _Sample
     lamp: Chandelier
     velocities: tuple[float, float]
+    pre_jump_y: float
 
 
-def _matches_lamp(lamp: Chandelier, previous: Chandelier, shift: float) -> bool:
+def _matches_lamp(
+    lamp: Chandelier, previous: Chandelier, shift: float, *, right_limit: int | None = None,
+) -> bool:
     box, prior = lamp.bbox, previous.bbox
     return (
         prior.x1 > box.x1 and abs(prior.x1 - box.x1 - shift) <= 8.0
         and abs(prior.y1 - box.y1) <= 6 and abs(prior.y2 - box.y2) <= 6
+        and (
+            right_limit is None or max(prior.x2, box.x2) >= right_limit - 3
+            or (prior.x2 > box.x2 and abs(prior.x2 - box.x2 - shift) <= 8.0)
+        )
     )
 
 
@@ -155,7 +162,7 @@ class FallingRelay:
             not any(seen is lamp for seen in current.lamps)
             or box.x2 >= right - 3 or not _has_lamp_shape(box, full=True)
             or not all(any(
-                _matches_lamp(lamp, other, scroll * (current.t - sample.t))
+                _matches_lamp(lamp, other, scroll * (current.t - sample.t), right_limit=right)
                 for other in sample.lamps
             ) for sample in (earlier, previous))
         ):
@@ -172,21 +179,27 @@ class FallingRelay:
             return (current.y - sample.y) / span + 0.5 * cfg.gravity_px_s2 * span
 
         velocities = fitted_vy(oldest), fitted_vy(older)
+        # One fit can justify waiting. A hook requires both on the next frame.
+        steep_at_nominal = False
         for vy in velocities:
             if not 600.0 <= vy <= terminal:
                 return None
             _, steep_now = self._contact_support(ts, lamp, current.y, vy, 0.0, delays, brake_y)
             if any(lag <= nominal for lag in steep_now):
                 return None
-            if not self._supports_recheck(ts, lamp, current.y, vy, dt, delays, brake_y):
+            ordinary, steep = self._contact_support(ts, lamp, current.y, vy, dt, delays, brake_y)
+            if not self._supports_recheck(ordinary, steep):
                 return None
+            steep_at_nominal |= nominal in steep
+        if not steep_at_nominal:
+            return None
 
         plan = CliffPlan(
             "wait", "falling_relay", "falling_relay_recheck_drop",
             target_px=lamp.dist_px, speed_px_s=scroll, speed_trusted=True,
             window_start_s=dt, window_end_s=dt, observed_lamps=len(current.lamps),
         )
-        return plan, _Recheck(current, lamp, velocities)
+        return plan, _Recheck(current, lamp, velocities, previous.y)
 
     def arm_recheck(self, recheck: _Recheck) -> None:
         self._recheck = recheck
@@ -199,10 +212,16 @@ class FallingRelay:
         current = self._samples[-1]
         cfg, previous = self._cfg, recheck.sample
         dt = current.t - previous.t
+        drop = current.y - previous.y
+        tolerance = _DROP_MEASUREMENT_TOLERANCE_PX
         if (
             current.t != ts.t or not 0.008 <= dt <= _RECHECK_MAX_FRAME_S
-            or not 0.0 < current.y - previous.y <= cfg.max_fall_vy_px_s * dt + _DROP_MEASUREMENT_TOLERANCE_PX
+            or not -tolerance <= drop <= cfg.max_fall_vy_px_s * dt + tolerance
         ):
+            return None
+        # A small upward box correction still needs a net drop across the
+        # jump and downward motion from the tracker.
+        if drop <= 0.0 and not (current.y > recheck.pre_jump_y and ts.vy_px_s > 0.0):
             return None
         projections = tuple(
             predict_ballistic_y(previous.y, vy, dt, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
@@ -217,31 +236,30 @@ class FallingRelay:
 
         # Use the new body center and lamp, retaining the speeds established
         # before the wait only while both still support a safe catch.
+        right = ts.obstacle_right_limit_x
         lamp = next(
-            (item for item in current.lamps if item.bbox.x2 < ts.obstacle_right_limit_x - 3
-             and _has_lamp_shape(item.bbox, full=True) and _matches_lamp(item, recheck.lamp, scroll * dt)),
+            (item for item in current.lamps if item.bbox.x2 < right - 3
+             and _has_lamp_shape(item.bbox, full=True)
+             and _matches_lamp(item, recheck.lamp, scroll * dt, right_limit=right)),
             None,
         )
         if lamp is None:
             return None
         delays = self._input_delays()
         brake_y = min(cfg.grapple_safe_catch_y, ts.floor_y - 13.0)
-        if len(delays) < 3 or not all(
-            self._supports_recheck(ts, lamp, current.y, vy, 0.0, delays, brake_y)
-            for _, vy in projections
-        ):
+        if len(delays) < 3:
             return None
+        for _, vy in projections:
+            ordinary, steep = self._contact_support(ts, lamp, current.y, vy, 0.0, delays, brake_y)
+            if cfg.grapple_input_lag_s not in steep or not self._supports_recheck(ordinary, steep):
+                return None
         return CliffPlan(
             "hook", "falling_relay", "falling_relay_rechecked_hook",
             target_px=lamp.dist_px, speed_px_s=scroll, speed_trusted=True,
             window_start_s=0.0, window_end_s=0.0, observed_lamps=len(current.lamps),
         ), lamp
 
-    def _supports_recheck(
-        self, ts: TrackedState, lamp: Chandelier, y: float, vy: float, wait: float,
-        delays: tuple[float, ...], brake_y: float,
-    ) -> bool:
-        ordinary, steep = self._contact_support(ts, lamp, y, vy, wait, delays, brake_y)
+    def _supports_recheck(self, ordinary: tuple[float, ...], steep: tuple[float, ...]) -> bool:
         supported = set(ordinary).union(steep)
         return self._cfg.grapple_input_lag_s in supported and len(supported) >= 3 and len(steep) >= 2
 
