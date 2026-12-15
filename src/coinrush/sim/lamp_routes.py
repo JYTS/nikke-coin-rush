@@ -7,6 +7,7 @@ import math
 import random
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, fields, replace
+from functools import partial
 from typing import Sequence
 
 from coinrush.bot.config import BotConfig
@@ -18,6 +19,7 @@ from coinrush.sim.physics import (
     SimChandelier,
     SimCliff,
     SimObstacle,
+    SimStepResult,
     SimWorld,
     SwingReleaseCurve,
     WorldConfig,
@@ -52,6 +54,21 @@ class RouteCase:
     lag_ms: int
     detach_dist_px: int
     laser: SimObstacle | None = None
+
+
+@dataclass(frozen=True)
+class _GroundLaser:
+    width_px: int
+    lamp_offsets_px: tuple[int, ...]
+    start_after_shore_px: int = 125
+    y1: int = 540
+    y2: int = 552
+    tail_clearance_px: int = 16
+
+
+@dataclass(frozen=True, kw_only=True)
+class _GroundLaserCase(RouteCase):
+    ground_laser: _GroundLaser
 
 
 CASES = (
@@ -96,8 +113,68 @@ class _PlanEvent:
 class _EpisodeTrace:
     release_frames: list[int] = field(default_factory=list)
     plans: list[_PlanEvent] = field(default_factory=list)
-    # Full policy inputs and decisions are retained only for the two prefix worlds.
+    # Keep full policy inputs and decisions when doing a frame-by-frame comparison.
     frames: list[tuple[TrackedState, ActionDecision]] | None = None
+
+
+@dataclass
+class _HookAttempt:
+    frame: int
+    t_s: float
+    resolution: str = "uncaught"
+    lamp_id: int | None = None
+    resolved_t_s: float | None = None
+
+
+@dataclass
+class _HookTrace(_EpisodeTrace):
+    first_jump: tuple[int, float] | None = None
+    attempts: list[_HookAttempt] = field(default_factory=list)
+    cliff_plans: dict[int, dict] = field(default_factory=dict)
+    initial_rng_state: int | None = None
+    frame_randomness: list[tuple[int, int, float, int]] = field(default_factory=list)
+
+
+class _HookStudyWorld(SimWorld):
+    """Observe the real input and catch counters at the physics substep boundary."""
+
+    def __init__(
+        self, *args, trace: _HookTrace | None, laser_exit_x: float | None = None, **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._trace = trace
+        self._frame = 0
+        self._laser_exit_x = laser_exit_x
+        self.landed_past_laser = False
+
+    def step(self, dt: float, desired_space_down: bool) -> SimStepResult:
+        result = super().step(dt, desired_space_down)
+        self._frame += 1
+        return result
+
+    def _step_sub(self, sub_dt: float, desired_space_down: bool, rising_edge: bool) -> None:
+        t = self.t
+        jumps, attempts, whiffs = self.jumps, self.grapples, self.grapple_whiffs
+        super()._step_sub(sub_dt, desired_space_down, rising_edge)
+        if self._laser_exit_x is not None and not self.done and self.on_ground and self.world_x > self._laser_exit_x:
+            self.landed_past_laser = True
+            self.done = True
+        if self._trace is None:
+            return
+        if self.jumps > jumps and self._trace.first_jump is None:
+            self._trace.first_jump = (self._frame, t)
+        if self.grapples > attempts:
+            self._trace.attempts.append(_HookAttempt(self._frame, t))
+        if not self._trace.attempts or self._trace.attempts[-1].resolution != "uncaught":
+            return
+        attempt = self._trace.attempts[-1]
+        if self.attached_ch is not None:
+            attempt.resolution = "caught"
+            attempt.lamp_id = self.attached_ch.cid
+            attempt.resolved_t_s = self.t
+        elif self.grapple_whiffs > whiffs:
+            attempt.resolution = "whiff"
+            attempt.resolved_t_s = self.t
 
 
 def _open_cliff(ts: TrackedState) -> bool:
@@ -244,8 +321,9 @@ class _RoutePolicy:
         self._route = route
         self._cfg = replace(cfg)
         self._policy = BotPolicy(self._cfg, ref_player_x=_VISION.ref_player_x, rng=rng)
-        if route == "dynamic":
-            self._policy.enable_lamp_planning(_VISION, library, active=True, strategy="release")
+        if route in ("dynamic", "release", "shadow", "active"):
+            strategy = "release" if route in ("dynamic", "release") else "route"
+            self._policy.enable_lamp_planning(_VISION, library, active=route != "shadow", strategy=strategy)
         self._attempts = 0
         self._release_t: float | None = None
         self._prev_t: float | None = None
@@ -258,10 +336,14 @@ class _RoutePolicy:
             trace.frames.append((ts, decision))
         if decision.reason == "grapple_release":
             trace.release_frames.append(frame)
-        if self._route == "dynamic" and (plan := self._policy.last_lamp_plan) is not None:
-            trace.plans.append(_PlanEvent(
-                frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
-            ))
+        if self._route in ("dynamic", "release", "shadow", "active"):
+            if (plan := self._policy.last_lamp_plan) is not None:
+                trace.plans.append(_PlanEvent(
+                    frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
+                ))
+        if isinstance(trace, _HookTrace) and self._route in ("shadow", "active"):
+            if (cliff_plan := self._policy.last_cliff_plan) is not None:
+                trace.cliff_plans[frame] = {**asdict(cliff_plan), "frame": frame, "decision_reason": decision.reason}
 
     def step(self, ts: TrackedState) -> ActionDecision:
         self.reserved_this_frame = False
@@ -319,12 +401,27 @@ def _simulate(
 ) -> RouteResult:
     centers = tuple(_CLIFF_START_X + case.first_lead_px + offset for offset in case.offsets_px)
     cliff_end = centers[-1] + _LANDING_GAP
+    laser_exit_x = None
+    obstacles = () if case.laser is None else (case.laser,)
+    ground_laser = case.ground_laser if isinstance(case, _GroundLaserCase) else None
+    if ground_laser is not None:
+        start = cliff_end + ground_laser.start_after_shore_px
+        tail = start + ground_laser.width_px
+        obstacles += (SimObstacle("laser", start, tail, ground_laser.y1, ground_laser.y2),)
+        centers += tuple(start + offset for offset in ground_laser.lamp_offsets_px)
+        laser_exit_x = tail + ground_laser.tail_clearance_px
+
     noise_seeds = random.Random(seed + 1_000_000)
     frame_rng = random.Random(0)
     timing_rng = random.Random(seed + 3_000_000)
-    world = SimWorld(
+    hook_trace = trace if isinstance(trace, _HookTrace) else None
+    make_world = (
+        SimWorld if hook_trace is None and laser_exit_x is None else
+        partial(_HookStudyWorld, trace=hook_trace, laser_exit_x=laser_exit_x)
+    )
+    world = make_world(
         cliffs=(SimCliff(_CLIFF_START_X, cliff_end),),
-        obstacles=() if case.laser is None else (case.laser,),
+        obstacles=obstacles,
         chandeliers=tuple(
             SimChandelier(index, center - _LAMP_HALF_WIDTH, center + _LAMP_HALF_WIDTH)
             for index, center in enumerate(centers, 1)
@@ -339,13 +436,19 @@ def _simulate(
         noise_cfg=_NOISE,
         noise_rng=frame_rng,
     )
-    cfg = BotConfig(default_vx_px_s=case.speed_px_s)
+    # Only legacy studies seed the tracker and policy with world ground truth.
+    cfg = BotConfig(default_vx_px_s=case.speed_px_s) if hook_trace is None else BotConfig()
     tracker = PerceptionTracker(cfg, _VISION)
     policy_rng = random.Random(seed + 2_000_000)
     policy = (
         _RoutePolicy(route, cfg, policy_rng, library=library)
-        if route == "dynamic" else _RoutePolicy(route, cfg, policy_rng)
+        if route in ("dynamic", "release", "shadow", "active") else _RoutePolicy(route, cfg, policy_rng)
     )
+    if hook_trace is not None:
+        hook_trace.initial_rng_state = hash(policy_rng.getstate())
+        # Retain the normal jitter distributions. A route that uses additional
+        # draws on one frame cannot shift the inputs of later paired frames.
+        policy_seeds = random.Random(seed + 2_000_000)
     first_release = None
     reserve_frames: list[int] = []
     clipped_reserve_frames: list[int] = []
@@ -356,8 +459,12 @@ def _simulate(
     while not (world.done or landed):
         # An airborne frame consumes more draws than a grounded frame. Give
         # each index its own seed so this cannot shift later paired frames.
-        frame_rng.seed(noise_seeds.getrandbits(64))
+        noise_seed = noise_seeds.getrandbits(64)
+        frame_rng.seed(noise_seed)
         tracked = tracker.update(world.t, world.observe())
+        if hook_trace is not None:
+            policy_seed = policy_seeds.getrandbits(64)
+            policy_rng.seed(policy_seed)
         decision = policy.step(tracked)
         if trace is not None:
             policy.record(trace, frame, tracked, decision)
@@ -368,15 +475,25 @@ def _simulate(
         if policy.clipped_reserve_this_frame:
             clipped_reserve_frames.append(frame)
         jitter = timing_rng.uniform(-_NOISE.frame_dt_jitter_frac, _NOISE.frame_dt_jitter_frac)
+        dt = (1.0 + jitter) / case.fps
+        if hook_trace is not None:
+            hook_trace.frame_randomness.append((noise_seed, policy_seed, dt, hash(policy_rng.getstate())))
         attempts_before = world.grapples
-        world.step((1.0 + jitter) / case.fps, decision.desired_space_down)
+        world.step(dt, decision.desired_space_down)
         if world.grapples > attempts_before:
             grapple_frames.append(frame)
         if world.attached_ch is not None:
             caught_lamps[world.grapples] = world.attached_ch.cid
-        landed = world.world_x > cliff_end and world.on_ground
+        landed = (
+            world.world_x > cliff_end and world.on_ground if laser_exit_x is None else world.landed_past_laser
+        )
         frame += 1
 
+    if hook_trace is not None:
+        caught_lamps = {
+            index: attempt.lamp_id for index, attempt in enumerate(hook_trace.attempts, 1)
+            if attempt.lamp_id is not None
+        }
     return RouteResult(
         outcome="landed" if landed else (world.death_cause or "unknown"),
         damage_hits=world.damage_hits,
@@ -575,6 +692,8 @@ def _prefix_comparison(short: _EpisodeTrace, long: _EpisodeTrace) -> dict:
     observed_changes = []
     short_plans = {plan.frame: plan for plan in short.plans}
     long_plans = {plan.frame: plan for plan in long.plans}
+    short_cliff_plans = short.cliff_plans if isinstance(short, _HookTrace) else {}
+    long_cliff_plans = long.cliff_plans if isinstance(long, _HookTrace) else {}
     compared = min(len(short.frames), len(long.frames))
     for frame, ((short_ts, short_action), (long_ts, long_action)) in enumerate(zip(short.frames, long.frames)):
         if first_input is None and short_ts != long_ts:
@@ -585,7 +704,10 @@ def _prefix_comparison(short: _EpisodeTrace, long: _EpisodeTrace) -> dict:
             ]
         if first_decision is None and short_action != long_action:
             first_decision = frame
-        if first_plan is None and short_plans.get(frame) != long_plans.get(frame):
+        if first_plan is None and (
+            short_plans.get(frame) != long_plans.get(frame)
+            or short_cliff_plans.get(frame) != long_cliff_plans.get(frame)
+        ):
             first_plan = frame
     shared = compared if first_input is None else first_input
     return {
