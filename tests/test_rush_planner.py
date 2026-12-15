@@ -424,6 +424,34 @@ def test_touchdown_guard_defers_to_existing_safety_and_aim(monkeypatch, scene: s
     assert active.last_rush_plan is None
 
 
+@pytest.mark.parametrize("estimator", ["touchdown_deadline", "lamp_after_touchdown"])
+def test_touchdown_estimation_failure_preserves_baseline_aim(monkeypatch, estimator: str) -> None:
+    active, baseline = _policy(), _policy()
+    active.enable_rush_planning(active=True)
+    near_touchdown = estimator == "lamp_after_touchdown"
+    for t, feet, vy in ((0.0, 420, 700.0), (0.025, 439, 780.0), (0.05, 461, 870.0)):
+        frame = _tracked(t, _word(733 - _SPEED * t))
+        ts = _descending(frame, feet, vy) if near_touchdown else _airborne(frame)
+        assert active.step(ts) == baseline.step(ts)
+
+    calls = []
+
+    def broken_estimate(*args):
+        calls.append(True)
+        raise RuntimeError("simulated touchdown estimation failure")
+
+    monkeypatch.setattr(RushPlanner, estimator, broken_estimate)
+    if not near_touchdown:
+        monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
+    x = 733 - _SPEED * 0.075
+    frame = _tracked(0.075, _word(x), (_lamp(x),))
+    shot = _descending(frame, 485, 950.0) if near_touchdown else _airborne(frame)
+    action = baseline.step(shot)
+    assert action.reason == "grapple_chandelier" and action.desired_space_down
+    assert active.step(shot) == action
+    assert calls == [True] and active.last_rush_plan is None
+
+
 def test_coin_strategy_uses_baseline_shot_when_band_observation_fails(monkeypatch) -> None:
     monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
     active = _policy()

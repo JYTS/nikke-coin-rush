@@ -475,6 +475,8 @@ class BotPolicy:
                     rush_planner.reset()
                     rush_planner = None
                     rush_phase = None
+                    rush_coin_band = None
+                    rush_touchdown_s = None
             feet_y = ts.eff_feet_y
             prev_rush_air = self._prev_rush_air
             self._prev_rush_air = None
@@ -915,12 +917,18 @@ class BotPolicy:
                             if rush_coin_band == "letters" and not emergency_target:
                                 stayed_with_coins = True
                                 continue
-                            if (
-                                emergency_target and rush_touchdown_s is not None and rush_phase is not None
-                                and rush_planner.lamp_after_touchdown(ts, rush_phase, ch, cfg, rush_touchdown_s, dt)
-                            ):
-                                lamp_after_touchdown = True
-                                continue
+                            if emergency_target and rush_touchdown_s is not None and rush_phase is not None:
+                                try:
+                                    too_late = rush_planner.lamp_after_touchdown(
+                                        ts, rush_phase, ch, cfg, rush_touchdown_s, dt,
+                                    )
+                                except Exception:
+                                    # Keep the existing aim if the optional lamp estimate fails.
+                                    rush_touchdown_s = None
+                                else:
+                                    if too_late:
+                                        lamp_after_touchdown = True
+                                        continue
                             aimed_lamp = ch
                             break
                     if rush_phase is not None and baseline_lamp is not None and aimed_lamp is None:
