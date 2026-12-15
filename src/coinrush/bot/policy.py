@@ -1100,7 +1100,17 @@ class BotPolicy:
                     and (self._last_cliff_plan is None or self._last_cliff_plan.reason != "planner_error")
                 ):
                     try:
-                        if not has_target_ch:
+                        descent = None
+                        if ts.eff_feet_y is not None and (
+                            self._last_cliff_plan is None or self._last_cliff_plan.action == "baseline"
+                        ):
+                            descent = self._falling_relay.recheck_descent(
+                                ts, aimed_lamp, emergency_hi, can_defer=fast_fall_near_cliff,
+                            )
+                        if descent is not None:
+                            self._last_cliff_plan, route_target, relay_wait = descent
+                            route_wait_suggested = relay_wait is not None
+                        elif not has_target_ch:
                             relay = self._falling_relay.rechecked_hook(ts) or self._falling_relay.plan(ts)
                             if relay is not None:
                                 self._last_cliff_plan, route_target = relay
@@ -1116,7 +1126,7 @@ class BotPolicy:
                         self._reset_cliff_route(report_error=True)
 
                 route_wait = self._lamp_planning_active and route_wait_suggested
-                added_hook = self._lamp_planning_active and route_target is not None
+                added_hook = self._lamp_planning_active and route_target is not None and not has_target_ch
                 if added_hook:
                     aimed_lamp, has_target_ch = route_target, True
                 added_laser_hook = False
@@ -1125,7 +1135,7 @@ class BotPolicy:
                     if self._lamp_planning_active and self._reset_laser_handoff():
                         aimed_lamp, has_target_ch = target, True
                         added_laser_hook = added_hook = True
-                if has_target_ch:
+                if has_target_ch or route_wait:
                     worth = (
                         p.is_rush
                         or self._has_laser_in(p, -50.0, 280.0)
@@ -1137,10 +1147,11 @@ class BotPolicy:
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
                     if worth and route_wait:
-                        self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
+                        if has_target_ch:
+                            self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
                         if relay_wait is not None:
                             self._falling_relay.arm_recheck(relay_wait)
-                    if worth and not route_wait:
+                    if worth and has_target_ch and not route_wait:
                         if added_hook:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
                         self._state = "GRAPPLING"

@@ -668,6 +668,8 @@ _CLIFF_REASON_LABELS = {
     "falling_relay_last_window": "确认最后出钩窗口",
     "falling_relay_recheck_drop": "下落测量突变，等一帧复核远灯",
     "falling_relay_rechecked_hook": "复核下一帧后确认出钩",
+    "falling_relay_descent_wait": "连续快速下落，等待远灯进入接触窗口",
+    "falling_relay_descent_hook": "复核当前灯框后确认急坠出钩",
     "falling_relay_uncertain": "裁边灯的出钩证据不足",
 }
 _CLIFF_BLOCK_LABELS = {

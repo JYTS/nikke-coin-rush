@@ -1048,3 +1048,186 @@ def test_terminal_hook_requires_room_for_a_forward_hand_after_input_lag(forecast
     else:
         assert active.last_cliff_plan.reason == "landing_margin_short"
         assert active.last_cliff_plan == shadow.last_cliff_plan
+
+
+
+def _continuous_descent_frame(index, *, height=None, lamps_visible=True):
+    elapsed = (0.000, 0.019, 0.037, 0.056, 0.075, 0.098, 0.117)[index]
+    y = (275, 274, 273, 298.5, 325.5, 341.5, 341.5)[index] if height is None else height
+    vy = (160, 20, -80, 1020, 1340, 830, 190)[index]
+    left = (790, 775, 760, 746, 717, 703, 688)[index]
+    right = min(_RIGHT, left + 146)
+    box = BBox(left, 251, right, 326)
+    lamps = (Chandelier(box, box.cx, box.y2, box.cx - _REF),) if lamps_visible else ()
+    ts = _frame(0, y, vy, -300.0, lamps)
+    floor = round(y - 1)
+    player_box = BBox(_REF - 14, round(2 * (y - 27.5) - floor), _REF + 14, floor)
+    return replace(
+        ts, t=0.790 + elapsed, eff_feet_y=float(floor), vx_px_s=820.0 if index <= 4 else 850.0,
+        perception=replace(ts.perception, player=replace(ts.perception.player, bbox=player_box, feet_y=float(floor))),
+    )
+
+
+@pytest.mark.parametrize("ready_on_first_recheck", [False, True], ids=["two-rechecks", "one-recheck"])
+@pytest.mark.parametrize("uneven_samples", [False, True], ids=["even-drop", "uneven-drop"])
+def test_continuous_descent_rechecks_fresh_lamp_until_the_catch_window(ready_on_first_recheck, uneven_samples):
+    base_rng, shadow_rng = random.Random(13), random.Random(13)
+    base, shadow = _policy(rng=base_rng, jitter=True), _policy(active=False, rng=shadow_rng, jitter=True)
+    active = _policy(active=True, rng=random.Random(13), jitter=True)
+    for policy in (base, shadow, active):
+        _relay_after_high_release(policy)
+        for index in range(4):
+            height = 293 if uneven_samples and index == 3 else None
+            frame = _continuous_descent_frame(index, height=height)
+            assert policy.step(frame) == ActionDecision(False, "AIRBORNE", "hold_none")
+
+    ts = _continuous_descent_frame(4, height=326 if uneven_samples else None)
+    assert base.step(ts) == shadow.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert base_rng.getstate() == shadow_rng.getstate()
+    assert active.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.last_cliff_plan == replace(shadow.last_cliff_plan, applied=True)
+    assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+    assert active.last_cliff_plan.window_start_s > 0.025
+
+    if ready_on_first_recheck:
+        decision = active.step(_continuous_descent_frame(5, height=354))
+    else:
+        fresh_pose = replace(_continuous_descent_frame(5), vy_px_s=190.0)
+        assert active.step(fresh_pose) == ActionDecision(False, "AIRBORNE", "hold_none")
+        assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+        assert not active.last_cliff_plan.applied
+        decision = active.step(_continuous_descent_frame(6))
+        assert active.last_cliff_plan.applied
+    assert decision == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan.reason == "falling_relay_descent_hook"
+
+
+def _with_relay_lamp(ts, box):
+    lamps = (Chandelier(box, box.cx, box.y2, box.cx - _REF),)
+    return replace(ts, perception=replace(ts.perception, chandeliers=lamps), valid_chandeliers=lamps)
+
+
+@pytest.mark.parametrize("scene", ["isolated_fast_drop", "cumulative_drift", "lamp_width_changed", "visible_bank"])
+def test_continuous_descent_requires_consecutive_poses_and_a_measured_lamp(scene):
+    base, active = _policy(), _policy(active=True)
+    for policy in (base, active):
+        _relay_after_high_release(policy)
+    for index in range(5):
+        height = 282.5 if scene == "isolated_fast_drop" and index == 3 else None
+        ts = _continuous_descent_frame(index, height=height)
+        box = ts.valid_chandeliers[0].bbox
+        if scene == "cumulative_drift" and index in (0, 1):
+            ts = _with_relay_lamp(ts, replace(box, x1=box.x1 + (14 if index == 0 else 7)))
+        elif scene == "lamp_width_changed" and index == 3:
+            ts = _with_relay_lamp(ts, replace(box, x2=box.x2 - 9))
+        elif scene == "visible_bank" and index == 4:
+            cliff = CliffSegment(_REF - 65, _RIGHT - 25)
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(cliff,)))
+        actual, ordinary = active.step(ts), base.step(ts)
+        assert actual == ordinary
+    assert actual.desired_space_down
+    assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "falling_relay_descent_wait"
+
+
+@pytest.mark.parametrize("loss", ["lamp", "late_frame", "laser", "bank", "shield", "rush", "pause"])
+def test_continuous_descent_releases_pending_window_when_the_scene_changes(loss):
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index in range(6):
+        assert not active.step(_continuous_descent_frame(index)).desired_space_down
+    assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+
+    ts = _continuous_descent_frame(6, lamps_visible=loss != "lamp")
+    if loss == "late_frame":
+        ts = replace(ts, t=ts.t + 0.018)
+    elif loss == "laser":
+        laser = Obstacle("laser", BBox(_REF - 20, 530, _REF + 175, 552), -20.0)
+        ts = replace(ts, perception=replace(ts.perception, obstacles=(laser,)))
+    elif loss == "bank":
+        cliff = CliffSegment(_REF - 65, _RIGHT - 25)
+        ts = replace(ts, perception=replace(ts.perception, cliffs=(cliff,)))
+    elif loss == "shield":
+        ts = replace(ts, perception=replace(ts.perception, player=replace(ts.perception.player, shielded=True)))
+    elif loss == "rush":
+        ts = replace(ts, perception=replace(ts.perception, is_rush=True))
+    elif loss == "pause":
+        ts = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
+
+    active.step(ts)
+    plan = active.last_cliff_plan
+    assert plan is None or not plan.reason.startswith("falling_relay_descent_")
+    assert active._falling_relay._recheck is None
+
+
+def test_continuous_descent_yields_to_a_rescue_hook_on_the_next_frame():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index in range(5):
+        assert not active.step(_continuous_descent_frame(index)).desired_space_down
+    assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+
+    ts = _continuous_descent_frame(5, height=390)
+    box = BBox(679, 251, 825, 326)
+    rescue = replace(_with_relay_lamp(ts, box), vy_px_s=1120.0)
+    assert active.step(rescue) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    plan = active.last_cliff_plan
+    assert plan is None or not plan.reason.startswith("falling_relay_descent_")
+
+
+
+def test_continuous_descent_expires_without_a_verified_contact_on_the_second_recheck():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index in range(6):
+        assert not active.step(_continuous_descent_frame(index)).desired_space_down
+    assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+
+    ts = _continuous_descent_frame(6, height=339.5)
+    ts = _with_relay_lamp(ts, BBox(701, 251, 847, 326))
+    assert active.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.last_cliff_plan is None or not active.last_cliff_plan.reason.startswith("falling_relay_descent_")
+    assert active._falling_relay._recheck is None
+
+
+
+def test_continuous_descent_rechecks_small_center_correction_across_both_measurements():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index in range(5):
+        assert not active.step(_continuous_descent_frame(index)).desired_space_down
+    fresh_pose = replace(_continuous_descent_frame(5, height=343.5), vy_px_s=190.0)
+    assert not active.step(fresh_pose).desired_space_down
+
+    ts = _continuous_descent_frame(6, height=340.5)
+    ts = _with_relay_lamp(ts, BBox(686, 251, 832, 326))
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan.reason == "falling_relay_descent_hook"
+
+
+
+def test_continuous_descent_preserves_the_ordinary_hook_when_a_fit_supports_the_steep_angle():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index in range(5):
+        assert not active.step(_continuous_descent_frame(index)).desired_space_down
+    assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+
+    ts = _continuous_descent_frame(5, height=343.5)
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
+
+
+def test_continuous_descent_recheck_rejects_two_frames_without_net_drop():
+    active = _policy(active=True)
+    _relay_after_high_release(active)
+    for index, left in enumerate((794, 779, 764, 750, 721, 709, 679)):
+        ts = _continuous_descent_frame(index, height=325.5 if index >= 5 else None)
+        ts = _with_relay_lamp(ts, BBox(left, 227, min(_RIGHT, left + 146), 302))
+        if index >= 5:
+            ts = replace(ts, vy_px_s=290.0 if index == 5 else 64.0)
+        decision = active.step(ts)
+        if index in (4, 5):
+            assert active.last_cliff_plan.reason == "falling_relay_descent_wait"
+        assert not decision.desired_space_down
+
+    assert active._falling_relay._recheck is None
