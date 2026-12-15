@@ -8,11 +8,10 @@ from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Full, Queue
 from threading import Event, Lock, Thread
 import time
-
-import numpy as np
+from typing import TypeVar
 
 from coinrush.bot.auto_start import COUNTDOWN_MAX_GAP_S, update_countdown_evidence
 from coinrush.config import AppConfig
@@ -21,6 +20,7 @@ from coinrush.vision.types import FramePerception, GameState
 from coinrush.window import GuardedTargetError, Rect, WindowInfo
 
 PREPARE_SECONDS = range(15, 301)
+_Result = TypeVar("_Result")
 
 
 def guarded_config_sha256(cfg: AppConfig) -> str:
@@ -359,71 +359,73 @@ class GuardedRestartMouse:
         return sent
 
 
-class GuardedCapture:
-    """Give the strict caller a bounded wait while keeping MSS on its owning thread."""
+class GuardedWorkStopped(RuntimeError):
+    """The current strict task expired or lost permission to continue."""
+
+
+class GuardedWork:
+    """Run capture, inference and policy on one worker with a bounded wait."""
 
     _TIMEOUT_S = 0.25
     _POLL_S = 0.01
 
     def __init__(
-        self, grab: Callable[[Rect, int, int, int, int], np.ndarray | None],
-        close_source: Callable[[], None], stop_requested: Callable[[], bool],
+        self, close_source: Callable[[], None], stop_requested: Callable[[], bool],
         abort: Callable[[str], None],
     ) -> None:
-        self._grab = grab
         self._close_source = close_source
         self._stop_requested = stop_requested
         self._abort = abort
         self._closed = Event()
-        self._requests: Queue[tuple[Rect, int, int, int, int] | None] = Queue(maxsize=1)
-        self._results: Queue[np.ndarray | Exception | None] = Queue(maxsize=1)
-        self._worker = Thread(target=self._capture_loop, name="coinrush-guarded-capture", daemon=True)
+        self._requests: Queue[Callable[[], None] | None] = Queue(maxsize=1)
+        self._worker = Thread(target=self._work_loop, name="coinrush-guarded-work", daemon=True)
         self._worker.start()
 
-    def _capture_loop(self) -> None:
+    def _work_loop(self) -> None:
         try:
             while not self._closed.is_set():
                 request = self._requests.get()
                 if request is None or self._closed.is_set():
                     break
-                try:
-                    result = self._grab(*request)
-                except Exception as exc:
-                    self._results.put_nowait(exc)
-                    break
-                if not self._closed.is_set():
-                    self._results.put_nowait(result)
+                request()
         finally:
             self._close_source()
 
-    def grab_playfield_canvas(
-        self, client_rect: Rect, x1: int, x2: int, out_w: int = 1280, out_h: int = 720,
-    ) -> np.ndarray | None:
+    def call(self, operation: Callable[[], _Result], description: str) -> _Result:
         if self._closed.is_set() or self._stop_requested():
-            return None
+            raise GuardedWorkStopped
+
+        finished = Event()
+        results: list[_Result] = []
+        errors: list[BaseException] = []
+
+        def run_operation() -> None:
+            try:
+                results.append(operation())
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
 
         deadline = time.monotonic() + self._TIMEOUT_S
-        self._requests.put_nowait((client_rect, x1, x2, out_w, out_h))
+        self._requests.put_nowait(run_operation)
         while not self._stop_requested():
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                self._abort("游戏画面采集超时")
+                self._abort(f"{description}超时")
                 break
-            try:
-                result = self._results.get(timeout=min(self._POLL_S, remaining))
-            except Empty:
+            if not finished.wait(min(self._POLL_S, remaining)):
                 continue
             if time.monotonic() >= deadline:
-                self._abort("游戏画面采集超时")
+                self._abort(f"{description}超时")
                 break
             if self._stop_requested():
                 break
-            if isinstance(result, Exception):
-                self._abort("游戏画面采集失败")
-                raise result
-            return result
+            if errors:
+                raise errors[0]
+            return results[0]
         self._request_close()
-        return None
+        raise GuardedWorkStopped
 
     def _request_close(self) -> None:
         self._closed.set()
@@ -432,8 +434,7 @@ class GuardedCapture:
         except Full:
             pass
 
-    def close_thread(self) -> None:
+    def close(self) -> None:
         self._request_close()
-        # A native capture that never returns cannot be joined. The daemon owns
-        # only capture resources and any eventual result is discarded.
+        # A blocked native call may outlive the runner. The worker owns no input paths.
         self._worker.join(timeout=0.05)

@@ -399,13 +399,21 @@ class GuardedWindowProbe:
         hwnd = self._user32.WindowFromPoint(wintypes.POINT(x, y))
         return bool(hwnd and self._user32.GetAncestor(hwnd, self._GA_ROOT) == self._target.hwnd)
 
-    def cursor_at_click_point(self, x: int, y: int) -> bool:
+    def _cursor_near_click_point(self, x: int, y: int) -> wintypes.POINT | None:
         point = wintypes.POINT()
-        return bool(
+        if (
             self._user32.GetCursorPos(ctypes.byref(point))
             and abs(point.x - x) <= 2 and abs(point.y - y) <= 2
-            and self.owns_click_point(point.x, point.y)
-        )
+        ):
+            return point
+        return None
+
+    def cursor_at_click_point(self, x: int, y: int) -> bool:
+        point = self._cursor_near_click_point(x, y)
+        return point is not None and self.owns_click_point(point.x, point.y)
+
+    def cursor_position_matches(self, x: int, y: int) -> bool:
+        return self._cursor_near_click_point(x, y) is not None
 
 
 def is_user_admin() -> bool:

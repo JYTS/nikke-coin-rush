@@ -505,7 +505,10 @@ def test_guarded_releases_while_runner_is_blocked(run_batch, blocked_stage, faul
     assert not saved
 
 
-def test_guarded_capture_timeout_returns_without_waiting_for_capture(run_batch, capsys):
+@pytest.mark.parametrize(("stage", "reason"), [
+    ("capture", "游戏画面采集超时"), ("inference", "游戏画面识别超时"), ("policy", "策略决策超时"),
+])
+def test_guarded_timeout_returns_without_waiting_for_stalled_call(run_batch, capsys, stage, reason):
     allow_capture_return = Event()
     blocked_at = []
     slot = 5
@@ -525,14 +528,14 @@ def test_guarded_capture_timeout_returns_without_waiting_for_capture(run_batch, 
 
     game, mouse, _, saved = run_batch(
         [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
-        guarded_seconds=15, expected_code=1, before_work=block_capture, blocked_stage="capture",
+        guarded_seconds=15, expected_code=1, before_work=block_capture, blocked_stage=stage,
         after_run=check_return,
     )
     assert game.key_frames == [(4, False), (5, True)]
     assert game.capture_threads == {game.closing_thread}
     assert len(mouse.moves) == 1
     assert not saved
-    assert "游戏画面采集超时" in capsys.readouterr().out
+    assert reason in capsys.readouterr().out
 
 
 def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):

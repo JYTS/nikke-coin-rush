@@ -531,6 +531,7 @@ def run_live(
         humanizer=Humanizer(cfg.humanizer),
         mouse_backend=mouse,
         authorize_press=authorize_press,
+        confirm_cursor=guarded_probe.cursor_position_matches if guarded_probe is not None else None,
     )
     detector = VisionDetector(cfg.vision)
     tracker = PerceptionTracker(bot_cfg, cfg.vision)

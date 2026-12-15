@@ -304,6 +304,33 @@ def test_slow_post_move_authorization_does_not_hold_release_lock() -> None:
     assert mouse.buttons == []
 
 
+def test_final_cursor_check_catches_movement_during_window_check() -> None:
+    mouse = FakeMouseBackend()
+    cursor = [(715, 633)]
+    authorized = Event()
+
+    def authorize(point):
+        if cursor[0] == point:
+            authorized.set()
+            return True
+        return False
+
+    def check_window():
+        if authorized.is_set():
+            cursor[0] = (730, 635)
+        return True
+
+    ctrl = KeyController(
+        FakeKeyBackend(), check_window, Humanizer(HumanizerConfig(enabled=False)),
+        register_atexit=False, mouse_backend=mouse, authorize_press=authorize,
+        confirm_cursor=lambda x, y: cursor[0] == (x, y),
+    )
+    assert not ctrl.click_screen(715, 633)
+    assert authorized.is_set()
+    assert mouse.moves == [(715, 633)]
+    assert mouse.buttons == []
+
+
 def test_click_screen_foreground_short_circuit_and_unconditional_release() -> None:
     fg = [False]
     mb = FakeMouseBackend()

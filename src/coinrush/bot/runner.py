@@ -34,7 +34,7 @@ from coinrush.bot.flight_log import (
     save_run_observation,
     save_settlement_image,
 )
-from coinrush.bot.guarded_run import GuardedCapture, GuardedSingleRun
+from coinrush.bot.guarded_run import GuardedSingleRun, GuardedWork, GuardedWorkStopped
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
@@ -63,7 +63,7 @@ from coinrush.vision.settlement import (
     is_restart_button_at,
     read_settlement,
 )
-from coinrush.vision.types import GameState
+from coinrush.vision.types import FramePerception, GameState
 from coinrush.window import Rect, WindowInfo
 
 logger = logging.getLogger(__name__)
@@ -158,22 +158,30 @@ class BotRunner:
         x, y = rect.left + int(round(cx)), rect.top + int(round(cy))
         return self._ctrl.click_screen(x, y, hold_s=0.055)
 
-    def _confirm_guarded_click(
-        self, capture: PlayfieldCaptureSource, window: WindowInfo, guarded: GuardedSingleRun,
-    ) -> bool:
+    def _grab_frame(self, rect: Rect, work: GuardedWork | None) -> np.ndarray | None:
         vcfg = self._cfg.vision
-        canvas = capture.grab_playfield_canvas(
-            window.client_rect_screen, vcfg.playfield_x1, vcfg.playfield_x2,
-            self._cfg.capture.out_w, self._cfg.capture.out_h,
-        )
+        args = (rect, vcfg.playfield_x1, vcfg.playfield_x2, self._cfg.capture.out_w, self._cfg.capture.out_h)
+        if work is None:
+            return self._capture.grab_playfield_canvas(*args)
+        return work.call(partial(self._capture.grab_playfield_canvas, *args), "游戏画面采集")
+
+    def _analyze_frame(self, canvas: np.ndarray, work: GuardedWork | None) -> FramePerception:
+        if work is None:
+            return self._detector.analyze(canvas)
+        return work.call(partial(self._detector.analyze, canvas), "游戏画面识别")
+
+    def _confirm_guarded_click(
+        self, window: WindowInfo, guarded: GuardedSingleRun, work: GuardedWork | None,
+    ) -> bool:
+        canvas = self._grab_frame(window.client_rect_screen, work)
         t = time.perf_counter()
         if canvas is None:
             guarded.abort("点击前无法重新捕获结算画面")
             return False
-        perc = self._detector.analyze(canvas)
+        perc = self._analyze_frame(canvas, work)
         ready = (
             perc.state == GameState.SETTLEMENT and not perc.is_transition
-            and is_settlement_ready(canvas, vcfg) and is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
+            and is_settlement_ready(canvas, self._cfg.vision) and is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
         )
         return (
             guarded.window(time.perf_counter(), window.client_rect_screen) is not None
@@ -579,10 +587,10 @@ class BotRunner:
         run = _new_run()
         end_reason = "stopped"
         monitor = nullcontext()
-        capture = self._capture
+        work = None
         if guarded is not None and self._guarded_focus_ok is not None:
-            capture = GuardedCapture(
-                self._capture.grab_playfield_canvas, self._capture.close_thread,
+            work = GuardedWork(
+                self._capture.close_thread,
                 lambda: self._hk.stop_event.is_set() or guarded.stop_reason(time.perf_counter()) is not None,
                 guarded.abort,
             )
@@ -666,13 +674,7 @@ class BotRunner:
                         continue
 
                     g0 = time.perf_counter()
-                    canvas = capture.grab_playfield_canvas(
-                        cached_win.client_rect_screen,
-                        vcfg.playfield_x1,
-                        vcfg.playfield_x2,
-                        self._cfg.capture.out_w,
-                        self._cfg.capture.out_h,
-                    )
+                    canvas = self._grab_frame(cached_win.client_rect_screen, work)
                     grab_ms = (time.perf_counter() - g0) * 1000.0
                     if canvas is None:
                         settlement_ready_t = None
@@ -687,7 +689,7 @@ class BotRunner:
                         continue
 
                     now_t = time.perf_counter()
-                    perc = self._detector.analyze(canvas)
+                    perc = self._analyze_frame(canvas, work)
                     raw_player = perc.player
                     if self._hk.stop_event.is_set():
                         self._ctrl.release_all()
@@ -797,7 +799,7 @@ class BotRunner:
                                     cached_win = None
                                     self._active_hwnd_box[0] = 0
                                 else:
-                                    if guarded is not None and not self._confirm_guarded_click(capture, fresh_win, guarded):
+                                    if guarded is not None and not self._confirm_guarded_click(fresh_win, guarded, work):
                                         break
                                     click_t = time.perf_counter()
                                     if (
@@ -865,7 +867,9 @@ class BotRunner:
                     horizon_failed = False
                     planning_scope = "both"
                     try:
-                        dec: ActionDecision = self._policy.step(ts)
+                        dec: ActionDecision = (
+                            self._policy.step(ts) if work is None else work.call(partial(self._policy.step, ts), "策略决策")
+                        )
                         planning_scope = "lamp"
                         if planning_status == "ready":
                             horizon_failed = getattr(self._policy, "lamp_horizon_failed", False)
@@ -874,6 +878,8 @@ class BotRunner:
                         planning_scope = "rush"
                         if rush_status == "ready" and last_frame_playing and perc.is_rush:
                             rush_plan = self._policy.last_rush_plan
+                    except GuardedWorkStopped:
+                        raise
                     except Exception:
                         if planning_status != "ready" and rush_status != "ready":
                             raise
@@ -1124,6 +1130,8 @@ class BotRunner:
                     remain = period - elapsed
                     if remain > 0.0:
                         self._hk.stop_event.wait(remain)
+        except GuardedWorkStopped:
+            pass
         except KeyboardInterrupt:
             self._report("\n[中断] 收到 Ctrl+C，正在释放所有按键...")
             return 130
@@ -1142,7 +1150,10 @@ class BotRunner:
                     lamps.interrupt(end_reason)
                 _submit_unsettled_observation("stopped")
             executor.shutdown(wait=True)
-            capture.close_thread()
+            if work is None:
+                self._capture.close_thread()
+            else:
+                work.close()
             if self._debug_window:
                 cv2.destroyAllWindows()
 

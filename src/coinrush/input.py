@@ -190,6 +190,7 @@ class KeyController:
         mouse_backend: MouseBackend | None = None,
         *,
         authorize_press: Callable[[tuple[int, int] | None], bool] | None = None,
+        confirm_cursor: Callable[[int, int], bool] | None = None,
     ) -> None:
         self._backend = backend
         self._is_foreground = is_foreground
@@ -197,6 +198,7 @@ class KeyController:
         self._sleep = sleep_fn
         self._mouse_backend = mouse_backend
         self._authorize_press = authorize_press
+        self._confirm_cursor = confirm_cursor
         self._lock = threading.Lock()
         self._pressed: set[str] = set()
         self._mouse_left_down = False
@@ -278,6 +280,8 @@ class KeyController:
                 if not self._is_foreground():
                     return False
                 if authorize is None and not mouse.move(*point):
+                    return False
+                if self._confirm_cursor is not None and not self._confirm_cursor(*point):
                     return False
                 was_pressed = self._mouse_left_down
                 pending_release = True
