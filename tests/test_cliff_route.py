@@ -311,6 +311,25 @@ def test_confirmed_entry_bridges_two_missing_forecasts_on_the_same_ground(foreca
     assert active.last_cliff_plan.observed_lamps == 0
 
 
+@pytest.mark.parametrize("dt,edge,top", [(0.040, 263.0, 269), (0.034, 283.0, 266)])
+def test_ground_route_keeps_a_wide_first_window_at_slow_frame_rates(forecast, dt, edge, top):
+    vx, first = 760.0, 85.0
+    forecast(lambda ts: _Forecast(
+        speed_px_s=vx, edge_px=ts.perception.next_cliff_dist_px, open_cliff=False,
+        first_px=first, support=3, spacing_px=(408.0, 432.0), visible=ts.valid_chandeliers,
+        observed_lamps=len(ts.valid_chandeliers), upcoming_px=(ts.perception.next_cliff_dist_px + first + 420.0,),
+    ))
+    cfg = BotConfig(default_vx_px_s=vx)
+    base, active = (BotPolicy(cfg, rng=random.Random(50)) for _ in range(2))
+    active.enable_lamp_planning(_VISION, active=True)
+    feet = _VISION.floor_surface_y
+    initial = replace(_frame(0, feet, 0.0, edge + vx * dt, (), grounded=True), vx_px_s=vx)
+    current = replace(_frame(1, feet, 0.0, edge, (_lamp(edge + first, top),), grounded=True), t=dt, vx_px_s=vx)
+    assert base.step(initial) == active.step(initial)
+    assert base.step(current) == active.step(current) == ActionDecision(True, "JUMP_TAP", "jump_for_chandelier")
+    assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
+
+
 def test_selected_entry_survives_one_narrow_estimate_without_moving_the_launch(forecast, monkeypatch):
     forecast(_entry_prediction)
     active = _policy(active=True, ground=True)
