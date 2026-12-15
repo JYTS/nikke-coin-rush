@@ -1121,6 +1121,10 @@ def build_parser() -> argparse.ArgumentParser:
     lr_p.add_argument("--lamp-library", type=Path, help="仅为 --planner-study 的动态策略加载指定的历史样本库")
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
+    rr_p = sub.add_parser("rush-routes", help="在固定合成 RUSH 段配对比较三种策略模式")
+    rr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
+    rr_p.add_argument("--json", action="store_true", help="输出可复现的配对结果和操作摘要")
+
     st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
     st_p.add_argument("--trials", type=int, default=24, help="候选参数采样数量（默认 24）")
     st_p.add_argument("--train-episodes", type=int, default=12, help="训练局数（默认 12）")
@@ -1141,6 +1145,15 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     )
     if dpi_status is not None:
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
+
+    if args.command == "rush-routes":
+        from coinrush.sim.rush_routes import RushPlannerUnavailableError, show_rush_routes
+
+        try:
+            return show_rush_routes(args.seed, args.json)
+        except RushPlannerUnavailableError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "lamp-routes":
         from coinrush.sim.lamp_routes import HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, show_comparison, show_planner_study
