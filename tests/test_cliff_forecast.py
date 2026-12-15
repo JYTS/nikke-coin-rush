@@ -1047,3 +1047,36 @@ def test_distinct_left_clipped_gap_cannot_contradict_a_bank_already_offscreen():
     new_view = timeline.update(ts, 12, 1 / 60)
     assert new_view is not None and new_view.start == ts.t
     assert timeline.verified_bank(0.0, 700 - 540) == 880 - 540
+
+
+
+@pytest.mark.parametrize(("step", "edge", "near_edge", "hole_frame", "handoff", "hole_end"), [
+    (24, 720, 1040, 13, 15, 396),
+    (24, 720, 1040, 13, 15, 408),
+    (12, 708, 1028, 25, 29, 396),
+])
+def test_left_clipped_hole_before_old_cliff_preserves_bank_for_handoff(
+    step, edge, near_edge, hole_frame, handoff, hole_end,
+):
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(handoff + 7):
+        dx = step * i
+        ts = frame(dx / 720, travel=dx, edge=edge, end=edge + 84, other_gaps=((near_edge, 2250),),
+                   lamps=(edge + 80, near_edge + 95), vx=720)
+        if i == hole_frame:
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=(CliffSegment(LEFT, hole_end), *ts.perception.cliffs)))
+        elif step == 12 and hole_frame < i < handoff:
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=tuple(g for g in ts.perception.cliffs if g.x1 == near_edge - dx)))
+        observer.observe(ts, "old_press" if i == 4 else "new_press", i in (4, handoff))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["presses"] == [{"ms": round(4 * step / 720 * 1000, 2), "reason": "old_press"}]
+    assert later["presses"] == [{"ms": 0.0, "reason": "new_press"}]
+    assert later["feature"]["first_px"] == 95
+    assert result is not None and result.spacing_px == (725, 725)

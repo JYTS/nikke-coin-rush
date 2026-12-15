@@ -200,12 +200,13 @@ class _CliffTimeline:
             self._bank_evidence = None
             return
 
-        edge = evidence.edge - self._travel
-        bank_x = evidence.bank_x - self._travel
-        # An observation beginning beyond the old bank does not overlap the
-        # old gap, even if both entrances would be clipped at the left edge.
+        # Ignore floating-point travel noise when two endpoints just touch.
+        edge = round(evidence.edge - self._travel, 9)
+        bank_x = round(evidence.bank_x - self._travel, 9)
+        # A nearby clipped contour can refute the bank only if it overlaps
+        # the projected old gap with positive width.
         for gap in ts.perception.cliffs:
-            if gap.x1 >= bank_x or not _matches_cliff_edge(gap, edge, self._left):
+            if gap.x2 <= edge or gap.x1 >= bank_x or not _matches_cliff_edge(gap, edge, self._left):
                 continue
             if (gap.x2 >= self._right or abs(bank_x - gap.x2) > _BANK_POSITION_TOLERANCE
                     or not self._bank_floor_agrees(gap, ts)):
