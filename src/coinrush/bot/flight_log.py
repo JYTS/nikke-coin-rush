@@ -423,6 +423,8 @@ def save_run_artifacts(
         "events": [],
     }
 
+    if not save_csv and (settlement_dir is not None or (save_clip and "frame_timing" in run_stats)):
+        meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
     if save_clip and run_dir is None:
         run_dir = _create_unique_run_dir(out_root / "runs")
 
@@ -463,8 +465,6 @@ def save_run_artifacts(
         meta["events"] = event_summaries
 
     if run_dir is not None:
-        if not save_csv and ("frame_timing" in run_stats or settlement_dir is not None):
-            meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
         _write_meta(run_dir / "meta.json", meta)
 
     if save_csv:

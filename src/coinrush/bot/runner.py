@@ -34,7 +34,7 @@ from coinrush.bot.flight_log import (
     save_run_observation,
     save_settlement_image,
 )
-from coinrush.bot.guarded_run import GuardedSingleRun
+from coinrush.bot.guarded_run import GuardedCapture, GuardedSingleRun
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
@@ -158,9 +158,11 @@ class BotRunner:
         x, y = rect.left + int(round(cx)), rect.top + int(round(cy))
         return self._ctrl.click_screen(x, y, hold_s=0.055)
 
-    def _confirm_guarded_click(self, window: WindowInfo, guarded: GuardedSingleRun) -> bool:
+    def _confirm_guarded_click(
+        self, capture: PlayfieldCaptureSource, window: WindowInfo, guarded: GuardedSingleRun,
+    ) -> bool:
         vcfg = self._cfg.vision
-        canvas = self._capture.grab_playfield_canvas(
+        canvas = capture.grab_playfield_canvas(
             window.client_rect_screen, vcfg.playfield_x1, vcfg.playfield_x2,
             self._cfg.capture.out_w, self._cfg.capture.out_h,
         )
@@ -577,7 +579,13 @@ class BotRunner:
         run = _new_run()
         end_reason = "stopped"
         monitor = nullcontext()
+        capture = self._capture
         if guarded is not None and self._guarded_focus_ok is not None:
+            capture = GuardedCapture(
+                self._capture.grab_playfield_canvas, self._capture.close_thread,
+                lambda: self._hk.stop_event.is_set() or guarded.stop_reason(time.perf_counter()) is not None,
+                guarded.abort,
+            )
             monitor = guarded.watch_input(
                 time.perf_counter,
                 lambda: not self._hk.stop_event.is_set() and self._hk.is_active and self._hk.pause_count == 0,
@@ -658,7 +666,7 @@ class BotRunner:
                         continue
 
                     g0 = time.perf_counter()
-                    canvas = self._capture.grab_playfield_canvas(
+                    canvas = capture.grab_playfield_canvas(
                         cached_win.client_rect_screen,
                         vcfg.playfield_x1,
                         vcfg.playfield_x2,
@@ -671,7 +679,7 @@ class BotRunner:
                         if guarded is not None:
                             guarded.interrupt(time.perf_counter(), "无法捕获游戏画面")
                             self._ctrl.release_all()
-                            if guarded.armed:
+                            if guarded.stop_reason(time.perf_counter()) is not None:
                                 break
                         else:
                             _interrupt_observation("capture_failed")
@@ -789,7 +797,7 @@ class BotRunner:
                                     cached_win = None
                                     self._active_hwnd_box[0] = 0
                                 else:
-                                    if guarded is not None and not self._confirm_guarded_click(fresh_win, guarded):
+                                    if guarded is not None and not self._confirm_guarded_click(capture, fresh_win, guarded):
                                         break
                                     click_t = time.perf_counter()
                                     if (
@@ -1134,7 +1142,7 @@ class BotRunner:
                     lamps.interrupt(end_reason)
                 _submit_unsettled_observation("stopped")
             executor.shutdown(wait=True)
-            self._capture.close_thread()
+            capture.close_thread()
             if self._debug_window:
                 cv2.destroyAllWindows()
 

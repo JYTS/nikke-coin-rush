@@ -8,7 +8,11 @@ from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
+from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
+import time
+
+import numpy as np
 
 from coinrush.bot.auto_start import COUNTDOWN_MAX_GAP_S, update_countdown_evidence
 from coinrush.config import AppConfig
@@ -92,6 +96,10 @@ class GuardedSingleRun:
         return self._armed_rect is not None
 
     @property
+    def armed_rect(self) -> Rect | None:
+        return self._armed_rect
+
+    @property
     def in_rush_transition(self) -> bool:
         return self._rush_transition_at is not None
 
@@ -160,6 +168,27 @@ class GuardedSingleRun:
 
     def can_send_input(self, t: float) -> bool:
         return self.input_fresh(t) and self.window(t) is not None
+
+    def authorize_press(
+        self, point: tuple[int, int] | None, *, clock: Callable[[], float],
+        cursor_at_point: Callable[[int, int], bool],
+    ) -> bool:
+        if not self.input_fresh(clock()):
+            self.abort("输入租约已失效")
+            return False
+        window = self.window(clock())
+        if window is None:
+            return False
+        if point is not None:
+            x, y = point
+            rect = window.client_rect_screen
+            if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom and cursor_at_point(x, y)):
+                self.abort("按下鼠标前点击位置已变化")
+                return False
+        if not self.input_fresh(clock()):
+            self.abort("输入前复核已超时或运行已停止")
+            return False
+        return True
 
     @contextmanager
     def watch_input(
@@ -308,37 +337,103 @@ class GuardedSingleRun:
 
 
 class GuardedRestartMouse:
-    """Recheck the guarded target and actual cursor immediately before button-down."""
+    """Keep mouse movement on the target and latch release failures."""
 
     def __init__(
         self,
         mouse: MouseBackend,
-        can_send_input: Callable[[], bool],
         owns_point: Callable[[int, int], bool],
-        cursor_at_point: Callable[[int, int], bool],
         abort: Callable[[str], None],
     ) -> None:
         self._mouse = mouse
-        self._can_send_input = can_send_input
         self._owns_point = owns_point
-        self._cursor_at_point = cursor_at_point
         self._abort = abort
-        self._point: tuple[int, int] | None = None
 
     def move(self, x: int, y: int) -> bool:
-        self._point = None
-        if self._owns_point(x, y) and self._mouse.move(x, y):
-            self._point = (x, y)
-            return True
-        return False
+        return self._owns_point(x, y) and self._mouse.move(x, y)
 
     def left_button(self, up: bool) -> bool:
-        if up:
-            released = self._mouse.left_button(up=True)
-            if not released:
-                self._abort("鼠标按键释放失败")
-            return released
-        return (
-            self._point is not None and self._cursor_at_point(*self._point) and self._can_send_input()
-            and self._mouse.left_button(up=False)
-        )
+        sent = self._mouse.left_button(up=up)
+        if up and not sent:
+            self._abort("鼠标按键释放失败")
+        return sent
+
+
+class GuardedCapture:
+    """Give the strict caller a bounded wait while keeping MSS on its owning thread."""
+
+    _TIMEOUT_S = 0.25
+    _POLL_S = 0.01
+
+    def __init__(
+        self, grab: Callable[[Rect, int, int, int, int], np.ndarray | None],
+        close_source: Callable[[], None], stop_requested: Callable[[], bool],
+        abort: Callable[[str], None],
+    ) -> None:
+        self._grab = grab
+        self._close_source = close_source
+        self._stop_requested = stop_requested
+        self._abort = abort
+        self._closed = Event()
+        self._requests: Queue[tuple[Rect, int, int, int, int] | None] = Queue(maxsize=1)
+        self._results: Queue[np.ndarray | Exception | None] = Queue(maxsize=1)
+        self._worker = Thread(target=self._capture_loop, name="coinrush-guarded-capture", daemon=True)
+        self._worker.start()
+
+    def _capture_loop(self) -> None:
+        try:
+            while not self._closed.is_set():
+                request = self._requests.get()
+                if request is None or self._closed.is_set():
+                    break
+                try:
+                    result = self._grab(*request)
+                except Exception as exc:
+                    self._results.put_nowait(exc)
+                    break
+                if not self._closed.is_set():
+                    self._results.put_nowait(result)
+        finally:
+            self._close_source()
+
+    def grab_playfield_canvas(
+        self, client_rect: Rect, x1: int, x2: int, out_w: int = 1280, out_h: int = 720,
+    ) -> np.ndarray | None:
+        if self._closed.is_set() or self._stop_requested():
+            return None
+
+        deadline = time.monotonic() + self._TIMEOUT_S
+        self._requests.put_nowait((client_rect, x1, x2, out_w, out_h))
+        while not self._stop_requested():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self._abort("游戏画面采集超时")
+                break
+            try:
+                result = self._results.get(timeout=min(self._POLL_S, remaining))
+            except Empty:
+                continue
+            if time.monotonic() >= deadline:
+                self._abort("游戏画面采集超时")
+                break
+            if self._stop_requested():
+                break
+            if isinstance(result, Exception):
+                self._abort("游戏画面采集失败")
+                raise result
+            return result
+        self._request_close()
+        return None
+
+    def _request_close(self) -> None:
+        self._closed.set()
+        try:
+            self._requests.put_nowait(None)
+        except Full:
+            pass
+
+    def close_thread(self) -> None:
+        self._request_close()
+        # A native capture that never returns cannot be joined. The daemon owns
+        # only capture resources and any eventual result is discarded.
+        self._worker.join(timeout=0.05)

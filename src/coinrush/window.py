@@ -378,12 +378,21 @@ class GuardedWindowProbe:
             return None
         return replace(target, client_rect_screen=rect)
 
-    def input_desktop_ready(self) -> bool:
+    def input_desktop_ready(self, expected_rect: Rect | None = None) -> bool:
         hwnd = self._target.hwnd
         return (
             self._backend.foreground_hwnd() == hwnd and self._interactive()
             and bool(self._user32.IsWindowVisible(hwnd)) and not self._user32.IsIconic(hwnd)
             and self._window_owner() == self._owner
+            and (expected_rect is None or self._backend._get_client_rect_screen(hwnd) == expected_rect)
+        )
+
+    def dispatch_window_matches(self, expected_rect: Rect | None) -> bool:
+        """Use only window metadata for the final check inside the input lock."""
+        hwnd = self._target.hwnd
+        return (
+            expected_rect is not None and self._backend.foreground_hwnd() == hwnd
+            and self._window_owner() == self._owner and self._backend._get_client_rect_screen(hwnd) == expected_rect
         )
 
     def owns_click_point(self, x: int, y: int) -> bool:

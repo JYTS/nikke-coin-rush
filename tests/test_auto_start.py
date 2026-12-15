@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
-from threading import Event, enumerate as running_threads
+from threading import Event, enumerate as running_threads, get_ident
+from time import monotonic
 from types import SimpleNamespace
 
 import cv2
@@ -41,6 +42,7 @@ class Step:
     interactive: bool = True
     identity_known: bool = True
     resized: bool = False
+    offset_x: int = 0
 
 
 def _pause_frame():
@@ -61,6 +63,9 @@ class ScriptedGame:
         self.index = 0
         self.t = start_t
         self.closed = False
+        self.capture_closed = Event()
+        self.capture_threads = set()
+        self.closing_thread = None
         self.captured = []
         self.key_frames = []
         self.force_background = False
@@ -119,29 +124,38 @@ class ScriptedGame:
         if not self.step.interactive or not self.is_foreground(0x100):
             return None
         window = self.find_window()
-        if self.step.resized:
-            window = replace(window, client_rect_screen=replace(window.client_rect_screen, right=1279))
+        rect = window.client_rect_screen
+        if self.step.resized or self.step.offset_x:
+            window = replace(window, client_rect_screen=replace(
+                rect, left=rect.left + self.step.offset_x, right=rect.right + self.step.offset_x - self.step.resized,
+            ))
         return window
 
     def grab_playfield_canvas(self, *_args):
         assert self.is_foreground(self.step.hwnd) and self.hk.is_active
+        self.capture_threads.add(get_ident())
         self.captured.append(self.index)
         return self.frames[self.step.screen]
 
     def close_thread(self):
+        self.closing_thread = get_ident()
         self.closed = True
+        self.capture_closed.set()
 
 
 class FakeMouse:
-    def __init__(self, game, click_ok, fail_first_release):
+    def __init__(self, game, click_ok, fail_first_release, on_move=None):
         self.game = game
         self.click_ok = click_ok
         self.moves = []
         self.events = []
         self.fail_first_release = fail_first_release
+        self.on_move = on_move
 
     def move(self, x, y):
         self.moves.append((self.game.index, x, y))
+        if self.on_move is not None:
+            self.on_move(self.game)
         return True
 
     def left_button(self, up):
@@ -159,6 +173,7 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         on_decision=None, fail_key_down_at=None, guarded_seconds=None, expected_code=0,
         restart_delay_s=0.2, cursor_on_target=True, real_save=False, verify_before_click=None,
         fail_first_mouse_release=False, before_work=None, blocked_stage=None, fail_key_up=False, ocr_backend=None,
+        on_mouse_move=None, after_run=None,
     ):
         cfg = AppConfig()
         cfg.recording.dir = str(tmp_path)
@@ -190,7 +205,7 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
         monkeypatch.setattr(runner_module, "save_run_artifacts", save)
         monkeypatch.setattr(flight_log, "_code_version", lambda: {})
-        mouse = FakeMouse(game, click_ok, fail_first_mouse_release)
+        mouse = FakeMouse(game, click_ok, fail_first_mouse_release, on_move=on_mouse_move)
         keys = FakeKeyBackend()
         send_key = keys.send
 
@@ -241,9 +256,9 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             humanizer=Humanizer(HumanizerConfig(enabled=False)),
             sleep_fn=lambda _s: None,
             register_atexit=False,
-            mouse_backend=mouse if guarded is None else GuardedRestartMouse(
-                mouse, can_send_input, lambda *_point: True, lambda *_point: cursor_on_target,
-                guarded.abort,
+            mouse_backend=mouse if guarded is None else GuardedRestartMouse(mouse, lambda *_point: True, guarded.abort),
+            authorize_press=None if guarded is None else lambda point: guarded.authorize_press(
+                point, clock=lambda: game.t, cursor_at_point=lambda *_point: cursor_on_target,
             ),
         )
         runner = BotRunner(
@@ -263,7 +278,10 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 lambda: game.step.interactive and game.is_foreground(0x100)
             ),
         )
-        assert runner.run() == expected_code
+        exit_code = runner.run()
+        if after_run is not None:
+            after_run(game)
+        assert exit_code == expected_code
         assert game.closed
         assert bool(ctrl.pressed_keys) == fail_key_up
         assert not any(thread.name == "coinrush-input-lease" for thread in running_threads())
@@ -445,6 +463,19 @@ def test_guarded_click_requires_button_at_cursor(run_batch):
     assert not (mouse.moves or mouse.events or keys.events or saved)
 
 
+def test_guarded_click_rejects_same_foreground_window_shifted_by_move(run_batch):
+    def shift_window(game):
+        game.steps[game.index] = replace(game.step, offset_x=35)
+        assert game.is_foreground(0x100)
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, on_mouse_move=shift_window,
+    )
+    assert game.index == 2
+    assert mouse.moves == [(2, 715, 633)]
+    assert not (mouse.events or keys.events or saved)
+
+
 @pytest.mark.parametrize(("blocked_stage", "fault"), [
     ("capture", "focus"), ("capture", "lock"), ("capture", "lease"), ("capture", "stop"),
     ("inference", "focus"), ("policy", "lease"),
@@ -472,6 +503,36 @@ def test_guarded_releases_while_runner_is_blocked(run_batch, blocked_stage, faul
     assert game.key_frames == [(4, False), (5, True)]
     assert mouse.events == [(2, False), (2, True)]
     assert not saved
+
+
+def test_guarded_capture_timeout_returns_without_waiting_for_capture(run_batch, capsys):
+    allow_capture_return = Event()
+    blocked_at = []
+    slot = 5
+
+    def block_capture(game, _released):
+        if game.index == slot:
+            blocked_at.append(monotonic())
+            allow_capture_return.wait(2.0)
+
+    def check_return(game):
+        try:
+            assert monotonic() - blocked_at[0] < 0.8
+            assert not game.capture_closed.is_set()
+        finally:
+            allow_capture_return.set()
+            assert game.capture_closed.wait(0.5)
+
+    game, mouse, _, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, before_work=block_capture, blocked_stage="capture",
+        after_run=check_return,
+    )
+    assert game.key_frames == [(4, False), (5, True)]
+    assert game.capture_threads == {game.closing_thread}
+    assert len(mouse.moves) == 1
+    assert not saved
+    assert "游戏画面采集超时" in capsys.readouterr().out
 
 
 def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):

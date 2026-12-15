@@ -13,6 +13,7 @@ import tomllib
 from collections import Counter
 from dataclasses import fields, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Sequence
@@ -504,24 +505,32 @@ def run_live(
         raise ValueError("单局保护须同时提供运行状态与窗口探测")
 
     def can_send_input() -> bool:
-        if guarded_run is not None:
+        if guarded_run is not None and guarded_probe is not None:
             return (
                 hk.is_active and not hk.stop_event.is_set() and hk.pause_count == initial_pause_count
-                and backend.foreground_hwnd() == target.hwnd and guarded_run.input_fresh(time.perf_counter())
+                and guarded_probe.dispatch_window_matches(guarded_run.armed_rect)
+                and guarded_run.input_fresh(time.perf_counter())
             )
         if (auto_start or pin_window) and (not hk.is_active or hk.stop_event.is_set()):
             return False
         return active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0]
 
     mouse = SendInputMouseBackend()
+    authorize_press = None
+    guarded_focus_ok = None
+    if guarded_run is not None and guarded_probe is not None:
+        mouse = GuardedRestartMouse(mouse, guarded_probe.owns_click_point, guarded_run.abort)
+        authorize_press = partial(
+            guarded_run.authorize_press, clock=time.perf_counter, cursor_at_point=guarded_probe.cursor_at_click_point,
+        )
+        guarded_focus_ok = lambda: guarded_probe.input_desktop_ready(guarded_run.armed_rect)
+
     ctrl = KeyController(
         backend=SendInputKeyBackend(),
         is_foreground=can_send_input,
         humanizer=Humanizer(cfg.humanizer),
-        mouse_backend=mouse if guarded_probe is None else GuardedRestartMouse(
-            mouse, can_send_input, guarded_probe.owns_click_point, guarded_probe.cursor_at_click_point,
-            guarded_run.abort,
-        ),
+        mouse_backend=mouse,
+        authorize_press=authorize_press,
     )
     detector = VisionDetector(cfg.vision)
     tracker = PerceptionTracker(bot_cfg, cfg.vision)
@@ -543,7 +552,7 @@ def run_live(
             debug_window=debug_window,
             auto_start_target=target if auto_start else None,
             guarded_run=guarded_run,
-            guarded_focus_ok=guarded_probe.input_desktop_ready if guarded_probe is not None else None,
+            guarded_focus_ok=guarded_focus_ok,
             session_target=target if pin_window else None,
             manual_limit=manual_limit,
             report=report,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import random
+from threading import Event, Thread
 from unittest.mock import MagicMock
 
 import pytest
@@ -65,6 +66,25 @@ def test_down_then_focus_lost_release_all_still_emits_up() -> None:
         (SCANCODES["space"], True),
     ]
     assert ctrl.pressed_keys == set()
+
+
+def test_interrupt_after_native_keyboard_acceptance_is_released(monkeypatch) -> None:
+    foreground = [True]
+    ctrl, backend = _make_ctrl(foreground)
+    send = backend.send
+
+    def interrupt_after_send(scancode, up):
+        accepted = send(scancode, up)
+        if not up:
+            foreground[0] = False
+            raise KeyboardInterrupt
+        return accepted
+
+    monkeypatch.setattr(backend, "send", interrupt_after_send)
+    with pytest.raises(KeyboardInterrupt):
+        ctrl.down("space")
+    assert ctrl.release_all()
+    assert backend.events == [(SCANCODES["space"], False), (SCANCODES["space"], True)]
 
 
 def test_up_always_sent_even_when_not_foreground() -> None:
@@ -219,6 +239,69 @@ class FakeMouseBackend:
     def left_button(self, up: bool) -> bool:
         self.buttons.append(up)
         return self.btn_ok
+
+
+def test_interrupt_after_native_mouse_acceptance_is_released(monkeypatch) -> None:
+    foreground = [True]
+    mouse = FakeMouseBackend()
+    ctrl = KeyController(
+        FakeKeyBackend(), lambda: foreground[0], Humanizer(HumanizerConfig(enabled=False)),
+        register_atexit=False, mouse_backend=mouse,
+    )
+    left_button = mouse.left_button
+
+    def interrupt_after_send(up):
+        accepted = left_button(up)
+        if not up:
+            foreground[0] = False
+            raise KeyboardInterrupt
+        return accepted
+
+    monkeypatch.setattr(mouse, "left_button", interrupt_after_send)
+    with pytest.raises(KeyboardInterrupt):
+        ctrl.click_screen(715, 633)
+    assert mouse.buttons == [False, True]
+    assert ctrl.release_all()
+    assert mouse.buttons == [False, True]
+
+
+def test_slow_post_move_authorization_does_not_hold_release_lock() -> None:
+    checking, finish_check, released = Event(), Event(), Event()
+    key, mouse = FakeKeyBackend(), FakeMouseBackend()
+    results = []
+
+    def authorize_press(point):
+        if point is None:
+            return True
+        checking.set()
+        finish_check.wait(2.0)
+        return False
+
+    ctrl = KeyController(
+        key, lambda: True, Humanizer(HumanizerConfig(enabled=False)), register_atexit=False,
+        mouse_backend=mouse, authorize_press=authorize_press,
+    )
+    assert ctrl.down("space")
+    clicking = Thread(target=lambda: results.append(ctrl.click_screen(715, 633)), daemon=True)
+
+    def release():
+        ctrl.release_all()
+        released.set()
+
+    releasing = Thread(target=release, daemon=True)
+    clicking.start()
+    try:
+        assert checking.wait(0.5)
+        releasing.start()
+        assert released.wait(0.5)
+        assert key.events == [(SCANCODES["space"], False), (SCANCODES["space"], True)]
+    finally:
+        finish_check.set()
+        clicking.join(timeout=0.5)
+        if releasing.ident is not None:
+            releasing.join(timeout=0.5)
+    assert results == [False]
+    assert mouse.buttons == []
 
 
 def test_click_screen_foreground_short_circuit_and_unconditional_release() -> None:
