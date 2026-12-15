@@ -140,26 +140,22 @@ class _Transport:
         end = min(world.t + dt, self.deadline_s)
         while self.pending and self.pending[0][0] < end:
             at, state = self.pending.popleft()
-            if at > world.t:
-                world.step(at - world.t, self.applied)
-                if world.done:
-                    if world.death_cause != "time_limit":
-                        return
-                    # The requested edge is before the deadline, even if the substeps rounded up.
-                    world.t = at
-                    world.done = False
-                    world.death_cause = None
+            self._advance_to(world, at)
+            if world.done:
+                return
             self.applied = state
+        self._advance_to(world, end)
+
+    def _advance_to(self, world: SimWorld, end: float) -> None:
         if end > world.t:
             world.step(end - world.t, self.applied)
-        if end == self.deadline_s:
-            # Summing the final substeps can miss the deadline by an ulp.
-            if not world.done:
-                world.t = end
-                world.done = True
-                world.death_cause = "time_limit"
-            else:
-                world.t = min(world.t, end)
+        if world.done and world.death_cause != "time_limit":
+            world.t = min(world.t, end)
+        elif world.done or end == self.deadline_s:
+            # Use the requested endpoint when accumulated substeps round across the deadline.
+            world.t = end
+            world.done = end == self.deadline_s
+            world.death_cause = "time_limit" if world.done else None
 
 
 @dataclass(frozen=True)
@@ -337,8 +333,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--split", choices=SPLITS, action="append")
     parser.add_argument("--fps", type=int, choices=FPS, action="append")
-    parser.add_argument("--lamp-planning", choices=PLANNER_MODES, default="off")
-    parser.add_argument("--rush-planning", choices=PLANNER_MODES, default="off")
+    parser.add_argument(
+        "--lamp-planning", choices=PLANNER_MODES, default="off",
+        help="Lamp planning mode (default: off, overrides TOML lamp_planning).",
+    )
+    parser.add_argument(
+        "--rush-planning", choices=PLANNER_MODES, default="off",
+        help="RUSH planning mode (default: off, overrides TOML rush_planning).",
+    )
     parser.add_argument("--run", type=Path, action="append", default=[])
     parser.add_argument("--recordings-only", action="store_true")
     args = parser.parse_args(argv)

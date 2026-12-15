@@ -82,6 +82,28 @@ def test_transport_clips_world_step_and_ignores_edges_at_or_after_deadline(start
     assert transport.applied is apply_edge
 
 
+def test_transport_keeps_edge_for_tick_after_rounding_up_near_deadline():
+    physics = WorldConfig(max_episode_s=3.0)
+    world = SimWorld((), (), (), world_cfg=physics)
+    world.t = 2.989
+    edge_at = nextafter(physics.max_episode_s, 0.0)
+    tick_s = edge_at - world.t
+    transport = _Transport(tick_s, deadline_s=physics.max_episode_s)
+
+    transport.step(world, tick_s, True)
+
+    assert world.t == edge_at
+    assert not world.done
+    assert world.jumps == 0
+    assert tuple(transport.pending) == ((edge_at, True),)
+
+    transport.step(world, tick_s, True)
+
+    assert world.t == physics.max_episode_s
+    assert world.done and world.death_cause == "time_limit"
+    assert world.jumps == 1
+
+
 def test_transport_finishes_when_world_substeps_round_below_deadline():
     physics = WorldConfig(max_episode_s=3.0)
     world = SimWorld((), (), (), world_cfg=physics)
