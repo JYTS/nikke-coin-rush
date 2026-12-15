@@ -13,7 +13,7 @@ from statistics import median
 from coinrush.bot.lamp_flight import ReleaseFlightObserver
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.types import BBox, GameState
+from coinrush.vision.types import BBox, CliffSegment, GameState
 
 DEFAULT_LIBRARY_PATH = Path(__file__).resolve().parents[3] / "build" / "lamp-layouts.json"
 SCHEMA_VERSION = 1
@@ -41,6 +41,17 @@ _COIN_KINDS = ("gold_coin", "silver_coin")
 
 Cell = tuple[int, int]
 Coin = tuple[str, int, int]
+
+
+def _matches_cliff_edge(gap: CliffSegment, edge: float, left: int) -> bool:
+    return (
+        abs(gap.x1 - max(edge, left)) <= _CLIFF_EDGE_TOLERANCE
+        and (gap.x1 <= left + 3 or edge >= left - _CLIFF_EDGE_TOLERANCE)
+    )
+
+
+def _has_lamp_shape(box: BBox, *, full: bool) -> bool:
+    return 220 <= box.y1 <= 270 and 302 <= box.y2 <= 356 and (not full or box.w >= 120)
 
 
 def _number(value: object) -> float:
@@ -239,6 +250,35 @@ class _Lamp:
 
 
 @dataclass
+class _LampCoverage:
+    last: tuple[float, float] | None = None
+    spans: list[tuple[float, float]] = field(default_factory=list)
+
+    def observe(self, ts: TrackedState, edge: float, ref: int, right: int) -> None:
+        player = ts.perception.player
+        previous, self.last = self.last, None
+        if player.bbox is None or player.shielded:
+            return
+        lo = max(ref, player.bbox.x2 + 20) + _LAMP_WIDTH / 2 - edge
+        hi = right - _LAMP_WIDTH / 2 - edge
+        if lo >= hi:
+            return
+        self.last = (lo, hi)
+        if previous is None:
+            return
+        lo, hi = max(lo, previous[0]), min(hi, previous[1])
+        if lo > hi:
+            return
+        if self.spans and lo <= self.spans[-1][1] and hi >= self.spans[-1][0]:
+            old_lo, old_hi = self.spans.pop()
+            lo, hi = min(lo, old_lo), max(hi, old_hi)
+        self.spans.append((lo, hi))
+
+    def covers(self, lo: float, hi: float) -> bool:
+        return hi <= lo or any(start <= lo and end >= hi for start, end in self.spans)
+
+
+@dataclass
 class _Scene:
     kind: str
     start_t: float
@@ -255,8 +295,7 @@ class _Scene:
     lamps: list[_Lamp] = field(default_factory=list)
     coin_lamp: _Lamp | None = None
     coin_frames: deque = field(default_factory=lambda: deque(maxlen=6))
-    clear_last: tuple[float, float] | None = None
-    clear_spans: list[tuple[float, float]] = field(default_factory=list)
+    coverage: _LampCoverage = field(default_factory=_LampCoverage)
     feature: LampFeature | None = None
     prediction_t: float | None = None
     recommendation: dict = field(default_factory=dict)
@@ -267,7 +306,9 @@ class _Scene:
 class LampObserver:
     """Observe one run from live tracked frames or offline replay."""
 
-    def __init__(self, vision: VisionConfig, library: tuple[LampSample, ...] | None = None):
+    def __init__(
+        self, vision: VisionConfig, library: tuple[LampSample, ...] | None = None, *, record: bool = True,
+    ):
         self._vision = vision
         self._library = library
         self._left = vision.playfield_x1 + 4
@@ -277,7 +318,7 @@ class LampObserver:
         self._omitted_encounters = 0
         self._last_t: float | None = None
         self._last_vx = 0.0
-        self._release_flight = ReleaseFlightObserver(vision)
+        self._release_flight = ReleaseFlightObserver(vision) if record else None
 
     def observe(
         self, ts: TrackedState, reason: str, space_pressed: bool, *, space_released: bool = False,
@@ -319,32 +360,46 @@ class LampObserver:
                     if scene is None:
                         return
                     crossed = self._terrain(scene, ts)
-            if space_pressed:
+            if space_pressed and self._release_flight is not None:
                 if len(scene.presses) < _MAX_PRESSES:
                     scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
                 else:
                     scene.omitted_presses += 1
             self._lamps(scene, ts)
-            self._cover(scene, ts)
+            if scene.kind == "cliff" and (self._release_flight is not None or scene.prediction_t is None):
+                scene.coverage.observe(ts, scene.origin - scene.travel, self._vision.ref_player_x, self._right)
             self._freeze(scene, ts)
-        self._release_flight.observe(
-            ts, reason, space_pressed=space_pressed, space_released=space_released,
-            over_cliff=(scene is not None and scene.kind == "cliff" and scene.saw_void
-                        and not p.has_ground_under_player),
-        )
+        if self._release_flight is not None:
+            self._release_flight.observe(
+                ts, reason, space_pressed=space_pressed, space_released=space_released,
+                over_cliff=(scene is not None and scene.kind == "cliff" and scene.saw_void
+                            and not p.has_ground_under_player),
+            )
         if scene is not None and crossed:
             self._finish("crossed", None)
 
     def interrupt(self, reason: str) -> None:
-        self._release_flight.interrupt(reason)
+        if self._release_flight is not None:
+            self._release_flight.interrupt(reason)
         self._finish("interrupted", reason)
         self._last_t = None
         self._last_vx = 0.0
 
+    def cliff_spacing(self) -> tuple[float, tuple[float, float], int] | None:
+        """Read an active first-to-second match as first offset, spacing interval and run count."""
+        scene = self._scene
+        if scene is None or scene.feature is None or scene.recommendation.get("prediction") != "multi":
+            return None
+        first = min(scene.lamps, key=lambda lamp: lamp.offset)
+        if first is not scene.coin_lamp:
+            return None
+        lo, hi = scene.recommendation["expected_next_px_range"]
+        return scene.feature.first_px, (lo, hi), scene.recommendation["support"]
+
     def summary(self) -> dict:
         records = list(self._records)
         omitted = self._omitted_encounters
-        if self._scene is not None:
+        if self._scene is not None and self._release_flight is not None:
             pending = self._record(self._scene, "unknown", "in_progress")
             if pending is not None:
                 if len(records) < _MAX_ENCOUNTERS:
@@ -354,7 +409,8 @@ class LampObserver:
         return {
             "schema_version": SCHEMA_VERSION, "encounters": deepcopy(records),
             "omitted_encounters": omitted,
-            "release_flight": deepcopy(self._release_flight.summary()),
+            "release_flight": (deepcopy(self._release_flight.summary())
+                               if self._release_flight is not None else None),
         }
 
     def _start(self, ts: TrackedState) -> _Scene | None:
@@ -415,10 +471,8 @@ class LampObserver:
         else:
             bank_reading = None
             for gap in p.cliffs:
-                if gap.x2 - gap.x1 < 55 or abs(gap.x1 - max(edge, self._left)) > _CLIFF_EDGE_TOLERANCE:
-                    continue
                 # A far-offscreen left edge can only match a gap clipped by the viewport.
-                if gap.x1 > self._left + 3 and edge < self._left - _CLIFF_EDGE_TOLERANCE:
+                if gap.x2 - gap.x1 < 55 or not _matches_cliff_edge(gap, edge, self._left):
                     continue
                 if scene.bank is not None and edge + scene.bank < self._left:
                     continue
@@ -462,7 +516,7 @@ class LampObserver:
             # The detector also returns groups of coins touching dark lines.
             # A new track needs the normal chandelier band and silhouette.
             # A swinging character may distort an already anchored lamp.
-            has_shape = 220 <= b.y1 <= 270 and 302 <= b.y2 <= 356 and (not full or b.w >= 120)
+            has_shape = _has_lamp_shape(b, full=full)
             x = b.cx
             if b.x2 >= self._right - 3:
                 x = b.x1 + _LAMP_WIDTH / 2
@@ -483,31 +537,6 @@ class LampObserver:
                 scene.lamps.append(_Lamp(offset, b.y2, ts.t, ts.t, full_hits=int(full),
                                          seen_before_cutoff=x > cutoff_x, last_anchor_t=ts.t,
                                          last_anchor_x=offset, last_anchor_y=b.y2))
-
-    def _cover(self, scene: _Scene, ts: TrackedState) -> None:
-        if scene.kind != "cliff":
-            return
-        p = ts.perception.player
-        previous = scene.clear_last
-        scene.clear_last = None
-        if p.bbox is None or p.shielded:
-            return
-        edge = scene.origin - scene.travel
-        lo = max(self._vision.ref_player_x, p.bbox.x2 + 20) + _LAMP_WIDTH / 2 - edge
-        hi = self._right - _LAMP_WIDTH / 2 - edge
-        if lo >= hi:
-            return
-        scene.clear_last = (lo, hi)
-        if previous is None:
-            return
-        lo = max(lo, previous[0])
-        hi = min(hi, previous[1])
-        if lo > hi:
-            return
-        if scene.clear_spans and lo <= scene.clear_spans[-1][1] and hi >= scene.clear_spans[-1][0]:
-            old_lo, old_hi = scene.clear_spans.pop()
-            lo, hi = min(lo, old_lo), max(hi, old_hi)
-        scene.clear_spans.append((lo, hi))
 
     def _coins(self, ts: TrackedState, first_x: float) -> tuple[set[Cell], set[Coin]]:
         p = ts.perception
@@ -572,17 +601,13 @@ class LampObserver:
         )
         if other_lamp_visible:
             scene.recommendation = {"refusal": "next_already_visible"}
-        elif not self._covered(scene, -25, first.offset - _MIN_LAMP_SPACING):
+        elif not scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING):
             scene.recommendation = {"refusal": "leading_lamp_unobserved"}
         else:
             scene.recommendation = recommend(scene.feature, self._library)
 
-    @staticmethod
-    def _covered(scene: _Scene, lo: float, hi: float) -> bool:
-        return hi <= lo or any(start <= lo and end >= hi for start, end in scene.clear_spans)
-
     def _finish(self, outcome: str, reason: str | None) -> None:
-        if self._scene is not None:
+        if self._scene is not None and self._release_flight is not None:
             if self._scene.kind == "cliff":
                 self._release_flight.interrupt(reason or "scene_end")
             record = self._record(self._scene, outcome, reason)
@@ -591,7 +616,7 @@ class LampObserver:
                     self._records.append(record)
                 else:
                     self._omitted_encounters += 1
-            self._scene = None
+        self._scene = None
 
     @staticmethod
     def _ms(seconds: float) -> float:
@@ -606,8 +631,8 @@ class LampObserver:
                        key=lambda lamp: lamp.offset)
         first = lamps[0] if lamps else None
         complete_scan = (first is not None and scene.bank is not None
-                         and self._covered(scene, -25, first.offset - _MIN_LAMP_SPACING)
-                         and self._covered(scene, first.offset + _MIN_LAMP_SPACING, scene.bank + 15)
+                         and scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING)
+                         and scene.coverage.covers(first.offset + _MIN_LAMP_SPACING, scene.bank + 15)
         )
         observed = "unknown"
         if len(lamps) >= 2:
