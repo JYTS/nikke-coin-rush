@@ -109,6 +109,86 @@ def test_default_matrix_keeps_pressure_runs_bounded(observed_policy):
     assert report["case_seed_pairs"] == 9
 
 
+def test_real_planner_decisions_flow_to_simulator_and_report(monkeypatch):
+    policies = []
+    worlds = []
+
+    class ObservedPolicy(lab.BotPolicy):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.steps = []
+            policies.append(self)
+
+        def step(self, ts):
+            decision = super().step(ts)
+            self.steps.append((decision, self.last_lamp_plan))
+            return decision
+
+    class ObservedWorld(SimWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.inputs = []
+            worlds.append(self)
+
+        def step(self, dt, desired_space_down):
+            self.inputs.append(desired_space_down)
+            return super().step(dt, desired_space_down)
+
+    monkeypatch.setattr(lab, "BotPolicy", ObservedPolicy)
+    monkeypatch.setattr(lab, "SimWorld", ObservedWorld)
+    report = lab.compare_planner_study((*lab.CASES, lab.LONG_CASE), lab.DEFAULT_SEEDS)
+    prefix = [check["routes"]["dynamic"] for check in report["prefix_comparisons"]]
+    assert any(check["first_input_divergence_frame"] is not None for check in prefix)
+    assert all(check["shared_observation_frames"] > 0 and check["same_prefix_decisions"] for check in prefix)
+
+    simulations = iter(zip(policies, worlds, strict=True))
+    intervention_cases = 0
+    unchanged_cases = 0
+    for group in report["groups"]:
+        for pair in group["results"]:
+            base_policy, base_world = next(simulations)
+            next(simulations)  # The fixed double-release control.
+            policy, world = next(simulations)
+            dynamic = pair["routes"]["dynamic"]
+            assert world.inputs == [decision.desired_space_down for decision, _ in policy.steps]
+            assert dynamic["damage_hits"] == world.damage_hits
+            assert dynamic["grapple_whiffs"] == world.grapple_whiffs
+            actual_plans = [
+                {
+                    "frame": frame,
+                    "action": plan.action,
+                    "route": plan.route,
+                    "reason": plan.reason,
+                    "applied": plan.applied,
+                    "target_px": plan.target_px,
+                    "decision_reason": decision.reason,
+                }
+                for frame, (decision, plan) in enumerate(policy.steps) if plan is not None
+            ]
+            assert dynamic["lamp_plans"] == actual_plans
+            assert dynamic["release_frames"] == [
+                frame for frame, (decision, _) in enumerate(policy.steps) if decision.reason == "grapple_release"
+            ]
+            applied = [row["frame"] for row in actual_plans if row["applied"]]
+            assert dynamic["applied_release_frames"] == applied
+            for frame in applied:
+                assert policy.steps[frame][1].action == "release"
+                assert frame > 0 and frame in dynamic["release_frames"]
+                assert world.inputs[frame - 1] and not world.inputs[frame]
+            if applied:
+                first = applied[0]
+                assert base_world.inputs[:first] == world.inputs[:first]
+                assert base_world.inputs[first]
+                intervention_cases += 1
+            else:
+                assert base_world.inputs == world.inputs
+                assert [decision for decision, _ in base_policy.steps] == [decision for decision, _ in policy.steps]
+                assert base_policy._rng.getstate() == policy._rng.getstate()
+                unchanged_cases += 1
+    assert next(simulations, None) is None
+    assert intervention_cases > 0 and unchanged_cases > 0
+
+
 def test_models_are_private_and_no_applied_suggestion_preserves_full_trace(observed_policy, monkeypatch):
     worlds = []
 
