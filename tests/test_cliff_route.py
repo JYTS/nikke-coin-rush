@@ -1360,7 +1360,7 @@ def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_lat
     if guard == "better_next_frame":
         support = min(planner._terminal_support(frame, flight, lamp, fast_speed))
         assert 2 <= support < 4
-        assert not planner._terminal_window_closes(frame, flight, lamp, fast_speed, support)
+        assert not planner._terminal_window_closes(frame, flight, lamp, fast_speed)
     if guard == "shorter_than_cadence":
         assert min(planner._terminal_support(frame, flight, lamp, fast_speed)) == 2
         assert planner._terminal_support(frame, flight, lamp, fast_speed, 0.008) == (4, 4)
@@ -1398,6 +1398,23 @@ def test_rolling_terminal_relay_preserves_the_better_frame_after_a_capture_gap()
     assert planner._terminal_support(next_frame, next_flight, next_lamp, fast_speed) == (4, 4)
     _, target, reason = planner.terminal_relay(next_frame, landing, 0.0)
     assert target is next_lamp and reason == "rolling_terminal_relay"
+
+
+def test_rolling_terminal_relay_hooks_before_the_lamp_leaves_eligible_range():
+    speed = 420.0
+    lamp = Chandelier(BBox(377, 225, 537, 303), 457.0, 303, 12.0)
+    ts = replace(_frame(10, 260.0, 400.0, -180.0, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, bank_px=250.0, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(260.0, 400.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, forecast, flight, None, (lamp,), 0.048)
+    fast_speed = planner._route._fast_speed(speed)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed) == (2, 2)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed, 0.015833) == (0, 0)
+
+    _, target, reason = planner.terminal_relay(frame, landing, 0.0)
+    assert target is lamp and reason == "rolling_terminal_last_chance"
 
 
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
