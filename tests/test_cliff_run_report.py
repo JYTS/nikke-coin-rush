@@ -7,7 +7,15 @@ import numpy as np
 import pytest
 
 from coinrush.bot import lamp_layout, runner as runner_module
-from coinrush.bot.flight_log import cliff_planning_text, summarize_runs
+from coinrush.bot.cliff_route import CliffPlan
+from coinrush.bot.flight_log import (
+    CLIFF_EXAMPLES_PER_KIND,
+    _cliff_planning,
+    cliff_planning_example_text,
+    cliff_planning_text,
+    save_run_observation,
+    summarize_runs,
+)
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.run_stats import CliffPlanningStats
 from coinrush.bot.runner import BotRunner
@@ -37,7 +45,14 @@ class _Plan:
     template_support: int = 0
 
 
-def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
+def _terminal_hook() -> CliffPlan:
+    return CliffPlan(
+        "hook", "relay", "landing_short_hook", applied=True, target_px=42.0,
+        landing_bank_px=261.5, landing_margin_px=-18.25, flight_samples=6,
+    )
+
+
+def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True, landing_plan=None):
     cfg = AppConfig()
     cfg.bot = replace(cfg.bot, target_fps=40, lamp_planning=mode, save_run_logs=save, save_death_clip=False)
     cfg.recording.dir = str(out_root)
@@ -99,6 +114,8 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
             if index == 7 and fault in ("focus", "stop", "pause", "release"):
                 action = "wait"
             applied = self.active and not (fault == "original_hook" and index == 6)
+            if action == "hook" and landing_plan is not None:
+                return replace(landing_plan, applied=applied)
             route = "laser_relay" if action == "hook" else "relay"
             return _Plan(action, applied, route=route) if action is not None else None
 
@@ -285,3 +302,71 @@ def test_block_reason_totals_include_reasons_beyond_the_example_limit():
     assert all(entry["blocked_by"] != "focus_lost" for entry in result["examples"])
     text = cliff_planning_text({"mode": "active", "cliff": result})
     assert "发送失败 4" in text and "失焦 1" in text
+
+
+def test_terminal_hook_evidence_is_written_and_read_by_run_report(monkeypatch, tmp_path, capsys):
+    keys, _, _ = _run(monkeypatch, tmp_path, landing_plan=_terminal_hook())
+    assert (6, False, True) in keys
+
+    cliff = _planning(tmp_path)["cliff"]
+    attempts = [row for row in cliff["examples"] if row["reason"] == "landing_short_hook"]
+    assert [row["executed"] for row in attempts] == [False, True]
+    for row in attempts:
+        assert row["landing_bank_px"] == 261.5
+        assert row["landing_margin_px"] == -18.25
+        assert row["flight_samples"] == 6
+
+    args = ["run-report", "--recordings-dir", str(tmp_path), "--lamps"]
+    assert main(args) == 0
+    sent, = [line for line in capsys.readouterr().out.splitlines() if "已发送出钩 · relay · landing_short_hook" in line]
+    assert "距岸 261.5 px · 预计余量 -18.25 px · 轨迹样本 6 帧" in sent
+
+
+def test_landing_evidence_missing_or_invalid_values_stay_unknown(tmp_path):
+    variants = [
+        ({}, (None, None, None)),
+        ({"landing_bank_px": float("inf"), "landing_margin_px": float("nan"), "flight_samples": True},
+         (None, None, None)),
+        ({"landing_bank_px": -5, "landing_margin_px": "-18", "flight_samples": -1}, (None, None, None)),
+        ({"landing_bank_px": True, "landing_margin_px": False, "flight_samples": 4.5}, (None, None, None)),
+        ({"flight_samples": 0}, (None, None, None)),
+        ({"landing_bank_px": 41.25, "flight_samples": 0}, (41.25, None, 0)),
+        ({"landing_bank_px": 0, "landing_margin_px": 0, "flight_samples": 6}, (0, 0, 6)),
+    ]
+    entries = [
+        {"action": "baseline", "route": "shore", "reason": "historical", "at_ms": i, **extra}
+        for i, (extra, _) in enumerate(variants)
+    ]
+    save_run_observation(tmp_path, "stopped", {
+        "lamp_evidence": {"schema_version": 1, "encounters": [], "planning": {
+            "schema_version": 1, "mode": "shadow", "status": "ready", "cliff": {"examples": entries},
+        }},
+    })
+
+    parsed = _planning(tmp_path)["cliff"]["examples"]
+    for row, (raw, values) in zip(parsed, variants, strict=True):
+        assert (row["landing_bank_px"], row["landing_margin_px"], row["flight_samples"]) == values
+        for text in (cliff_planning_example_text(row), cliff_planning_example_text({**row, **raw})):
+            assert ("距岸" in text) is (values[0] is not None)
+            assert ("预计余量" in text) is (values[1] is not None)
+            assert ("轨迹样本" in text) is (values[2] is not None)
+
+
+@pytest.mark.parametrize("terminal_at", [0, CLIFF_EXAMPLES_PER_KIND])
+def test_landing_hook_survives_example_cap_and_brief_selection(terminal_at):
+    stats = CliffPlanningStats("active", 0.0)
+    hook = ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    for frame in range(CLIFF_EXAMPLES_PER_KIND + 2):
+        plan = _terminal_hook() if frame == terminal_at else _Plan("hook", True)
+        stats.observe(frame / 40, plan, hook, space_pressed=True, space_down=True, interruption=None)
+
+    cliff = stats.summary()
+    assert cliff["actions"]["hook"] == {"suggested_frames": 5, "suggested_episodes": 1, "executed": 5}
+    assert cliff["omitted_examples"] == 2
+    actual = [row for row in cliff["examples"] if row["executed"]]
+    assert len(actual) == CLIFF_EXAMPLES_PER_KIND
+    landing, = [row for row in actual if row["reason"] == "landing_short_hook"]
+    assert landing["at_ms"] == terminal_at * 25 and landing["landing_margin_px"] == -18.25
+    chosen, = _cliff_planning(cliff, brief=True)["examples"]
+    assert chosen["executed"] and chosen["reason"] == "landing_short_hook"
+    assert chosen["flight_samples"] == 6
