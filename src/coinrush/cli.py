@@ -22,7 +22,13 @@ import cv2
 from coinrush.bot.config import BotConfig
 from coinrush.bot.eval import evaluate_bot_session
 from coinrush.bot.fault_eval import discover_run_dirs, evaluate_fault_bank
-from coinrush.bot.flight_log import lamp_encounter_counts, lamp_omitted_encounters, summarize_runs
+from coinrush.bot.flight_log import (
+    lamp_encounter_counts,
+    lamp_omitted_encounters,
+    lamp_planning_example_text,
+    lamp_planning_text,
+    summarize_runs,
+)
 from coinrush.bot.lamp_flight import release_flight_metrics
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
@@ -658,6 +664,13 @@ def _print_release_flight(metrics: dict, *, label: str, indent: str) -> None:
 
 def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: bool = False) -> None:
     terminal = " | 终局疑似坠崖" if suspected_fall else ""
+    planning = (evidence or {}).get("planning")
+    print(f"  {run_id} | {lamp_planning_text(planning)}")
+    if planning is not None:
+        for example in planning["examples"]:
+            print(f"    {lamp_planning_example_text(example)}")
+        if planning["omitted_examples"]:
+            print(f"    省略接灯样本 {planning['omitted_examples']} 条")
     if evidence is None:
         print(f"  吊灯 {run_id} | 遭遇未知（无有效记录）{terminal}")
         return

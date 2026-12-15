@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from coinrush.bot.auto_start import AUTO_START_ROUNDS
+from coinrush.bot.config import LampPlanningMode, lamp_planning_mode
 from coinrush.bot.flight_log import summarize_runs
 from coinrush.cli import run_live
 from coinrush.config import AppConfig
@@ -37,6 +38,7 @@ class RunRequest:
     rounds: int
     save: bool
     expected_window: WindowInfo | None = None
+    lamp_planning: LampPlanningMode | None = None
 
 
 class GuiServices:
@@ -92,6 +94,9 @@ class GuiServices:
             save_run_logs=request.save,
             save_death_clip=request.save and self.cfg.bot.save_death_clip,
             save_event_clips=request.save and self.cfg.bot.save_event_clips,
+            lamp_planning=(
+                self.cfg.bot.lamp_planning if request.lamp_planning is None else lamp_planning_mode(request.lamp_planning)
+            ),
         )
         result = run_live(
             self.cfg, bot, backend, window.target, controls,

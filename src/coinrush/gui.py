@@ -11,7 +11,8 @@ import tkinter as tk
 from tkinter import ttk
 
 from coinrush.bot.auto_start import AUTO_START_ROUNDS
-from coinrush.bot.flight_log import is_ranked_run
+from coinrush.bot.config import LAMP_PLANNING_LABELS, lamp_planning_mode
+from coinrush.bot.flight_log import is_ranked_run, lamp_planning_example_text, lamp_planning_text
 from coinrush.config import AppConfig
 from coinrush.gui_session import MANUAL_ROUNDS, GuiServices, RunRequest, WindowStatus
 
@@ -143,6 +144,7 @@ class Console:
         self.point_times: list[str] = []
         self.session_result = ""
         self.session_error = ""
+        self.lamp_live_notes: list[str] = []
         self.scale = float(root.tk.call("tk", "scaling")) / (96 / 72)
         self._style()
         root.title("COIN RUSH · 跑局控制台")
@@ -335,6 +337,17 @@ class Console:
         save = ttk.Checkbutton(run_row, text="保存局报", variable=self.save, style="Options.TCheckbutton")
         save.pack(side="left")
         self.option_widgets.append(save)
+        lamp_row = ttk.Frame(options, style="Panel.TFrame")
+        lamp_row.pack(fill="x", pady=(0, self.px(8)))
+        ttk.Label(lamp_row, text="接灯", width=6, style="Caption.TLabel").pack(side="left")
+        self.lamp_picker = ttk.Combobox(
+            lamp_row, values=tuple(LAMP_PLANNING_LABELS.values()), state="readonly",
+            width=16, style="Rounds.TCombobox",
+        )
+        self.lamp_picker.set(LAMP_PLANNING_LABELS[lamp_planning_mode(self.cfg.bot.lamp_planning)])
+        self.lamp_picker.bind("<MouseWheel>", self._wheel_round_picker)
+        self.lamp_picker.pack(side="left")
+        self.option_widgets.append(self.lamp_picker)
         self.mode_hint = self._wrapped(options)
         self._mode_hint()
 
@@ -343,6 +356,7 @@ class Console:
         self.state_label.pack(anchor="w")
         self.window_note = self._wrapped(live, pady=(self.px(5), 0))
         self.session_note = self._wrapped(live, style="Card.TLabel", pady=(self.px(5), 0))
+        self.lamp_live = self._wrapped(live, pady=(self.px(5), 0))
         buttons = ttk.Frame(live, style="Panel.TFrame")
         buttons.pack(anchor="w", pady=(self.px(11), 0))
         self.start_button = ttk.Button(buttons, text="开始", style="Primary.TButton", command=self.start)
@@ -601,6 +615,11 @@ class Console:
                 f"实测多灯 {lamps['observed_multi']}（命中 {lamps['matched_multi']}）    "
                 f"确认通过 {lamps['crossed']} / 未确认 {lamps['unconfirmed']}"
             )
+        planning = row.get("lamp_planning")
+        detail += f"\n{lamp_planning_text(planning)}"
+        if planning is not None:
+            for example in planning["examples"]:
+                detail += f"\n  {lamp_planning_example_text(example)}"
         if review:
             detail += f"\n复核原因　{review}"
         source = SOURCES.get(row.get("selected_source"))
@@ -611,8 +630,11 @@ class Console:
     def start(self) -> None:
         if self.closing or self.run_job is not None or self.window.error or self.window.target is None:
             return
+        selected_label = self.lamp_picker.get()
+        lamp_mode = next((mode for mode, label in LAMP_PLANNING_LABELS.items() if label == selected_label), "off")
         request = RunRequest(
             self.mode.get() == "auto", int(self.rounds.get()), self.save.get(), self.window.target,
+            lamp_planning=lamp_mode,
         )
         try:
             self.controls = self.services.create_controls(request)
@@ -623,6 +645,8 @@ class Console:
         self.request = request
         self.session_window = self.window.target
         self.session_error = self.session_result = ""
+        self.lamp_live_notes = [f"接灯 {LAMP_PLANNING_LABELS[lamp_mode]}"]
+        self.lamp_live.configure(text=self.lamp_live_notes[0])
         self.session_note.configure(foreground=TEXT, text=(
             "切回游戏结算页，等待识别后开局。" if request.auto_start
             else f"切回游戏后按 {self.cfg.hotkeys.toggle.upper()} 开始。"
@@ -697,6 +721,15 @@ class Console:
                 self.session_result = message
             elif message.startswith("[保存失败]"):
                 self.session_error = message
+            elif message.startswith("[接灯] "):
+                note = message.removeprefix("[接灯] ")
+                self.lamp_live_notes[0] = f"接灯 {note}"
+                self.lamp_live.configure(text="\n".join(self.lamp_live_notes))
+                continue
+            elif message.startswith("[接灯提示] "):
+                self.lamp_live_notes.append(message.removeprefix("[接灯提示] "))
+                self.lamp_live.configure(text="\n".join(self.lamp_live_notes))
+                continue
             if not self.session_error and not self.session_result:
                 self.session_note.configure(text=message, foreground=TEXT)
 

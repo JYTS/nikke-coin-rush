@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from coinrush.bot.auto_start import AutoStartBatch, COUNTDOWN_MAX_GAP_S, update_countdown_evidence
-from coinrush.bot.config import BotConfig
+from coinrush.bot.config import BotConfig, LAMP_PLANNING_LABELS, lamp_planning_mode
 from coinrush.bot.flight_log import (
     RecordedEvent,
     TraceEntry,
@@ -27,7 +27,7 @@ from coinrush.bot.flight_log import (
 )
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.run_stats import LampRunStats, RunStats
+from coinrush.bot.run_stats import LampPlanningStats, LampPlanningStatus, LampRunStats, RunStats
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
 from coinrush.config import AppConfig
@@ -107,11 +107,6 @@ class BotRunner:
         self._report = report if report is not None else print
         self._report_to_ui = report
 
-    def _reset_control(self) -> None:
-        self._ctrl.release_all()
-        self._tracker.reset()
-        self._policy.reset()
-
     def _find_window(self) -> WindowInfo | None:
         window = self._window_provider.find_window()
         target = self._session_target
@@ -146,20 +141,57 @@ class BotRunner:
         win_name = "coinrush bot debug"
         save_enabled = bcfg.save_run_logs or bcfg.save_death_clip
         out_root = Path(self._cfg.recording.dir)
+        save_lamps = save_enabled and bcfg.save_lamp_evidence
+        planning_mode = lamp_planning_mode(bcfg.lamp_planning)
+        self._report(f"[接灯] {LAMP_PLANNING_LABELS[planning_mode]}")
+        if planning_mode != bcfg.lamp_planning:
+            self._report("[接灯提示] 接灯模式配置无效，已使用原策略。")
+
         lamp_factory = None
+        library = None
         lamp_library_status = "missing"
-        if save_enabled and bcfg.save_lamp_evidence:
+        if save_lamps or planning_mode == "active":
             from coinrush.bot.lamp_layout import DEFAULT_LIBRARY_PATH, LampObserver, load_library
 
             try:
                 library = load_library(DEFAULT_LIBRARY_PATH)
             except Exception as exc:
-                logger.warning("无法读取吊灯布局库 %s（%s），本次运行继续采样", DEFAULT_LIBRARY_PATH, exc)
-                library = None
+                logger.warning("无法读取吊灯布局库 %s（%s）", DEFAULT_LIBRARY_PATH, exc)
+                self._report("[接灯提示] 吊灯模板库无法读取，继续使用可见证据。")
                 lamp_library_status = "unreadable"
             else:
                 lamp_library_status = "loaded" if library is not None else "missing"
-            lamp_factory = partial(LampObserver, vcfg, library=library)
+                if library is None:
+                    self._report("[接灯提示] 本机吊灯模板库缺失，继续使用可见证据。")
+            if save_lamps:
+                lamp_factory = partial(LampObserver, vcfg, library=library)
+
+        def _restore_baseline() -> None:
+            self._policy = BotPolicy(bcfg, ref_player_x=vcfg.ref_player_x)
+
+        planning_status: LampPlanningStatus = "off" if planning_mode == "off" else "unavailable"
+        if planning_mode == "active" or (planning_mode == "shadow" and save_lamps):
+            try:
+                enable_planning = getattr(self._policy, "enable_lamp_planning", None)
+                if callable(enable_planning):
+                    enable_planning(vcfg, library, active=planning_mode == "active")
+                    planning_status = "ready"
+                else:
+                    self._report("[接灯提示] 当前策略缺少接灯规划接口，继续使用原策略。")
+            except Exception:
+                logger.exception("接灯规划初始化失败")
+                _restore_baseline()
+                self._report("[接灯提示] 接灯规划初始化失败，已恢复原策略。")
+        elif planning_mode == "shadow":
+            self._report("[接灯提示] 吊灯证据保存已关闭，本次使用原策略。")
+
+        lamp_observer_failed = False
+
+        def _report_lamp_observer_failure() -> None:
+            nonlocal lamp_observer_failed
+            if not lamp_observer_failed:
+                lamp_observer_failed = True
+                self._report("[接灯提示] 吊灯观察记录失败，当前控制模式继续运行。")
 
         toggle_key = self._cfg.hotkeys.toggle.upper()
         stop_key = self._cfg.hotkeys.stop.upper()
@@ -198,6 +230,26 @@ class BotRunner:
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
 
+        def _degrade_planning() -> None:
+            nonlocal planning_status
+            planning_status = "unavailable"
+            if lamps is not None:
+                lamps.planning.status = "failed"
+            self._ctrl.release_all()
+            _restore_baseline()
+            self._report("[接灯提示] 接灯规划运行失败，已释放按键并恢复原策略。")
+
+        def _reset_control() -> None:
+            self._ctrl.release_all()
+            self._tracker.reset()
+            try:
+                self._policy.reset()
+            except Exception:
+                if planning_status != "ready":
+                    raise
+                logger.exception("重置接灯规划失败")
+                _degrade_planning()
+
         def _reset_run() -> None:
             nonlocal run, pending_settlement, pending_settlement_t0, last_settlement_canvas
             run = RunStats(bcfg, vcfg)
@@ -226,7 +278,11 @@ class BotRunner:
                 lamps.interrupt(reason)
                 evidence = lamps.summary()
                 flight = evidence.get("release_flight", {})
-                if evidence["encounters"] or flight.get("events") or flight.get("omitted_events"):
+                planning = evidence["planning"]
+                if (
+                    evidence["encounters"] or flight.get("events") or flight.get("omitted_events")
+                    or planning["examples"] or planning["status"] == "failed"
+                ):
                     stats["lamp_evidence"] = evidence
                 lamps = None
 
@@ -348,7 +404,7 @@ class BotRunner:
         def _interrupt_observation(reason: str) -> None:
             nonlocal next_start_observed, last_countdown_t, opening_countdown_t, restart_transition
             terminal_guard.interrupt()
-            self._reset_control()
+            _reset_control()
             run.break_observation(reason)
             if lamps is not None:
                 lamps.interrupt(reason)
@@ -481,7 +537,7 @@ class BotRunner:
                         opening_countdown_t = update_countdown_evidence(opening_countdown_t, now_t, perc)
 
                     if perc.state == GameState.PAUSED:
-                        self._reset_control()
+                        _reset_control()
                         run.break_observation("paused")
                         if lamps is not None:
                             lamps.interrupt("paused")
@@ -570,7 +626,18 @@ class BotRunner:
                     )
                     input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
-                    dec: ActionDecision = self._policy.step(ts)
+                    plan = None
+                    try:
+                        dec: ActionDecision = self._policy.step(ts)
+                        if last_frame_playing and planning_status == "ready":
+                            plan = self._policy.last_lamp_plan
+                    except Exception:
+                        if planning_status != "ready":
+                            raise
+                        logger.exception("接灯规划运行失败")
+                        _degrade_planning()
+                        _interrupt_observation("lamp_planning_failed")
+                        continue
 
                     frame_interruption = None
                     if not last_frame_playing:
@@ -580,6 +647,14 @@ class BotRunner:
                         break
                     elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
                         self._ctrl.release_all()
+                        continue
+                    elif (
+                        planning_mode == "active" and plan is not None and plan.applied
+                        and not self._window_provider.is_foreground(cached_win.hwnd)
+                    ):
+                        _interrupt_observation("focus_lost")
+                        cached_win = None
+                        self._active_hwnd_box[0] = 0
                         continue
                     else:
                         current_pause_count = self._hk.pause_count
@@ -626,12 +701,16 @@ class BotRunner:
                             opening_countdown_t = None
                             next_start_observed = None
                         space_pressed = input_sent and actual_down
-                        if lamps is None and lamp_factory is not None:
-                            lamps = LampRunStats(lamp_factory, lamp_library_status)
+                        if lamps is None and save_lamps:
+                            lamps = LampRunStats(
+                                lamp_factory, lamp_library_status, LampPlanningStats(planning_mode, planning_status),
+                                _report_lamp_observer_failure,
+                            )
                         if lamps is not None:
                             lamps.observe(
                                 ts, dec.reason, space_pressed, space_released=input_sent and not actual_down,
                                 input_interrupted=frame_interruption is not None,
+                                space_down=actual_down, plan=plan,
                             )
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
