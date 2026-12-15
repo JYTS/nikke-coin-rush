@@ -102,6 +102,38 @@ def test_bridge_over_lamp_and_dropouts_expires_without_counting_predictions():
     assert late and not late.trusted and late.samples == 1
 
 
+def test_tracker_rejected_self_lamp_does_not_hide_a_real_rolling_player():
+    estimator, tracker = FlightEstimator(CFG), PerceptionTracker(CFG)
+    for i in range(18):
+        t = i * 0.016
+        feet, _ = _truth(305.0, -430.0, t, 3500.0)
+        p = _perception(feet, half_height=20 + i % 5)
+        player_box = p.player.bbox
+        self_lamp = Chandelier(
+            BBox(410, player_box.y1 - 12, 492, player_box.y2 + 12),
+            451.0, player_box.cy, 6.0,
+        )
+        tracked = tracker.update(t, replace(p, chandeliers=(self_lamp,)))
+        assert tracked.valid_chandeliers == ()
+        result = estimator.update(tracked, holding=True)
+    assert result and result.phase == "free_flight" and result.trusted
+    assert result.observation_age_s == 0.0
+    assert result.feet_y == pytest.approx(feet, abs=1.5)
+
+
+@pytest.mark.parametrize("holding,fps", [(False, 300), (True, 240), (True, 600)])
+def test_high_rate_capture_keeps_a_time_span_with_fresh_observations(holding, fps):
+    estimator = FlightEstimator(replace(CFG, target_fps=fps))
+    for i in range(round(0.24 * fps) + 1):
+        t = i / fps
+        feet, vy = _truth(385.0, -650.0, t, 3500.0)
+        result = estimator.update(_state(t, feet), holding=holding)
+    assert result and result.trusted
+    assert 5 <= result.samples <= 24
+    assert result.observation_age_s == 0.0
+    assert result.vy_px_s == pytest.approx(vy, abs=60.0)
+
+
 def test_single_innovation_refuses_then_recovers_and_sustained_change_starts_fresh():
     estimator = FlightEstimator(CFG)
     fit = _prime(estimator)
