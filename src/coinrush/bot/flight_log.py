@@ -308,6 +308,8 @@ def _settlement_data(settlement: SettlementResult) -> dict:
 
 def _completion(stats: dict, settlement: SettlementResult) -> dict:
     issues: list[str] = []
+    if stats.get("guarded_settlement_complete") is False:
+        issues.append("guarded_settlement_interrupted")
     duration = _nonnegative_number(stats.get("duration_s"))
     frames = _opt_int(stats.get("frames"))
     start = stats.get("start_observed")
@@ -334,6 +336,10 @@ def _completion(stats: dict, settlement: SettlementResult) -> dict:
         issues.append("missing_start_evidence")
     status = "review" if issues else "observed" if start is True else "inferred"
     return {"status": status, "review_reasons": issues}
+
+
+def is_trusted_settlement(stats: dict, settlement: SettlementResult) -> bool:
+    return _completion(stats, settlement)["status"] in ("observed", "inferred") and settlement.confidence == "consistent"
 
 
 def _csv_only_meta(out_root: Path, timestamp: str) -> Path:
@@ -367,6 +373,16 @@ def save_run_observation(out_root: Path, reason: str, stats: dict) -> None:
         pending.unlink(missing_ok=True)
 
 
+def save_settlement_image(out_root: Path, canvas: np.ndarray) -> Path:
+    """Save guarded settlement evidence before OCR or report generation can fail."""
+    ok, png = cv2.imencode(".png", canvas)
+    if not ok:
+        raise ValueError("无法编码结算画面")
+    run_dir = _create_unique_run_dir(Path(out_root) / "runs")
+    (run_dir / "settlement.png").write_bytes(png.tobytes())
+    return run_dir
+
+
 def save_run_artifacts(
     out_root: Path,
     entries: Sequence[TraceEntry],
@@ -378,11 +394,13 @@ def save_run_artifacts(
     save_clip: bool = True,
     save_csv: bool = True,
     events: Sequence[RecordedEvent] = (),
+    *,
+    settlement_dir: Path | None = None,
 ) -> Path | None:
     """Save replayable pre-death clip, event clips, and/or append a row to ``runs.csv``."""
     out_root = Path(out_root)
-    run_dir: Path | None = None
-    if not (save_clip or save_csv):
+    run_dir = settlement_dir
+    if not (save_clip or save_csv or run_dir is not None):
         return None
 
     config_snapshot = run_stats.get("config_snapshot")
@@ -405,10 +423,10 @@ def save_run_artifacts(
         "events": [],
     }
 
-    if save_clip:
-        if not save_csv and "frame_timing" in run_stats:
-            meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
+    if save_clip and run_dir is None:
         run_dir = _create_unique_run_dir(out_root / "runs")
+
+    if save_clip and run_dir is not None:
         _write_clip_bundle(run_dir, entries, vision_cfg)
 
         event_summaries: list[dict] = []
@@ -437,12 +455,16 @@ def save_run_artifacts(
                 }
             )
 
-        if settlement_canvas is not None:
+        if settlement_canvas is not None and settlement_dir is None:
             ok_s, buf_s = cv2.imencode(".png", settlement_canvas)
             if ok_s:
                 (run_dir / "settlement.png").write_bytes(buf_s.tobytes())
 
         meta["events"] = event_summaries
+
+    if run_dir is not None:
+        if not save_csv and ("frame_timing" in run_stats or settlement_dir is not None):
+            meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
         _write_meta(run_dir / "meta.json", meta)
 
     if save_csv:
@@ -492,7 +514,9 @@ def save_run_artifacts(
                     rel_dir,
                     "" if settlement.distance_m is None else settlement.distance_m,
                     "" if settlement.coin_point is None else settlement.coin_point,
-                    settlement.total_score if settlement.confidence == "consistent" else "",
+                    settlement.total_score if (
+                        settlement.confidence == "consistent" and run_stats.get("guarded_score_status") != "review"
+                    ) else "",
                     death_cause,
                     f"{float(run_stats.get('duration_s', 0.0)):.2f}",
                     int(run_stats.get("frames", 0)),

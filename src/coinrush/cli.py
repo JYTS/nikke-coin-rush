@@ -397,9 +397,6 @@ def cmd_run(
                 file=sys.stderr,
             )
             return 2
-        if not (cfg.bot.save_run_logs or cfg.bot.save_death_clip):
-            print("[错误] 单局保护需要在已核验的配置中启用局报或片段保存。", file=sys.stderr)
-            return 2
         try:
             verify_guarded_build(cfg, guarded_build_sha256, guarded_config_sha256)
         except ValueError as exc:
@@ -510,7 +507,7 @@ def run_live(
         if guarded_run is not None:
             return (
                 hk.is_active and not hk.stop_event.is_set() and hk.pause_count == initial_pause_count
-                and guarded_run.can_send_input(time.perf_counter())
+                and backend.foreground_hwnd() == target.hwnd and guarded_run.input_fresh(time.perf_counter())
             )
         if (auto_start or pin_window) and (not hk.is_active or hk.stop_event.is_set()):
             return False
@@ -546,6 +543,7 @@ def run_live(
             debug_window=debug_window,
             auto_start_target=target if auto_start else None,
             guarded_run=guarded_run,
+            guarded_focus_ok=guarded_probe.input_desktop_ready if guarded_probe is not None else None,
             session_target=target if pin_window else None,
             manual_limit=manual_limit,
             report=report,

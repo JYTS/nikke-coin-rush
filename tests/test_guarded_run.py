@@ -81,7 +81,7 @@ def test_guarded_window_uses_same_process_generation_and_known_integrity(monkeyp
         foreground_hwnd=lambda: target.hwnd,
     )
     probe_class = window.GuardedWindowProbe
-    identities = {target.pid: (10, 0x2000), window.os.getpid(): (20, 0x2000)}
+    identities = {target.pid: (10, 0x2000, False), window.os.getpid(): (20, 0x2000, False)}
     monkeypatch.setattr(probe_class, "_window_owner", lambda _self: (target.pid, 66))
     monkeypatch.setattr(probe_class, "_process_identity", lambda _self, pid: identities[pid])
     monkeypatch.setattr(probe_class, "_session_id", lambda *_args: 1)
@@ -90,11 +90,14 @@ def test_guarded_window_uses_same_process_generation_and_known_integrity(monkeyp
     backend._user32.IsIconic.return_value = False
     probe = probe_class(backend, target)
     assert probe.view() == target
-    identities[target.pid] = (50, 0x2000)
+    identities[target.pid] = (50, 0x2000, False)
     with pytest.raises(window.GuardedTargetError, match="进程身份或权限"):
         probe.view()
-    identities[target.pid] = (50, 0x3000)
-    with pytest.raises(window.GuardedTargetError, match="相同的 Windows 完整性级别"):
+    identities[target.pid] = (50, 0x3000, True)
+    with pytest.raises(window.GuardedTargetError, match="普通权限"):
+        probe_class(backend, target)
+    identities[window.os.getpid()] = (20, 0x3000, True)
+    with pytest.raises(window.GuardedTargetError, match="普通权限"):
         probe_class(backend, target)
     identities[target.pid] = None
     with pytest.raises(window.GuardedTargetError, match="进程身份"):

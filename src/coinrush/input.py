@@ -235,8 +235,8 @@ class KeyController:
                 logger.warning("Failed to release key %s; keeping tracked for release_all()", key)
             return ok
 
-    def release_all(self) -> None:
-        """Release every currently tracked pressed key/mouse button regardless of focus."""
+    def release_all(self) -> bool:
+        """Release tracked inputs regardless of focus and report whether any remain."""
         with self._lock:
             for key in list(self._pressed):
                 sc = _resolve_scancode(key)
@@ -249,6 +249,7 @@ class KeyController:
                     self._mouse_left_down = False
                 else:
                     logger.warning("release_all failed for left mouse button")
+            return not self._pressed and not self._mouse_left_down
 
     def click_screen(self, x: int, y: int, hold_s: float = 0.05) -> bool:
         """Move and left-click ``(x, y)`` if foreground; release unconditionally."""
@@ -265,7 +266,7 @@ class KeyController:
                 self._sleep(hold_s)
         finally:
             with self._lock:
-                if self._mouse_backend is not None:
+                if self._mouse_left_down and self._mouse_backend is not None:
                     if self._mouse_backend.left_button(up=True):
                         self._mouse_left_down = False
                     else:

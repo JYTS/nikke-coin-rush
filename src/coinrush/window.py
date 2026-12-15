@@ -242,6 +242,7 @@ class GuardedWindowProbe:
     _UOI_NAME = 2
     _DESKTOP_READOBJECTS = 0x0001
     _GA_ROOT = 2
+    _MEDIUM_INTEGRITY = 0x2000
 
     def __init__(self, backend: Win32WindowBackend, target: WindowInfo) -> None:
         self._backend = backend
@@ -280,8 +281,9 @@ class GuardedWindowProbe:
             or not target.exe
         ):
             raise GuardedTargetError("无法确认游戏窗口的进程身份")
-        if current_process is None or self._process[1] != current_process[1]:
-            raise GuardedTargetError("无法确认脚本与游戏具有相同的 Windows 完整性级别")
+        ordinary_token = (self._MEDIUM_INTEGRITY, False)
+        if current_process is None or current_process[1:] != ordinary_token or self._process[1:] != ordinary_token:
+            raise GuardedTargetError("单局保护要求脚本与游戏均具有已确认的普通权限")
         if (
             session in (None, 0) or self._session_id(target.pid) != session
             or self._object_name(u.GetProcessWindowStation()) != "winsta0"
@@ -320,7 +322,7 @@ class GuardedWindowProbe:
         finally:
             self._user32.CloseDesktop(desktop)
 
-    def _integrity(self, process: int) -> int | None:
+    def _token_level(self, process: int) -> tuple[int, bool] | None:
         token = wintypes.HANDLE()
         if not self._advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
             return None
@@ -333,17 +335,21 @@ class GuardedWindowProbe:
             data = ctypes.create_string_buffer(needed.value)
             if not read(token, self._TOKEN_INTEGRITY_LEVEL, data, len(data), ctypes.byref(needed)):
                 return None
+            elevation = _TOKEN_ELEVATION_STRUCT()
+            if not read(token, _TOKEN_ELEVATION, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(needed)):
+                return None
             # TOKEN_MANDATORY_LABEL starts with the SID pointer from SID_AND_ATTRIBUTES.
             sid = ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0]
             if sid:
                 count = self._advapi32.GetSidSubAuthorityCount(sid)[0]
                 if count:
-                    return self._advapi32.GetSidSubAuthority(sid, count - 1)[0]
+                    level = self._advapi32.GetSidSubAuthority(sid, count - 1)[0]
+                    return level, bool(elevation.TokenIsElevated)
             return None
         finally:
             self._kernel32.CloseHandle(token)
 
-    def _process_identity(self, pid: int) -> tuple[int, int] | None:
+    def _process_identity(self, pid: int) -> tuple[int, int, bool] | None:
         process = self._kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not process:
             return None
@@ -353,10 +359,10 @@ class GuardedWindowProbe:
                 process, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
             ):
                 return None
-            integrity = self._integrity(process)
-            if integrity is None:
+            level = self._token_level(process)
+            if level is None:
                 return None
-            return (created.dwHighDateTime << 32) | created.dwLowDateTime, integrity
+            return (created.dwHighDateTime << 32) | created.dwLowDateTime, *level
         finally:
             self._kernel32.CloseHandle(process)
 
@@ -365,15 +371,20 @@ class GuardedWindowProbe:
         if self._window_owner() != self._owner or self._process_identity(target.pid) != self._process:
             raise GuardedTargetError("目标游戏窗口、进程身份或权限发生变化")
         hwnd = target.hwnd
-        if (
-            not self._interactive() or self._backend.foreground_hwnd() != hwnd
-            or not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd)
-        ):
+        if not self.input_desktop_ready():
             return None
         rect = self._backend._get_client_rect_screen(hwnd)
         if rect.area <= 0 or self._backend.foreground_hwnd() != hwnd or self._window_owner() != self._owner:
             return None
         return replace(target, client_rect_screen=rect)
+
+    def input_desktop_ready(self) -> bool:
+        hwnd = self._target.hwnd
+        return (
+            self._backend.foreground_hwnd() == hwnd and self._interactive()
+            and bool(self._user32.IsWindowVisible(hwnd)) and not self._user32.IsIconic(hwnd)
+            and self._window_owner() == self._owner
+        )
 
     def owns_click_point(self, x: int, y: int) -> bool:
         hwnd = self._user32.WindowFromPoint(wintypes.POINT(x, y))

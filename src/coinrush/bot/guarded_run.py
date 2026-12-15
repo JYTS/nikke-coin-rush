@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
+from threading import Event, Lock, Thread
 
 from coinrush.bot.auto_start import COUNTDOWN_MAX_GAP_S, update_countdown_evidence
 from coinrush.config import AppConfig
@@ -54,6 +56,7 @@ class GuardedSingleRun:
     ROUND_S = 300.0
     OPENING_S = 8.0
     SETTLEMENT_S = 2.5
+    RUSH_TRANSITION_S = 0.75
     MAX_FRAME_GAP_S = COUNTDOWN_MAX_GAP_S
 
     def __init__(
@@ -76,6 +79,11 @@ class GuardedSingleRun:
         self._ready_rect: Rect | None = None
         self._armed_rect: Rect | None = None
         self._finished: str | None = None
+        self._finish_lock = Lock()
+        self._rush_phase = False
+        self._rush_transition_at: float | None = None
+        self._rush_recovery_frames = 0
+        self.monitor_join_failed = False
         self.playing = False
         self.completed_runs = 0
 
@@ -83,27 +91,35 @@ class GuardedSingleRun:
     def armed(self) -> bool:
         return self._armed_rect is not None
 
+    @property
+    def in_rush_transition(self) -> bool:
+        return self._rush_transition_at is not None
+
     def abort(self, reason: str) -> None:
-        if self._finished is None:
-            self._finished = reason
-        self._input_t = None
+        with self._finish_lock:
+            if self._finished is None:
+                self._finished = reason
+            self._input_t = None
 
     def stop_reason(self, t: float) -> str | None:
         if self._finished is not None:
             return self._finished
-        if self._clicked_at is None:
+        clicked_at = self._clicked_at
+        terminal_since = self._terminal_since
+        rush_transition_at = self._rush_transition_at
+        last_frame_t = self._last_frame_t
+        if clicked_at is None:
             if t >= self._prepare_until:
                 self.abort("等待就绪超时")
-        elif t - self._clicked_at >= self.ROUND_S:
+        elif t - clicked_at >= self.ROUND_S:
             self.abort("已达到本局 5 分钟上限")
-        elif not self.playing and t - self._clicked_at >= self.OPENING_S:
+        elif not self.playing and t - clicked_at >= self.OPENING_S:
             self.abort("未在 8 秒内确认本次开局")
-        elif self._terminal_since is not None and t - self._terminal_since >= self.SETTLEMENT_S:
+        elif terminal_since is not None and t - terminal_since >= self.SETTLEMENT_S:
             self.abort("等待可读结算页超时")
-        if (
-            self.armed and self._last_frame_t is not None
-            and t - self._last_frame_t > self.MAX_FRAME_GAP_S
-        ):
+        elif rush_transition_at is not None and t - rush_transition_at >= self.RUSH_TRANSITION_S:
+            self.abort("RUSH 转场后未能连续确认本局画面")
+        if self.armed and last_frame_t is not None and t - last_frame_t > self.MAX_FRAME_GAP_S:
             self.abort("连续画面采样中断")
         return self._finished
 
@@ -122,6 +138,8 @@ class GuardedSingleRun:
         except GuardedTargetError as exc:
             self.abort(str(exc))
             return None
+        if self._finished is not None:
+            return None
         if window is None:
             self.interrupt(t, "游戏失焦、不可交互或屏幕已锁定")
         elif (
@@ -133,12 +151,54 @@ class GuardedSingleRun:
             self.interrupt(t, "游戏窗口位置或尺寸发生变化")
         return None
 
-    def can_send_input(self, t: float) -> bool:
+    def input_fresh(self, t: float) -> bool:
+        input_t = self._input_t
         return (
-            self._input_t is not None
-            and t - self._input_t <= self.MAX_FRAME_GAP_S
-            and self.window(t) is not None
+            input_t is not None and t - input_t <= self.MAX_FRAME_GAP_S
+            and self.stop_reason(t) is None
         )
+
+    def can_send_input(self, t: float) -> bool:
+        return self.input_fresh(t) and self.window(t) is not None
+
+    @contextmanager
+    def watch_input(
+        self, clock: Callable[[], float], controls_active: Callable[[], bool],
+        foreground_ready: Callable[[], bool], release: Callable[[], bool],
+    ) -> Iterator[None]:
+        """Expire the input lease even if the runner is stuck in capture or inference."""
+        closed = Event()
+
+        def watch() -> None:
+            while not closed.wait(0.01):
+                try:
+                    if self.stop_reason(clock()) is None:
+                        if not controls_active():
+                            self.abort("收到暂停或急停指令")
+                        elif self.armed and not foreground_ready():
+                            self.abort("游戏失焦、不可交互或屏幕已锁定")
+                    if self.stop_reason(clock()) is None:
+                        continue
+                except Exception:
+                    self.abort("输入监护检查失败")
+                # Retry transient release failures while the main loop may still be blocked.
+                for _ in range(4):
+                    if closed.is_set() or release() or closed.wait(0.01):
+                        break
+                return
+
+        worker = Thread(target=watch, name="coinrush-input-lease", daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            closed.set()
+            self.abort("收到急停或运行中断")
+            release()
+            worker.join(timeout=0.5)
+            if worker.is_alive():
+                self.monitor_join_failed = True
+                self.abort("输入监护线程未能及时退出")
 
     def can_click(self, t: float, ready: bool, delay_s: float, rect: Rect) -> bool:
         if self._clicked_at is not None or self.stop_reason(t) is not None:
@@ -162,9 +222,17 @@ class GuardedSingleRun:
             except ValueError as exc:
                 self.abort(str(exc))
                 return False
-        self._input_t = t
         return True
 
+    def authorize_click(self, t: float, ready: bool) -> bool:
+        if not ready:
+            self.abort("点击前结算画面或重新开始按钮已变化")
+            return False
+        if self.stop_reason(t) is not None:
+            return False
+        self._last_frame_t = t
+        self._input_t = t
+        return True
 
     def record_click(self, t: float, sent: bool) -> None:
         self._clicked_at = t
@@ -190,6 +258,7 @@ class GuardedSingleRun:
             self._countdown_t = update_countdown_evidence(self._countdown_t, t, perc)
             if visible_play and self._countdown_t is not None and (perc.hp_ratio or 0.0) >= 0.80:
                 self.playing = True
+                self._rush_phase = perc.is_rush
             elif (
                 state == GameState.COUNTDOWN
                 or (perc.is_transition and self._countdown_t is not None)
@@ -203,10 +272,34 @@ class GuardedSingleRun:
         if not perc.is_transition and state in (GameState.GAME_OVER_PENDING, GameState.SETTLEMENT):
             if self._terminal_since is None:
                 self._terminal_since = t
+            self._rush_transition_at = None
             if ready:
-                self.completed_runs = 1
-                self.abort("本局已结算")
+                with self._finish_lock:
+                    if self._finished is None:
+                        self.completed_runs = 1
+                        self._finished = "本局已结算"
             return True
+        if self._terminal_since is None and (
+            perc.is_rush_transition or self.in_rush_transition
+            or (visible_play and perc.is_rush != self._rush_phase)
+        ):
+            if self._rush_transition_at is None:
+                self._rush_transition_at = t
+            if perc.is_rush_transition:
+                self._rush_recovery_frames = 0
+                return False
+            if not visible_play:
+                self.abort("RUSH 转场期间出现无法识别的画面")
+                return False
+            if perc.is_rush == self._rush_phase:
+                self._rush_recovery_frames = 0
+                return False
+            self._rush_recovery_frames += 1
+            if self._rush_recovery_frames < 3:
+                return False
+            self._rush_phase = perc.is_rush
+            self._rush_transition_at = None
+            self._rush_recovery_frames = 0
         if not visible_play or self._terminal_since is not None:
             self.abort("检测到异常画面或本局已离开连续游戏状态")
             return False
