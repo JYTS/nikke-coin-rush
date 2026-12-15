@@ -33,6 +33,7 @@ _GROUND_JUMP_VY_PX_S = -1080.0
 _SHIELD_CLAW_SLOPE = 1.19
 _SHIELD_CLAW_REF_Y_OFFSET_PX = 32.0
 _COIN_SCORE = {"gold_coin": total_score(0, 1, 0), "silver_coin": total_score(0, 0, 1)}
+_PICKUP_LOOKAHEAD_S = 0.16
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -49,6 +50,14 @@ class ActionDecision:
     state: str
     reason: str
     pickup_target: Collectible | None = None  # Unique direct blueprint or chocolate attempt.
+
+
+@dataclass(frozen=True)
+class _FlatPickupWait:
+    takeoff_t: float
+    expires_t: float
+    sample_t: float
+    baseline_coin_values: tuple[tuple[int, int], ...]
 
 
 class BotPolicy:
@@ -179,6 +188,8 @@ class BotPolicy:
         self._close_cliff_shot_dist: float | None = None
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
+        self._last_pickup_obstacle_t = -math.inf
+        self._flat_pickup_wait: _FlatPickupWait | None = None
         self._prev_ts_t: float | None = None
         self._was_in_rush: bool | None = None
         self._prev_rush_air: tuple[float, float] | None = None
@@ -373,13 +384,21 @@ class BotPolicy:
         return apex_s, 2.0 * apex_s + extra_fall_s
 
     def _pickup_contacts(
-        self, item: Collectible, feet_y: float, vx: float, apex_s: float, flight_s: float
+        self,
+        item: Collectible,
+        feet_y: float,
+        vx: float,
+        apex_s: float,
+        flight_s: float,
+        *,
+        scroll_px: float = 0.0,
+        vertical_margin_px: float = 0.0,
     ) -> tuple[bool, bool]:
         # Sweep the character's pickup band across the horizontal contact
         # interval. The arc reaches its highest point at or nearest the apex.
         box = item.bbox
-        enter_s = max(0.0, (box.x1 - self._ref_x - 24.0) / vx)
-        leave_s = min(flight_s, (box.x2 - self._ref_x + 24.0) / vx)
+        enter_s = max(0.0, (box.x1 - self._ref_x - 24.0 - scroll_px) / vx)
+        leave_s = min(flight_s, (box.x2 - self._ref_x + 24.0 - scroll_px) / vx)
         if enter_s >= leave_s:
             return False, False
 
@@ -395,7 +414,8 @@ class BotPolicy:
             feet_y, _GROUND_JUMP_VY_PX_S, leave_s, cfg.gravity_px_s2, cfg.max_fall_vy_px_s
         )
         return (
-            box.y1 <= max(enter_y, leave_y) + 8.0 and box.y2 >= high_feet_y - 55.0,
+            box.y1 + vertical_margin_px <= max(enter_y, leave_y) + 8.0
+            and box.y2 - vertical_margin_px >= high_feet_y - 55.0,
             box.y1 <= feet_y + 8.0 and box.y2 >= feet_y - 55.0,
         )
 
@@ -416,11 +436,120 @@ class BotPolicy:
                 gain -= value
         return gain if has_early_gain else 0
 
+    def _plan_flat_pickup(
+        self,
+        ts: TrackedState,
+        dt: float,
+        apex_s: float,
+        flight_s: float,
+        ready_s: float,
+        obs_trigger: float,
+        cliff_trigger: float,
+        pickup_max: float,
+        pending: _FlatPickupWait | None = None,
+    ) -> _FlatPickupWait | None:
+        cfg = self._cfg
+        p = ts.perception
+        if (
+            not cfg.jump_for_pickups
+            or ts.t - self._last_pickup_obstacle_t <= _PICKUP_LOOKAHEAD_S
+            or any(ch.bbox.x2 >= self._ref_x for ch in p.chandeliers)
+        ):
+            return None
+
+        vx = ts.vx_px_s
+        # A later launch needs observable ground through its landing window.
+        visible_s = (ts.obstacle_right_limit_x - self._ref_x) / vx
+        max_wait_s = min(_PICKUP_LOOKAHEAD_S, visible_s - ready_s)
+        if pending is not None:
+            max_wait_s = min(max_wait_s, pending.expires_t - ts.t)
+        if max_wait_s < 0.0 or (pending is None and max_wait_s < dt):
+            return None
+        targets = [
+            item for item in p.collectibles
+            if item.kind in ("blueprint", "chocolate")
+            and item.bbox.cy < cfg.pickup_max_cy and item.bbox.y2 < ts.floor_y - 55.0
+            and cfg.pickup_min_px <= item.bbox.cx - self._ref_x <= pickup_max + vx * max_wait_s
+        ]
+        if not targets:
+            return None
+
+        def reaches(item: Collectible, delay_s: float) -> bool:
+            # Require a margin to start waiting. During revalidation the
+            # original margin absorbs frame-to-frame box rounding.
+            return self._pickup_contacts(
+                item, ts.floor_y, vx, apex_s, flight_s,
+                scroll_px=vx * delay_s, vertical_margin_px=2.0 if pending is None else 0.0,
+            )[0]
+
+        # Keep a coin hop that reaches a vital target both immediately and
+        # with one frame of input delay.
+        input_delays = (0.0, dt)
+        if pending is None and any(all(reaches(item, lag) for lag in input_delays) for item in targets):
+            return None
+
+        coins = [(item, _COIN_SCORE[item.kind]) for item in p.collectibles if item.kind in _COIN_SCORE]
+
+        def coin_values(delay_s: float) -> tuple[int, int]:
+            gained = lost = 0
+            scroll_px = vx * delay_s
+            for item, value in coins:
+                in_air, on_ground = self._pickup_contacts(
+                    item, ts.floor_y, vx, apex_s, flight_s, scroll_px=scroll_px,
+                )
+                if in_air and not on_ground:
+                    gained += value
+                elif on_ground and not in_air and item.bbox.x1 - self._ref_x - 24.0 >= scroll_px:
+                    lost += value
+            return gained - lost, lost
+
+        if pending is None:
+            candidate_waits = tuple(n * dt for n in range(1, int(max_wait_s / dt) + 1))
+            required_values = tuple(coin_values(lag) for lag in input_delays)
+        else:
+            wait_s = pending.takeoff_t - ts.t
+            if wait_s > max_wait_s + 1e-6:
+                return None
+            if wait_s > 1e-6:
+                candidate_waits = (wait_s,)
+            else:
+                # The observed launch frame can differ from the original
+                # projection. Compare it with the remaining safe alternatives.
+                candidate_waits = tuple(n * dt for n in range(int(max_wait_s / dt) + 1))
+            required_values = pending.baseline_coin_values
+
+        for wait_s in candidate_waits:
+            if not self._pickup_clear(
+                ts, ready_s + wait_s, obs_trigger, cliff_trigger, cfg.coin_jump_clear_ahead_px,
+            ):
+                break
+            if not any(
+                cfg.pickup_min_px <= item.bbox.cx - self._ref_x - vx * wait_s <= pickup_max
+                and all(reaches(item, wait_s + lag) for lag in input_delays)
+                for item in targets
+            ):
+                continue
+            later_values = tuple(coin_values(wait_s + lag) for lag in input_delays)
+            # Preserve both net coin value and the coins reachable on foot.
+            if all(
+                later_net >= now_net and later_loss <= now_loss
+                for (now_net, now_loss), (later_net, later_loss) in zip(required_values, later_values)
+            ):
+                if pending is not None:
+                    return replace(pending, takeoff_t=ts.t + wait_s, sample_t=ts.t)
+                return _FlatPickupWait(ts.t + wait_s, ts.t + max_wait_s, ts.t, required_values)
+        return None
+
     def _pickup_jump(
         self, ts: TrackedState, dt: float, obs_trigger: float, cliff_trigger: float
     ) -> tuple[str | None, Collectible | None]:
         cfg = self._cfg
         p = ts.perception
+        pending = self._flat_pickup_wait
+        self._flat_pickup_wait = None
+        # Preserve the original timing through brief obstacle detection gaps.
+        if self._has_obstacle_in(p, -10.0, math.inf):
+            self._last_pickup_obstacle_t = ts.t
         feet_y = ts.eff_feet_y
         since_land = ts.t - self._last_land_t
         if (
@@ -438,10 +567,23 @@ class BotPolicy:
         # Keep the normal hazard approach clear until landing can be confirmed
         # and another tap is available, allowing two observed frame intervals.
         ready_s = max(flight_s, cfg.jump_cooldown_s) + 2.0 * dt
+        pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
+        if (
+            pending is not None and ts.t <= pending.expires_t
+            and 0.0 < ts.t - pending.sample_t <= 0.05 + 1e-6
+        ):
+            verified = self._plan_flat_pickup(
+                ts, dt, apex_s, flight_s, ready_s, obs_trigger, cliff_trigger, pickup_max, pending,
+            )
+            if verified is not None and verified.takeoff_t > ts.t + 1e-6:
+                self._flat_pickup_wait = verified
+                return None, None
+            # A due plan does not press Space. The ordinary pickup checks
+            # below independently decide whether the visible item is worth a hop.
+
         if cfg.jump_for_pickups and self._pickup_clear(
             ts, ready_s, obs_trigger, cliff_trigger, cfg.pickup_clear_ahead_px
         ):
-            pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
             vital_target: Collectible | None = None
             has_support_target = False
             for item in p.collectibles:
@@ -470,6 +612,12 @@ class BotPolicy:
             and self._pickup_clear(ts, ready_s, obs_trigger, cliff_trigger, cfg.coin_jump_clear_ahead_px)
             and self._tap_coin_gain(ts, feet_y, apex_s, flight_s) >= _COIN_SCORE["gold_coin"]
         ):
+            if pending is None:
+                self._flat_pickup_wait = self._plan_flat_pickup(
+                    ts, dt, apex_s, flight_s, ready_s, obs_trigger, cliff_trigger, pickup_max,
+                )
+                if self._flat_pickup_wait is not None:
+                    return None, None
             return "jump_safe_coins", None
         return None, None
 
@@ -1411,6 +1559,7 @@ class BotPolicy:
                             self._last_cliff_plan = replace(plan, applied=True)
 
             if reason is not None:
+                self._flat_pickup_wait = None
                 tap_dur = self._sample_tap_duration()
                 self._state = "JUMP_TAP"
                 self._last_jump_start_t = ts.t
