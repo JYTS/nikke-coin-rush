@@ -20,6 +20,8 @@ SCHEMA_VERSION = 1
 MAX_LIBRARY_SAMPLES = 2048
 MAX_LIBRARY_BYTES = 4 * 1024 * 1024
 MAX_SCENE_MS = 8000
+_MIN_BANK_WIDTH = 55
+_BANK_POSITION_TOLERANCE = 24
 _MAX_COIN_COMPARISONS = 160
 _MAX_ENCOUNTERS = 256
 _MAX_PRESSES = 64
@@ -80,6 +82,110 @@ def _number(value: object) -> float:
     if not math.isfinite(result):
         raise ValueError("non-finite lamp layout number")
     return result
+
+
+@dataclass
+class _BankTrack:
+    offset: float
+    since: float
+    hits: int = 1
+
+    def confirmed(self, t: float) -> bool:
+        return self.hits >= 3 and t - self.since >= _GROUND_CONFIRM_S
+
+
+@dataclass
+class _CliffTrack:
+    edge: float
+    start: float
+    last_seen: float
+    saw_entry: bool
+    left_clipped: bool
+    bank: _BankTrack | None = None
+
+
+@dataclass(frozen=True)
+class _CliffView:
+    start: float
+    edge: float
+    gap: CliffSegment
+    saw_entry: bool
+    bank_px: float | None
+
+
+class _CliffTimeline:
+    """One causal registration of each usable cliff across missing frames."""
+
+    def __init__(self, vision: VisionConfig):
+        self._left = vision.playfield_x1 + 4
+        self._right = vision.playfield_x2 - 4
+        self._ref = vision.ref_player_x
+        self._cliff: _CliffTrack | None = None
+
+    def reset(self) -> None:
+        self._cliff = None
+
+    def update(self, ts: TrackedState, travel: float, dt: float) -> _CliffView | None:
+        p = ts.perception
+        scene = self._cliff
+        if scene is not None:
+            scene.edge -= travel
+            gap = min(
+                (item for item in p.cliffs if _matches_cliff_edge(item, scene.edge, self._left)),
+                key=lambda item: abs(item.x1 - max(scene.edge, self._left)), default=None,
+            )
+            bank = scene.bank
+            crossed = False
+            if bank is not None and bank.confirmed(scene.last_seen):
+                bank_x = scene.edge + bank.offset
+                if gap is not None and gap.x2 <= self._ref:
+                    crossed = abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
+                elif gap is None or gap.x2 >= self._right:
+                    crossed = bank_x <= self._ref
+            if (crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S
+                    or (ts.t - scene.start) * 1000 > MAX_SCENE_MS):
+                self.reset()
+                scene = None
+            elif (gap is None or gap.x2 - gap.x1 < 55
+                  or not _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player)):
+                scene.bank = None
+                return None
+            else:
+                if gap.x1 <= self._left + 3:
+                    scene.left_clipped = True
+                elif not scene.left_clipped:
+                    scene.edge = float(gap.x1)
+                scene.last_seen = ts.t
+
+        if scene is None:
+            gap = min((item for item in p.cliffs if item.x2 > self._ref and item.x2 - item.x1 >= 75),
+                      key=lambda item: item.x1, default=None)
+            if gap is None or not _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player):
+                return None
+            clipped = gap.x1 <= self._left + 3
+            scene = self._cliff = _CliffTrack(
+                float(gap.x1), ts.t, ts.t, p.has_ground_under_player and not clipped, clipped,
+            )
+        if dt > _GROUND_MAX_GAP_S:
+            scene.bank = None
+        return _CliffView(scene.start, scene.edge, gap, scene.saw_entry, self._observe_bank(scene, gap, ts))
+
+    def _observe_bank(self, scene: _CliffTrack, gap: CliffSegment, ts: TrackedState) -> float | None:
+        p = ts.perception
+        end = min((other.x1 for other in p.cliffs if other.x1 >= gap.x2), default=self._right)
+        if (end - gap.x2 < _MIN_BANK_WIDTH
+                or any(ob.bbox.x1 < gap.x2 + _MIN_BANK_WIDTH and ob.bbox.x2 > gap.x2
+                       for ob in p.obstacles)):
+            scene.bank = None
+            return None
+
+        offset = gap.x2 - scene.edge
+        bank = scene.bank
+        if bank is None or abs(bank.offset - offset) > _BANK_POSITION_TOLERANCE:
+            scene.bank = _BankTrack(offset, ts.t)
+            return None
+        bank.hits += 1
+        return float(gap.x2 - self._ref) if bank.confirmed(ts.t) else None
 
 
 @dataclass(frozen=True)
@@ -418,14 +524,15 @@ class _Scene:
     ground_since: float | None = None
     floor_contact_since: float | None = None
     lamps: list[_Lamp] = field(default_factory=list)
+    earlier_lamps: list[_Lamp] = field(default_factory=list)
     coin_lamp: _Lamp | None = None
     coin_frames: deque[tuple[TrackedState, float]] = field(default_factory=lambda: deque(maxlen=6))
     coverage: _LampCoverage = field(default_factory=_LampCoverage)
     feature: LampFeature | None = None
     cutoff_t: float | None = None
     matches: _LayoutMatches | None = None
-    last_cliff_seen: float | None = None
-    layout_expired: bool = False
+    layout_start: float | None = None
+    scanning_cliff: bool = False
     open_right_x: int | None = None
     last_open_anchor_t: float | None = None
     last_open_reading: tuple[float, _OpenCliffSpan] | None = None
@@ -448,6 +555,8 @@ class LampObserver:
         self._left = vision.playfield_x1 + 4
         self._right = vision.playfield_x2 - 4
         self._scene: _Scene | None = None
+        self._cliffs = _CliffTimeline(vision)
+        self.cliff_view: _CliffView | None = None
         self._records: list[dict] = []
         self._omitted_encounters = 0
         self._last_t: float | None = None
@@ -466,19 +575,26 @@ class LampObserver:
             return
         dt = 0.0 if self._last_t is None else ts.t - self._last_t
         if self._last_t is not None and dt <= 0:
+            self._cliffs.reset()
+            self.cliff_view = None
+            if self._scene is not None:
+                self._scene.last_open_reading = None
+                self._scene.live_open_reading = None
             return
         if dt > _MAX_FRAME_GAP:
             self.interrupt("frame_gap")
             dt = 0.0
         scene = self._scene
         vx = max(0.0, ts.vx_px_s)
+        travel = dt * (self._last_vx + vx) / 2
+        self.cliff_view = self._cliffs.update(ts, travel, dt)
         if scene is not None and scene.kind == "laser" and not p.has_ground_under_player:
             self._finish("interrupted", "ground_lost")
             scene = None
         if scene is None:
             scene = self._scene = self._start(ts)
         else:
-            scene.travel += dt * (self._last_vx + vx) / 2
+            scene.travel += travel
         self._last_t = ts.t
         self._last_vx = vx
         if scene is not None and self._ms(ts.t - scene.start_t) > MAX_SCENE_MS:
@@ -494,14 +610,24 @@ class LampObserver:
                     if scene is None:
                         return
                     crossed = self._terrain(scene, ts)
+                elif self._reopen_unfrozen_layout(scene):
+                    crossed = self._terrain(scene, ts)
             if space_pressed and self._release_flight is not None:
                 if len(scene.presses) < _MAX_PRESSES:
                     scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
                 else:
                     scene.omitted_presses += 1
-            self._lamps(scene, ts)
+            historical_scan = (self._release_flight is not None and
+                               (not scene.entry_visible or (scene.cutoff_t is not None and self.cliff_view is not None)))
+            scanning = scene.scanning_cliff and (self._layout_current(scene) or historical_scan)
+            if (scene.kind != "cliff" or scanning
+                    or (self._release_flight is not None and not scene.entry_visible)):
+                self._lamps(scene, ts)
             if scene.kind == "cliff" and (self._release_flight is not None or scene.cutoff_t is None):
-                scene.coverage.observe(ts, scene.origin - scene.travel, self._vision.ref_player_x, self._right)
+                if scanning:
+                    scene.coverage.observe(ts, scene.origin - scene.travel, self._vision.ref_player_x, self._right)
+                else:
+                    scene.coverage.last = None
             self._freeze(scene, ts)
             self._recheck_open_cliff(scene, ts)
         if self._release_flight is not None:
@@ -519,19 +645,44 @@ class LampObserver:
         self._finish("interrupted", reason)
         self._last_t = None
         self._last_vx = 0.0
+        self._cliffs.reset()
+        self.cliff_view = None
 
-    def invalidate_open_cliff(self) -> None:
-        """Break continuity when the caller cannot forward usable cliff geometry."""
-        if self._scene is not None:
-            self._scene.open_right_x = None
-            self._scene.last_open_reading = None
-            self._scene.live_open_reading = None
+    def _layout_current(self, scene: _Scene) -> bool:
+        return self.cliff_view is not None and scene.layout_start == self.cliff_view.start
+
+    @property
+    def layout_available(self) -> bool:
+        return self._scene is not None and self._layout_current(self._scene)
+
+    def _reopen_unfrozen_layout(self, scene: _Scene) -> bool:
+        view = self.cliff_view
+        if (scene.kind != "cliff" or scene.cutoff_t is not None or view is None or self._layout_current(scene)
+                or not view.saw_entry or view.gap.x1 < self._vision.ref_player_x + _CLIFF_ENTRY_LEAD):
+            return False
+        # Keep the encounter and its inputs, but measurements from before the
+        # loss cannot participate in the new first-lamp decision.
+        if _matches_cliff_edge(view.gap, scene.origin - scene.travel, self._left):
+            scene.earlier_lamps.extend(lamp for lamp in scene.lamps if lamp.confirmed)
+        else:
+            scene.earlier_lamps.clear()
+        scene.layout_start = view.start
+        scene.origin, scene.travel = view.edge, 0.0
+        scene.origin_known = scene.entry_visible = True
+        scene.lamps.clear()
+        scene.coin_lamp = None
+        scene.coin_frames.clear()
+        scene.coverage = _LampCoverage()
+        scene.bank = scene.bank_candidate = None
+        scene.bank_hits = 0
+        scene.saw_void = False
+        return True
 
     def cliff_spacing(self) -> tuple[float, tuple[float, float], int] | None:
         """Read an active first-to-second match as first offset, spacing interval and run count."""
         scene = self._scene
         if (scene is None or self._last_t is None or scene.feature is None
-                or scene.layout_expired or scene.last_cliff_seen != self._last_t
+                or not self._layout_current(scene)
                 or scene.recommendation.get("prediction") != "multi"):
             return None
         if scene.prediction_t != scene.cutoff_t and scene.live_open_reading is None:
@@ -562,8 +713,11 @@ class LampObserver:
     def _start(self, ts: TrackedState) -> _Scene | None:
         p = ts.perception
         ref = self._vision.ref_player_x
-        gap = min((gap for gap in p.cliffs if gap.x2 > ref and gap.x2 - gap.x1 >= 75),
-                  key=lambda gap: gap.x1, default=None)
+        view = self.cliff_view
+        gap = view.gap if view is not None else min(
+            (gap for gap in p.cliffs if gap.x2 > ref and gap.x2 - gap.x1 >= 75),
+            key=lambda gap: gap.x1, default=None,
+        )
         if p.has_ground_under_player:
             laser = min((ob.bbox for ob in p.obstacles if ob.kind == "laser" and ob.bbox.x2 > ref),
                         key=lambda box: box.x1, default=None)
@@ -571,7 +725,9 @@ class LampObserver:
                 return _Scene("laser", ts.t, laser.x1, laser.x1 > self._left + 3)
         if gap is not None:
             return _Scene("cliff", ts.t, gap.x1, gap.x1 > self._left + 3,
-                          entry_visible=p.has_ground_under_player and gap.x1 >= ref + _CLIFF_ENTRY_LEAD)
+                          entry_visible=(view is not None and view.saw_entry
+                                         and gap.x1 >= ref + _CLIFF_ENTRY_LEAD),
+                          layout_start=view.start if view is not None else None)
         return None
 
     def _cliff_interruption(self, scene: _Scene, ts: TrackedState, dt: float) -> str | None:
@@ -616,26 +772,28 @@ class LampObserver:
                     break
         else:
             bank_reading = scene.open_right_x = None
-            last_seen = scene.start_t if scene.last_cliff_seen is None else scene.last_cliff_seen
-            # Retire the layout while retaining the encounter's history and scan.
-            scene.layout_expired |= ts.t - last_seen > _GROUND_CONFIRM_S
-            for gap in p.cliffs:
+            scene.scanning_cliff = False
+            view = self.cliff_view if self._layout_current(scene) else None
+            gaps = (view.gap,) if view is not None else p.cliffs
+            for gap in gaps:
                 # A far-offscreen left edge can only match a gap clipped by the viewport.
-                if gap.x2 - gap.x1 < 55 or not _matches_cliff_edge(gap, edge, self._left):
+                if view is None and (gap.x2 - gap.x1 < 55 or not _matches_cliff_edge(gap, edge, self._left)):
                     continue
                 if scene.bank is not None and edge + scene.bank < self._left:
                     continue
-                if gap.x1 > self._left + 3 and scene.origin_known:
+                if view is not None:
+                    edge = view.edge
+                    scene.travel = scene.origin - edge
+                elif gap.x1 > self._left + 3 and scene.origin_known:
                     scene.travel = scene.origin - gap.x1
                     edge = gap.x1
                 floor_agrees = _cliff_floor_agrees(gap, ref, p.has_ground_under_player)
-                if floor_agrees:
-                    scene.last_cliff_seen = ts.t
+                scene.scanning_cliff = floor_agrees
                 if gap.x1 <= ref < gap.x2 and not p.has_ground_under_player:
                     scene.saw_void = True
                 if gap.x2 < self._right - 3:
                     bank_reading = gap.x2 - edge
-                elif gap.x2 >= self._right and floor_agrees:
+                elif gap.x2 >= self._right and view is not None:
                     scene.open_right_x = self._right
                 if scene.bank is not None and abs(gap.x2 - min(edge + scene.bank, self._right)) > 38:
                     scene.bank = None
@@ -732,7 +890,7 @@ class LampObserver:
 
     def _freeze(self, scene: _Scene, ts: TrackedState) -> None:
         if (scene.kind != "cliff" or not scene.entry_visible or scene.cutoff_t is not None
-                or scene.layout_expired or scene.last_cliff_seen != ts.t):
+                or not self._layout_current(scene)):
             return
         first = min(scene.lamps, key=lambda lamp: lamp.offset, default=None)
         if scene.coin_lamp is not first:
@@ -770,7 +928,8 @@ class LampObserver:
         scene.last_open_anchor_t = first.last_anchor_t
         if self._has_later_lamp(scene, first):
             scene.recommendation = {"refusal": "next_already_visible"}
-        elif not scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING):
+        elif (not scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING)
+              or any(lamp.offset <= first.offset - _MIN_LAMP_SPACING for lamp in scene.earlier_lamps)):
             scene.recommendation = {"refusal": "leading_lamp_unobserved"}
         else:
             scene.matches = _match_layout(scene.feature, self._library)
@@ -782,9 +941,14 @@ class LampObserver:
     def _has_later_lamp(scene: _Scene, first: _Lamp, t: float | None = None) -> bool:
         # The cutoff excludes any earlier possible sighting. After that point,
         # keep blocking only confirmed or still-fresh later tracks.
-        return any(lamp.offset > first.offset and (scene.bank is None or lamp.offset < scene.bank + 15)
-                   and (t is None or lamp.confirmed or t - lamp.last_t <= _GROUND_MAX_GAP_S)
-                   for lamp in scene.lamps)
+        return (
+            any(lamp.offset > first.offset and (scene.bank is None or lamp.offset < scene.bank + 15)
+                and (t is None or lamp.confirmed or t - lamp.last_t <= _GROUND_MAX_GAP_S)
+                for lamp in scene.lamps)
+            or any(lamp.offset >= first.offset + _MIN_LAMP_SPACING
+                   and (scene.bank is None or lamp.offset < scene.bank + 15)
+                   for lamp in scene.earlier_lamps)
+        )
 
     def _open_cliff_span(self, first: _Lamp, right: int) -> _OpenCliffSpan | None:
         box = first.anchor_box
@@ -807,7 +971,7 @@ class LampObserver:
 
     def _recheck_open_cliff(self, scene: _Scene, ts: TrackedState) -> None:
         first = scene.coin_lamp
-        if scene.matches is None or scene.cutoff_t is None or first is None or scene.layout_expired:
+        if scene.matches is None or scene.cutoff_t is None or first is None:
             return
         late = scene.prediction_t is not None and scene.prediction_t != scene.cutoff_t
         if not late and (ts.t - scene.cutoff_t > _MAX_OPEN_CHECK_S
@@ -871,21 +1035,14 @@ class LampObserver:
     def _carry_open_cliff(
         self, scene: _Scene, first: _Lamp, ts: TrackedState, active: tuple[float, float] | None,
     ) -> None:
-        # An active estimate can outlive its anchor only during a verified exit.
+        # A narrowing contour can reaffirm visibility with its measured edge.
+        # Once it vanishes there is no reliable bound from a sampled scroll speed.
         box = first.anchor_box
         if (active is None or box is None or box.x1 > self._left + 3 or box.w >= _LAMP_WIDTH / 2
-                or first.clipped_exit_speed <= 0 or ts.vx_px_s <= 0
+                or first.last_anchor_t != ts.t or first.clipped_exit_speed <= 0
                 or ts.t - active[0] > _GROUND_MAX_GAP_S):
             return
-        if first.last_anchor_t != ts.t:
-            age = ts.t - first.last_anchor_t
-            if first.last_t == ts.t or age > _GROUND_CONFIRM_S:
-                return
-            speed = min(first.clipped_exit_speed, ts.vx_px_s)
-            remaining_width = box.x2 - self._left - speed * age
-            if remaining_width >= _MIN_CLIPPED_WIDTH:
-                return
-        upper = active[1] + max(ts.vx_px_s, 0) * (ts.t - active[0]) + _GEOMETRY_TOLERANCE
+        upper = max(active[1], self._right - box.x2 + _MAX_FULL_LAMP_WIDTH / 2 + _CLIPPED_EDGE_ERROR_PX)
         if upper < scene.recommendation["expected_next_px_range"][0]:
             scene.live_open_reading = (ts.t, upper)
 
@@ -907,11 +1064,23 @@ class LampObserver:
 
     def _record(self, scene: _Scene, outcome: str, reason: str | None) -> dict | None:
         candidates = [lamp for lamp in scene.lamps if scene.bank is None or lamp.offset < scene.bank + 15]
+        current = [lamp for lamp in candidates if lamp.confirmed
+                   and (scene.bank is None or lamp.offset < scene.bank)]
+        lamps = list(current)
+        for lamp in scene.earlier_lamps:
+            if scene.bank is not None and lamp.offset >= scene.bank:
+                continue
+            if not any(abs(lamp.offset - existing.offset) < _MIN_LAMP_SPACING for existing in lamps):
+                lamps.append(lamp)
+                candidates.append(lamp)
         if not candidates:
             return None
-        lamps = sorted((lamp for lamp in candidates if lamp.confirmed
-                        and (scene.bank is None or lamp.offset < scene.bank)),
-                       key=lambda lamp: lamp.offset)
+        lamps.sort(key=lambda lamp: lamp.offset)
+
+        def first_seen(lamp: _Lamp) -> float:
+            earlier_t = min((earlier.first_t for earlier in scene.earlier_lamps
+                             if abs(lamp.offset - earlier.offset) < _MIN_LAMP_SPACING), default=lamp.first_t)
+            return min(lamp.first_t, earlier_t)
         first = lamps[0] if lamps else None
         complete_scan = (first is not None and scene.bank is not None
                          and scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING)
@@ -928,8 +1097,8 @@ class LampObserver:
         first_lamp_conflict = cutoff is not None and first is not scene.coin_lamp
         later = lamps[1] if len(lamps) >= 2 and not first_lamp_conflict else None
         actual_next_ms = None
-        if cutoff is not None and later is not None and later.first_t > cutoff:
-            actual_next_ms = self._ms(later.first_t - cutoff)
+        if cutoff is not None and later is not None and first_seen(later) > cutoff:
+            actual_next_ms = self._ms(first_seen(later) - cutoff)
         return {
             "kind": scene.kind, "prediction": "unknown", "support": 0, "expected_next_ms": None,
             "expected_next_ms_range": None, "expected_next_px_range": None, "match_basis": None,
@@ -948,7 +1117,7 @@ class LampObserver:
             "next_offset_px": None if later is None else round(later.offset - first.offset, 2),
             "far_edge_px": None if scene.bank is None else round(scene.bank, 2),
             "lamps": [{"offset_px": round(lamp.offset, 2), "y": round(lamp.y, 2),
-                       "first_ms": self._ms(lamp.first_t - scene.start_t), "frames": lamp.hits,
+                       "first_ms": self._ms(first_seen(lamp) - scene.start_t), "frames": lamp.hits,
                        "anchor_frames": lamp.anchor_hits}
                       for lamp in lamps],
             "presses": scene.presses, "omitted_presses": scene.omitted_presses,

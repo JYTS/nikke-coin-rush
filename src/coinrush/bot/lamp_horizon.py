@@ -6,29 +6,24 @@ import math
 from dataclasses import dataclass, field
 
 from coinrush.bot.lamp_layout import (
-    MAX_SCENE_MS,
     LampFeature,
     LampObserver,
     LampSample,
-    _GROUND_CONFIRM_S,
     _GROUND_MAX_GAP_S,
     _LAMP_WIDTH,
     _MAX_FRAME_GAP,
     _MIN_CLIPPED_WIDTH,
     _MIN_LAMP_SPACING,
     _PREDICTION_DISTANCE,
+    _CliffTimeline,
     _LampCoverage,
-    _cliff_floor_agrees,
     _has_lamp_shape,
-    _matches_cliff_edge,
     recommend,
 )
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, GameState
 
-_MIN_BANK_WIDTH = 55
-_BANK_POSITION_TOLERANCE = 24
 _LAMP_POSITION_TOLERANCE = 24
 _LAMP_TRACK_TOLERANCE = 55
 _LAMP_HEIGHT_TOLERANCE = 12
@@ -79,30 +74,16 @@ class _LampTrack:
 
 
 @dataclass
-class _BankTrack:
-    offset: float
-    since: float
-    hits: int = 1
-
-    def confirmed(self, t: float) -> bool:
-        return self.hits >= 3 and t - self.since >= _GROUND_CONFIRM_S
-
-
-@dataclass
 class _Cliff:
     edge: float
     start: float
-    last_seen: float
     saw_entry: bool
-    left_clipped: bool
     right_hits: int = 0
-    bank: _BankTrack | None = None
     lamps: list[_LampTrack] = field(default_factory=list)
     coverage: _LampCoverage = field(default_factory=_LampCoverage)
 
     def hide_floor(self) -> None:
         self.right_hits = 0
-        self.bank = None
         self.coverage.last = None
 
     def has_confirmed_lamp_near(self, offset: float) -> bool:
@@ -119,10 +100,14 @@ class LampHorizonTracker:
         self._right = vision.playfield_x2 - 4
         self._library = library
         self._template = LampObserver(vision, library, record=False) if library else None
+        self._cliffs = _CliffTimeline(vision)
         self.reset()
 
     def reset(self) -> None:
-        self._end_cliff()
+        self._cliff: _Cliff | None = None
+        self._cliffs.reset()
+        if self._template is not None:
+            self._template.interrupt("horizon_reset")
         self._last_t: float | None = None
         self._last_vx = 0.0
 
@@ -136,24 +121,36 @@ class LampHorizonTracker:
         previous_t = self._last_t
         dt = 0.0 if previous_t is None else ts.t - previous_t
         if previous_t is not None and dt <= 0.0:
-            self.reset()
+            self._cliff = None
+            self._cliffs.reset()
+            if self._template is not None:
+                self._template.observe(ts, "", False)
             return LampHorizon()
         if dt > _MAX_FRAME_GAP:
             self.reset()
             previous_t, dt = None, 0.0
         vx = max(0.0, ts.vx_px_s)
-        scene, gap = self._observe_cliff(ts, dt * (vx + self._last_vx) / 2)
+        if self._template is None:
+            view = self._cliffs.update(ts, dt * (vx + self._last_vx) / 2, dt)
+        else:
+            self._template.observe(ts, "", False)
+            view = self._template.cliff_view
         self._last_t, self._last_vx = ts.t, vx
-        if scene is None or gap is None:
-            if self._template is not None:
-                self._template.invalidate_open_cliff()
+        if view is None:
+            if self._cliff is not None:
+                self._cliff.hide_floor()
             return LampHorizon()
 
-        underfoot = gap.x1 <= self._ref < gap.x2
+        gap, bank_px = view.gap, view.bank_px
+        scene = self._cliff
+        if scene is None or scene.start != view.start:
+            scene = self._cliff = _Cliff(view.edge, view.start, view.saw_entry)
+        else:
+            scene.edge = view.edge
+        underfoot = gap.x1 <= self._ref
         if dt > _GROUND_MAX_GAP_S:
             scene.hide_floor()
         scene.right_hits = scene.right_hits + 1 if gap.x2 >= self._right else 0
-        bank_px = self._observe_bank(scene, gap, ts)
         visible = self._observe_lamps(scene, gap, ts, previous_t)
         confirmed = [lamp.confirmed_offset for lamp in scene.lamps if lamp.confirmed_offset is not None
                      and (bank_px is None or lamp.confirmed_offset < gap.x2 - scene.edge)]
@@ -168,7 +165,6 @@ class LampHorizonTracker:
 
         spacing_px, support = None, 0
         if self._template is not None:
-            self._template.observe(ts, "", False)
             recommendation = self._template.cliff_spacing()
             if recommendation is not None and len(confirmed) == 1 and first_px is not None:
                 template_first, spacing, runs = recommendation
@@ -176,7 +172,9 @@ class LampHorizonTracker:
                         and (bank_px is None or first_px + spacing[1] < gap.x2 - scene.edge)):
                     spacing_px, support = spacing, runs
 
-        early = self._early_geometry(scene, gap, ts) if len(confirmed) <= 1 else None
+        early = (self._early_geometry(scene, gap, ts)
+                 if len(confirmed) <= 1 and self._template is not None and self._template.layout_available
+                 else None)
 
         return LampHorizon(
             visible=visible,
@@ -219,70 +217,6 @@ class LampHorizonTracker:
         if gap.x2 < self._right - 3 and first[0] + high >= gap.x2:
             return None
         return offset, (low, high), early["support"]
-
-    def _end_cliff(self) -> None:
-        self._cliff: _Cliff | None = None
-        if self._template is not None:
-            self._template.interrupt("horizon_reset")
-
-    def _observe_cliff(self, ts: TrackedState, travel: float) -> tuple[_Cliff | None, CliffSegment | None]:
-        p = ts.perception
-        scene = self._cliff
-        if scene is not None:
-            scene.edge -= travel
-            gaps = (gap for gap in p.cliffs if _matches_cliff_edge(gap, scene.edge, self._left))
-            gap = min(gaps, key=lambda g: abs(g.x1 - max(scene.edge, self._left)), default=None)
-            bank = scene.bank
-            crossed = False
-            if bank is not None and bank.confirmed(scene.last_seen):
-                bank_x = scene.edge + bank.offset
-                if gap is not None and gap.x2 <= self._ref:
-                    crossed = abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
-                elif gap is None or gap.x2 >= self._right:
-                    crossed = bank_x <= self._ref
-            if (crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S
-                    or (ts.t - scene.start) * 1000 > MAX_SCENE_MS):
-                self._end_cliff()
-            elif (gap is not None and gap.x2 - gap.x1 >= 55
-                  and _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player)):
-                if gap.x1 <= self._left + 3:
-                    scene.left_clipped = True
-                elif not scene.left_clipped:
-                    scene.edge = float(gap.x1)
-                scene.last_seen = ts.t
-                return scene, gap
-            else:
-                # Missing or contradictory terrain does not renew this cliff.
-                scene.hide_floor()
-                return None, None
-
-        gap = min((g for g in p.cliffs if g.x2 > self._ref and g.x2 - g.x1 >= 75),
-                  key=lambda g: g.x1, default=None)
-        if gap is None or not _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player):
-            return None, None
-
-        scene = self._cliff = _Cliff(
-            float(gap.x1), ts.t, ts.t, saw_entry=p.has_ground_under_player and gap.x1 > self._left + 3,
-            left_clipped=gap.x1 <= self._left + 3,
-        )
-        return scene, gap
-
-    def _observe_bank(self, scene: _Cliff, gap: CliffSegment, ts: TrackedState) -> float | None:
-        p = ts.perception
-        end = min((other.x1 for other in p.cliffs if other.x1 >= gap.x2), default=self._right)
-        if (end - gap.x2 < _MIN_BANK_WIDTH
-                or any(ob.bbox.x1 < gap.x2 + _MIN_BANK_WIDTH and ob.bbox.x2 > gap.x2
-                       for ob in p.obstacles)):
-            scene.bank = None
-            return None
-
-        offset = gap.x2 - scene.edge
-        bank = scene.bank
-        if bank is None or abs(bank.offset - offset) > _BANK_POSITION_TOLERANCE:
-            scene.bank = _BankTrack(offset, ts.t)
-            return None
-        bank.hits += 1
-        return float(gap.x2 - self._ref) if bank.confirmed(ts.t) else None
 
     def _observe_lamps(
         self, scene: _Cliff, gap: CliffSegment, ts: TrackedState, previous_t: float | None,
