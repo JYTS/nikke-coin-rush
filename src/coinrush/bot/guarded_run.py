@@ -63,6 +63,7 @@ class GuardedSingleRun:
     OPENING_S = 8.0
     SETTLEMENT_S = 2.5
     RUSH_TRANSITION_S = 0.75
+    RUSH_FLASH_TRANSITION_S = 1.20
     MAX_FRAME_GAP_S = COUNTDOWN_MAX_GAP_S
 
     def __init__(
@@ -90,6 +91,9 @@ class GuardedSingleRun:
         self._rush_transition_at: float | None = None
         self._rush_recovery_phase: bool | None = None
         self._rush_recovery_frames = 0
+        self._last_rush_exit_t: float | None = None
+        self._last_verified_flash_t: float | None = None
+        self._verifying_rush_exit = False
         self._last_visible_play: tuple[float, FramePerception] | None = None
         self.has_fallen = False
         self.monitor_join_failed = False
@@ -114,6 +118,15 @@ class GuardedSingleRun:
             return last[1]
         return None
 
+    def can_verify_rush_exit(self, t: float) -> bool:
+        last = self._last_rush_exit_t
+        return self._rush_phase or (last is not None and t - last <= self.MAX_FRAME_GAP_S) or (
+            self.in_rush_transition and self._verifying_rush_exit
+        )
+
+    def needs_rush_confirmation(self, perc: FramePerception) -> bool:
+        return self.in_rush_transition or perc.is_rush != self._rush_phase or perc.is_rush_transition
+
     def abort(self, reason: str) -> None:
         with self._finish_lock:
             if self._finished is None:
@@ -126,7 +139,11 @@ class GuardedSingleRun:
         clicked_at = self._clicked_at
         terminal_since = self._terminal_since
         rush_transition_at = self._rush_transition_at
+        last_verified_flash_t = self._last_verified_flash_t
         last_frame_t = self._last_frame_t
+        rush_limit = self.RUSH_TRANSITION_S
+        if last_verified_flash_t is not None and t - last_verified_flash_t <= self.MAX_FRAME_GAP_S:
+            rush_limit = self.RUSH_FLASH_TRANSITION_S
         if clicked_at is None:
             if t >= self._prepare_until:
                 self.abort("等待就绪超时")
@@ -136,7 +153,7 @@ class GuardedSingleRun:
             self.abort("未在 8 秒内确认本次开局")
         elif terminal_since is not None and t - terminal_since >= self.SETTLEMENT_S:
             self.abort("等待可读结算页超时")
-        elif rush_transition_at is not None and t - rush_transition_at >= self.RUSH_TRANSITION_S:
+        elif rush_transition_at is not None and t - rush_transition_at >= rush_limit:
             self.abort("RUSH 转场后未能连续确认本局画面")
         if self.armed and last_frame_t is not None and t - last_frame_t > self.MAX_FRAME_GAP_S:
             self.abort("连续画面采样中断")
@@ -305,7 +322,6 @@ class GuardedSingleRun:
                 self._rush_phase = perc.is_rush
             elif (
                 state == GameState.COUNTDOWN
-                or (perc.is_transition and self._countdown_t is not None)
                 or (not self._saw_countdown and (ready or state == GameState.LOADING))
             ):
                 return False
@@ -317,6 +333,8 @@ class GuardedSingleRun:
             if self._terminal_since is None:
                 self._terminal_since = t
             self._rush_transition_at = None
+            self._last_verified_flash_t = None
+            self._verifying_rush_exit = False
             if ready:
                 with self._finish_lock:
                     if self._finished is None:
@@ -329,23 +347,39 @@ class GuardedSingleRun:
                     self._terminal_since = t
                 self.has_fallen = True
                 self._rush_transition_at = None
+                self._last_verified_flash_t = None
+                self._verifying_rush_exit = False
                 return False
 
-        rush_flash = perc.is_rush_transition or (evidence is not None and evidence.rush_flash)
-        rush_roll = evidence is not None and evidence.rush_roll
+        phase_confirmed = evidence is not None and evidence.full_hud and evidence.phase_confirmed
+        exit_flash = (
+            evidence is not None and evidence.full_hud and evidence.rush_exit_flash and self.can_verify_rush_exit(t)
+        )
+        rush_flash = evidence is not None and evidence.full_hud and evidence.rush_flash
+        rush_roll = evidence is not None and evidence.full_hud and evidence.rush_roll
         if self._terminal_since is None and (
-            rush_flash or rush_roll or self.in_rush_transition
+            rush_flash or exit_flash or rush_roll or self.in_rush_transition
             or (visible_play and perc.is_rush != self._rush_phase)
         ):
             if self._rush_transition_at is None:
                 self._rush_transition_at = t
-                self._rush_recovery_phase = perc.is_rush if rush_roll else not self._rush_phase
-            if rush_flash or rush_roll:
-                if rush_flash:
-                    self._rush_recovery_phase = not self._rush_phase
+                self._rush_recovery_phase = perc.is_rush
+            if rush_flash and self._verifying_rush_exit:
+                self.abort("RUSH 退出时出现冲突的阶段证据")
+                return False
+            if exit_flash or rush_flash:
+                self._last_verified_flash_t = t
+                if exit_flash:
+                    self._verifying_rush_exit = True
+                    self._rush_recovery_phase = False
+                else:
+                    self._rush_recovery_phase = True
                 self._rush_recovery_frames = 0
                 return False
-            if not visible_play:
+            if rush_roll:
+                self._rush_recovery_frames = 0
+                return False
+            if not visible_play or not phase_confirmed:
                 self.abort("RUSH 转场期间出现无法识别的画面")
                 return False
             if perc.is_rush != self._rush_recovery_phase:
@@ -354,8 +388,12 @@ class GuardedSingleRun:
             self._rush_recovery_frames += 1
             if self._rush_recovery_frames < 3:
                 return False
+            if self._rush_phase and not perc.is_rush:
+                self._last_rush_exit_t = t
             self._rush_phase = perc.is_rush
             self._rush_transition_at = None
+            self._last_verified_flash_t = None
+            self._verifying_rush_exit = False
             self._rush_recovery_phase = None
             self._rush_recovery_frames = 0
         if not visible_play or self._terminal_since is not None:

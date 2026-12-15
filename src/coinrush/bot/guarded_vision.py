@@ -14,9 +14,11 @@ from coinrush.vision.types import BBox, FramePerception, GameState
 @dataclass(frozen=True)
 class GuardedSceneEvidence:
     full_hud: bool = False
+    phase_confirmed: bool = False
     rush_flash: bool = False
     rush_roll: bool = False
     confirmed_fall: bool = False
+    rush_exit_flash: bool = False
 
 
 def _full_game_hud(hsv: np.ndarray) -> bool:
@@ -41,6 +43,32 @@ def _rush_streaks(hsv: np.ndarray) -> bool:
     gold = cv2.inRange(band, (9, 70, 180), (38, 255, 255))
     rows = (gold != 0).mean(axis=1) > 0.48
     return int(rows.sum()) >= 80 and sum(int(zone.sum()) >= 10 for zone in np.array_split(rows, 4)) >= 2
+
+
+def _normal_hp_hud(hsv: np.ndarray, hp_ratio: float | None) -> bool:
+    hp_label = cv2.inRange(hsv[64:81, 499:525], (0, 0, 190), (180, 60, 255))
+    return (hp_ratio or 0.0) >= 0.03 and cv2.countNonZero(hp_label) >= 18
+
+
+def is_low_cliff_player(perc: FramePerception, cfg: VisionConfig) -> bool:
+    box = perc.player.bbox
+    return (
+        box is not None and perc.player.detected and not perc.is_rush and not perc.has_ground_under_player
+        and perc.next_cliff_dist_px == 0 and box.y1 >= cfg.floor_surface_y - 8 and box.y2 >= cfg.player_y2
+    )
+
+
+def _continuous_cliff_descent(perc: FramePerception, previous: FramePerception, cfg: VisionConfig) -> bool:
+    current, last = perc.player.bbox, previous.player.bbox
+    if current is None or last is None or not is_low_cliff_player(perc, cfg):
+        return False
+    return (
+        not previous.is_rush and not previous.has_ground_under_player and previous.next_cliff_dist_px == 0
+        and last.y2 >= cfg.floor_surface_y - 10 and 14 <= current.y1 - last.y1 <= 68
+        and current.y2 - last.y2 >= 14 and abs(current.cx - last.cx) <= 28
+        and any(c.x1 <= current.cx < c.x2 for c in perc.cliffs)
+        and any(c.x1 <= last.cx < c.x2 for c in previous.cliffs)
+    )
 
 
 _OUTLINE_KERNEL = np.ones((7, 7), np.uint8)
@@ -87,18 +115,27 @@ def _has_avatar_shape(hsv: np.ndarray, patch: BBox, previous: BBox, *, fell: boo
 
 def guarded_scene_evidence(
     canvas: np.ndarray, perc: FramePerception, previous: FramePerception | None, cfg: VisionConfig,
+    *, check_rush_exit: bool = False,
 ) -> GuardedSceneEvidence:
     """Inspect additional signs without replacing a failed primary player detection."""
-    if perc.state != GameState.PLAYING or perc.is_transition:
+    if perc.state != GameState.PLAYING:
         return GuardedSceneEvidence()
     hsv = cv2.cvtColor(canvas, cv2.COLOR_BGR2HSV)
     if not _full_game_hud(hsv):
         return GuardedSceneEvidence()
-    if perc.player.detected:
-        return GuardedSceneEvidence(full_hud=True)
     rush_hud = perc.is_rush and _rush_timer(hsv)
-    if rush_hud and _rush_streaks(hsv):
+    normal_hud = not perc.is_rush and _normal_hp_hud(hsv, perc.hp_ratio)
+    if check_rush_exit and normal_hud and _rush_streaks(hsv):
+        return GuardedSceneEvidence(full_hud=True, rush_exit_flash=True)
+    if perc.is_rush and (rush_hud or perc.is_rush_transition) and _rush_streaks(hsv):
         return GuardedSceneEvidence(full_hud=True, rush_flash=True)
+    if perc.is_transition:
+        return GuardedSceneEvidence(full_hud=True)
+    if perc.player.detected:
+        return GuardedSceneEvidence(
+            full_hud=True, phase_confirmed=rush_hud or normal_hud,
+            confirmed_fall=previous is not None and _continuous_cliff_descent(perc, previous, cfg),
+        )
     if previous is None or (last := previous.player.bbox) is None:
         return GuardedSceneEvidence(full_hud=True)
     if rush_hud and previous.is_rush:

@@ -35,7 +35,7 @@ from coinrush.bot.flight_log import (
     save_settlement_image,
 )
 from coinrush.bot.guarded_run import GuardedSingleRun, GuardedWork, GuardedWorkStopped
-from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence
+from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence, is_low_cliff_player
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
@@ -172,6 +172,7 @@ class BotRunner:
     ) -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
         previous = guarded.recent_visible_play(t)
         playing, has_fallen = guarded.playing, guarded.has_fallen
+        can_verify_exit, in_transition = guarded.can_verify_rush_exit(t), guarded.in_rush_transition
 
         def analyze() -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
             perc = self._detector.analyze(canvas)
@@ -182,11 +183,15 @@ class BotRunner:
             if ready and click:
                 ready = is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
             evidence = None
-            if (
-                playing and perc.state == GameState.PLAYING and not perc.is_transition
-                and (not perc.player.detected or has_fallen)
+            cfg = self._cfg.vision
+            check_exit = can_verify_exit and not perc.is_rush and (perc.is_rush_transition or in_transition)
+            check_player = not perc.is_transition and (
+                not perc.player.detected or has_fallen or is_low_cliff_player(perc, cfg)
+            )
+            if playing and perc.state == GameState.PLAYING and (
+                check_exit or check_player or guarded.needs_rush_confirmation(perc)
             ):
-                evidence = guarded_scene_evidence(canvas, perc, previous, self._cfg.vision)
+                evidence = guarded_scene_evidence(canvas, perc, previous, cfg, check_rush_exit=check_exit)
             return perc, ready, evidence
 
         return work.call(analyze, "游戏画面识别")

@@ -76,6 +76,9 @@ class ScriptedGame:
         cv2.rectangle(countdown, (535, 265), (745, 395), (170, 95, 20), -1)
         fresh_play = _jump_frame()
         _draw_hud(fresh_play, hp_frac=0.98)
+        fresh_play[22:45, 599:647] = 235
+        fresh_play[22:45, 689:725] = 235
+        fresh_play[67:76, 503:519] = 235
         low_hp = _jump_frame()
         low_hp[81:95, 493:784] = 0
         _draw_hud(low_hp, hp_frac=0.436)
@@ -89,12 +92,18 @@ class ScriptedGame:
         _draw_hud(hud_only, hp_frac=0.50)
         flash = _blank_frame()
         flash[:, 372:908] = 248
-        rush_flash = fresh_play.copy()
+        rush_flash = rush_a.copy()
         cv2.rectangle(rush_flash, (480, 280), (800, 610), (20, 140, 245), -1)
+        rush_exit_flash = fresh_play.copy()
+        cv2.rectangle(rush_exit_flash, (480, 280), (800, 610), (20, 140, 245), -1)
+        partial_hud_flash = _blank_frame()
+        cv2.rectangle(partial_hud_flash, (785, 20), (825, 65), (20, 140, 245), -1)
+        cv2.rectangle(partial_hud_flash, (480, 280), (800, 610), (20, 140, 245), -1)
         self.frames = {
             "game_over": game_over, "hud_only": hud_only, "unknown": _blank_frame(), "flash": flash,
             "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
             "rush_a": rush_a, "rush_b": rush_b, "rush_flash": rush_flash,
+            "rush_exit_flash": rush_exit_flash, "partial_hud_flash": partial_hud_flash,
             "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
             "unready": _settle_unready_frame(), "missing": None, "loading": _blank_frame() * 0,
         }
@@ -546,7 +555,7 @@ def test_guarded_visual_gate_is_bounded_before_dispatch(run_batch, monkeypatch, 
     unblock = Event()
     blocked_at = []
 
-    def stalled(*_args):
+    def stalled(*_args, **_kwargs):
         blocked_at.append(monotonic())
         unblock.wait(2.0)
         return True
@@ -576,7 +585,9 @@ def test_guarded_visual_gate_is_bounded_before_dispatch(run_batch, monkeypatch, 
 def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, monkeypatch, tmp_path, last_screen):
     monkeypatch.setattr(
         runner_module, "guarded_scene_evidence",
-        lambda _canvas, perc, *_args: GuardedSceneEvidence(full_hud=True, confirmed_fall=not perc.player.detected),
+        lambda _canvas, perc, *_args, **_kwargs: GuardedSceneEvidence(
+            full_hud=True, confirmed_fall=not perc.player.detected,
+        ),
     )
     game, mouse, _, saved = run_batch(
         [
@@ -618,7 +629,7 @@ def test_guarded_only_resumes_same_run_after_rush_transition(run_batch, fault, i
     elif fault == "timeout":
         following = [gameplay] * 6
     else:
-        following = [rush] * 3 + [transition] + [gameplay] * 3 + [Step(advance=0.125)]
+        following = [rush] * 3 + [replace(transition, screen="rush_exit_flash")] + [gameplay] * 3 + [Step(advance=0.125)]
     game, mouse, _, saved = run_batch(
         [*_guarded_opening(), transition, *following],
         guarded_seconds=15, expected_code=1 if fault else 3,
@@ -628,6 +639,22 @@ def test_guarded_only_resumes_same_run_after_rush_transition(run_batch, fault, i
     assert all(up or index in (4, 8, 12) for index, up in game.key_frames)
     assert len(mouse.moves) == 1
     assert bool(saved) == (fault is None)
+
+
+def test_guarded_rejects_native_flash_with_only_a_pause_color_block(run_batch):
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("partial_hud_flash", advance=0.125),
+            *([Step("rush_a", advance=0.125)] * 3), Step(),
+        ],
+        guarded_seconds=15, expected_code=1,
+    )
+    raw = VisionDetector(AppConfig().vision).analyze(game.frames["partial_hud_flash"])
+    assert raw.state == GameState.PLAYING and raw.is_rush_transition
+    assert game.index == 5
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
 
 
 @pytest.mark.parametrize(("ocr_mode", "expected_code"), [

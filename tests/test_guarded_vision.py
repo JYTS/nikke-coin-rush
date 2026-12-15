@@ -7,7 +7,7 @@ from coinrush.bot.guarded_run import GuardedSingleRun
 from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.detector import VisionDetector
-from coinrush.vision.types import BBox, GameState
+from coinrush.vision.types import BBox, CliffSegment, GameState
 
 
 def _hud() -> np.ndarray:
@@ -16,6 +16,7 @@ def _hud() -> np.ndarray:
     canvas[15:58, 782:832] = (20, 160, 240)
     canvas[22:45, 599:647] = 235
     canvas[22:45, 689:725] = 235
+    canvas[67:76, 503:519] = 235
     canvas[85:94, 523:784] = (224, 150, 40)
     return canvas
 
@@ -35,6 +36,7 @@ def _play(*, rush: bool = False, player: BBox | None = None, cliff: bool = False
     return replace(
         base, state=GameState.PLAYING, hp_ratio=0.9, player=state, is_rush=rush,
         has_ground_under_player=not cliff, next_cliff_dist_px=0.0 if cliff else None,
+        cliffs=(CliffSegment(372, 825),) if cliff else (),
     )
 
 
@@ -75,6 +77,16 @@ def test_fall_requires_shape_below_the_cutoff_and_a_started_descent_over_a_cliff
     ).confirmed_fall
 
 
+def test_continuous_cliff_descent_confirms_fall_before_player_leaves_search_band():
+    cfg = VisionConfig()
+    first = _play(player=BBox(436, 537, 478, 579), cliff=True)
+    low = _play(player=BBox(442, 573, 489, 600), cliff=True)
+    assert guarded_scene_evidence(_hud(), low, first, cfg).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), low, low, cfg).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), replace(low, cliffs=()), first, cfg).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), low, _play(player=first.player.bbox, cliff=False), cfg).confirmed_fall
+
+
 def _start(guard: GuardedSingleRun, *, rush: bool = False):
     guard.record_click(0.0, True)
     play = _play(rush=rush, player=BBox(430, 280, 484, 330))
@@ -87,13 +99,83 @@ def test_same_rush_roll_recovery_requires_three_consecutive_primary_detections()
     guard = GuardedSingleRun(15, 0.0, lambda: None)
     play = _start(guard, rush=True)
     roll = GuardedSceneEvidence(full_hud=True, rush_roll=True)
+    phase = GuardedSceneEvidence(full_hud=True, phase_confirmed=True)
     assert not guard.observe(0.25, _play(rush=True), False, roll)
     assert not guard.input_fresh(0.25)
-    assert not guard.observe(0.3, play, False)
+    assert not guard.observe(0.3, play, False, phase)
     assert not guard.observe(0.35, _play(rush=True), False, roll)
-    assert not guard.observe(0.4, play, False)
-    assert not guard.observe(0.45, play, False)
-    assert guard.observe(0.5, play, False)
+    assert not guard.observe(0.4, play, False, phase)
+    assert not guard.observe(0.45, play, False, phase)
+    assert guard.observe(0.5, play, False, phase)
+
+
+def test_recognized_exit_stays_input_free_until_normal_hud_recovers():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    rush = _start(guard, rush=True)
+    normal = replace(rush, is_rush=False)
+    phase = GuardedSceneEvidence(full_hud=True, phase_confirmed=True)
+    assert not guard.observe(0.3, normal, False, phase)
+    assert not guard.observe(0.4, normal, False, phase)
+    assert guard.observe(0.5, normal, False, phase)
+
+    flash = _hud()
+    for y in (175, 270, 385, 500):
+        flash[y:y + 23, 382:899] = (20, 160, 240)
+    masked = replace(_play(), is_transition=True, is_rush_transition=True)
+    exit_flash = guarded_scene_evidence(flash, masked, normal, VisionConfig(), check_rush_exit=True)
+    assert exit_flash.rush_exit_flash
+    for tick in range(6, 17):
+        t = tick / 10
+        assert not guard.observe(t, masked, False, exit_flash)
+        assert not guard.input_fresh(t)
+        assert guard.stop_reason(t) is None
+    assert not guard.observe(1.65, normal, False, phase)
+    assert not guard.observe(1.70, normal, False, phase)
+    assert guard.observe(1.75, normal, False, phase)
+
+
+def test_verified_rush_exit_extension_has_an_absolute_limit():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    _start(guard, rush=True)
+    masked = replace(_play(), is_transition=True, is_rush_transition=True)
+    exit_flash = GuardedSceneEvidence(full_hud=True, rush_exit_flash=True)
+    for tick in range(3, 15):
+        t = tick / 10
+        assert not guard.observe(t, masked, False, exit_flash)
+        assert guard.stop_reason(t) is None
+    assert not guard.observe(1.51, masked, False, exit_flash)
+    assert guard.stop_reason(1.51) is not None
+
+
+def test_verified_rush_entry_can_cross_750_ms_only_with_continuous_flash_and_phase_confirmation():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    normal = _start(guard)
+    masked = replace(_play(rush=True), is_transition=True, is_rush_transition=True)
+    entry_flash = GuardedSceneEvidence(full_hud=True, rush_flash=True)
+    for tick in range(3, 14):
+        t = tick / 10
+        assert not guard.observe(t, masked, False, entry_flash)
+        assert not guard.input_fresh(t)
+        assert guard.stop_reason(t) is None
+    rush = replace(normal, is_rush=True)
+    phase = GuardedSceneEvidence(full_hud=True, phase_confirmed=True)
+    assert not guard.observe(1.35, rush, False, phase)
+    assert not guard.observe(1.4, rush, False, phase)
+    assert guard.observe(1.45, rush, False, phase)
+
+
+def test_extended_flash_cannot_survive_lost_hud_or_conflicting_phase():
+    for conflicting in (False, True):
+        guard = GuardedSingleRun(15, 0.0, lambda: None)
+        rush = _start(guard, rush=True)
+        masked = replace(_play(), is_transition=True, is_rush_transition=True)
+        exit_flash = GuardedSceneEvidence(full_hud=True, rush_exit_flash=True)
+        for tick in range(3, 11):
+            assert not guard.observe(tick / 10, masked, False, exit_flash)
+        evidence = GuardedSceneEvidence(full_hud=conflicting, rush_flash=conflicting)
+        assert not guard.observe(1.08, replace(masked, is_rush=conflicting), False, evidence)
+        assert guard.stop_reason(1.08) is not None
+        assert not guard.observe(1.1, rush, False, GuardedSceneEvidence(full_hud=True, phase_confirmed=True))
 
 
 def test_unknown_frame_stops_during_a_previously_confirmed_roll():
