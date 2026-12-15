@@ -9,7 +9,7 @@ import math
 import re
 from collections import Counter, deque
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from statistics import median
@@ -86,6 +86,7 @@ class RouteAction:
     feet_y: float
     vy_px_s: float
     lamp_px: float | None
+    unique_visible_target: bool = False
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,8 @@ def _valid_actions(actions: tuple[RouteAction, ...]) -> bool:
         and (i == 0 or actions[i - 1].at_s < a.at_s)
         and _finite_value(a.feet_y, 0, 720) and _finite_value(a.vy_px_s, -5000, 5000)
         and (a.lamp_px is None or _finite_value(a.lamp_px, 0, 1000))
+        and type(a.unique_visible_target) is bool
+        and (not a.unique_visible_target or (a.kind == "hook" and a.lamp_px is not None))
         for i, a in enumerate(actions)
     )
 
@@ -276,7 +279,7 @@ class SuccessRouteIndex:
             key = route.run_id, route.route_id
             group = _group(route.run_id)
             points = _eligible_checkpoints(route)
-            if key in seen or not group or not points:
+            if key in seen or not _valid_stamp(group) or not points:
                 continue
             seen.add(key)
             if len(seen) > _MAX_ROUTES:
@@ -313,7 +316,7 @@ class SuccessRouteIndex:
             assert landing is not None
             candidates.append(RouteCandidate(
                 route.run_id, route.route_id, round(distance, 3), tuple(
-                    RouteAction(a.kind, round(a.at_s - point.at_s, 4), a.feet_y, a.vy_px_s, a.lamp_px)
+                    replace(a, at_s=round(a.at_s - point.at_s, 4))
                     for a in route.actions if point.at_s <= a.at_s and _before_landing(a, landing)
                 ), round(landing - point.at_s, 4),
                 point.query.phase == "relay" or sum(a.kind == "hook" and a.at_s < landing for a in route.actions) >= 2,
@@ -562,7 +565,14 @@ class _Scene:
             kind = ("hook" if hook else "release" if just_released else
                     "jump" if jump else "jump_release" if edge == "release" and reason == "tap_release" else None)
             if kind is not None:
-                self.actions.append(RouteAction(kind, round(t, 4), feet, vy, lamp))
+                targets = [ch for ch in frame.p.chandeliers if ch.bbox.x2 > cfg.ref_player_x] if hook else []
+                unique_visible_target = (
+                    gap is not None and lamp is not None and len(targets) == 1
+                    and gap.x1 <= targets[0].anchor_x < gap.x2 and targets[0].bbox.w >= 105
+                    and targets[0].bbox.x2 < cfg.playfield_x2 - 8
+                    and abs(targets[0].dist_px - lamp) <= 1.0
+                )
+                self.actions.append(RouteAction(kind, round(t, 4), feet, vy, lamp, unique_visible_target))
         if hook:
             self.active_hook = round(t, 4) if lamp is not None and feet is not None and vy is not None else None
             self.hook_motion.clear()
@@ -702,7 +712,7 @@ def extract_routes(
     routes = []
     seen = set()
     for run in sorted({p.resolve(strict=True) for p in run_dirs}):
-        if not _group(run.name) or run.name in seen:
+        if not _valid_stamp(_group(run.name)) or run.name in seen:
             counters["unrecognized_or_duplicate_run"] += 1
             continue
         seen.add(run.name)

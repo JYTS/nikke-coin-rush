@@ -79,10 +79,15 @@ class _CurrentHookHint(CliffActionHint):
     # The rolling planner caches the lookup's return value across frames.
     # Validate against the current frame each time it compares a candidate.
     current: Callable[[], CliffActionHint | None] = field(compare=False, repr=False)
+    space_is_up: Callable[[], bool] = field(compare=False, repr=False)
 
     def matches(self, action: CliffAction) -> bool:
         hint = self.current()
         return hint is not None and hint.matches(action)
+
+    def prefers_delay(self, action: CliffAction) -> bool:
+        hint = self.current()
+        return hint is not None and self.space_is_up() and hint.prefers_delay(action)
 
 
 class HistoricalHooks:
@@ -115,6 +120,7 @@ class HistoricalHooks:
         self._current: CliffActionHint | None = None
         self._jump_at: float | None = None
         self._holding = False
+        self._space_held = False
         self._released_at: float | None = None
 
     def note_dispatch(
@@ -122,6 +128,8 @@ class HistoricalHooks:
     ) -> None:
         if self._cutoff is None:
             return
+        if space_pressed or space_released:
+            self._space_held = space_pressed
         if space_pressed and decision.state == "JUMP_TAP" and decision.reason.startswith("jump_"):
             self._jump_at = t
             self._released_at = None
@@ -227,7 +235,7 @@ class HistoricalHooks:
         def current() -> CliffActionHint | None:
             return self._current if self._phase == phase else None
 
-        return _CurrentHookHint(0.0, 0.0, 0.0, 0, current)
+        return _CurrentHookHint(0.0, 0.0, 0.0, 0, current, lambda: not self._space_held)
 
     def _same_gap(self, previous: CliffSegment, current: CliffSegment, scroll: float) -> bool:
         left = self._vision.playfield_x1
@@ -247,7 +255,7 @@ class HistoricalHooks:
         for candidate in matches.candidates:
             shot = next((action for action in candidate.actions if action.kind == "hook"), None)
             speed = candidate.checkpoint_speed_px_s
-            if (shot is None or shot.lamp_px is None or speed is None
+            if (shot is None or not shot.unique_visible_target or shot.lamp_px is None or speed is None
                     or candidate.distance > 0.60 or not 0 <= shot.at_s <= _HORIZON_S):
                 return None
             projected.append(shot.lamp_px + shot.at_s * speed)
@@ -280,4 +288,4 @@ class HistoricalHooks:
             return None
         center = median(times)
         return CliffActionHint(target_px, max(0.0, center - _WINDOW_PAD_S),
-                               min(_HORIZON_S, center + _WINDOW_PAD_S), len(times))
+                               min(_HORIZON_S, center + _WINDOW_PAD_S), len(times), shot_times_s=tuple(times))

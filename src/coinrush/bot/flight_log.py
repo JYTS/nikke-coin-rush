@@ -674,6 +674,7 @@ _CLIFF_REASON_LABELS = {
     "falling_relay_descent_hook": "复核当前灯框后确认急坠出钩",
     "falling_relay_uncertain": "裁边灯的出钩证据不足",
     "rolling_shore_release": "沿滚动规划提前松钩到岸",
+    "historical_hook_wait": "在已确认的出钩窗口内延后一帧",
 }
 _CLIFF_BLOCK_LABELS = {
     "focus_lost": "失焦", "paused": "暂停", "stopped": "停止", "batch_stopped": "批次停止",

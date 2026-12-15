@@ -13,6 +13,10 @@ from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.rolling_lamps import HistoricalHooks, configure_lamp_policy
+from coinrush.bot.success_routes import (
+    ObservedRoute, RouteAction, RouteCheckpoint, RouteEvidence, RouteQuery, SuccessRouteIndex,
+)
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
@@ -1360,9 +1364,94 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         assert 0.0 < planned.actions[1].earliest_s <= planned.actions[1].latest_s <= planned.horizon_s
         assert active.last_cliff_action_plan == replace(planned, applied=True)
         assert active.last_cliff_plan.reason == "rolling_shore_release"
+        assert shadow.last_cliff_plan == replace(active.last_cliff_plan, applied=False)
     else:
         assert decision == ordinary
         assert active.last_cliff_action_plan is None
+
+
+@pytest.mark.parametrize("history_case", [
+    "agreed", "insufficient", "near_failure", "ambiguous", "scene_change", "no_wide_spacing", "template_only",
+])
+def test_historical_hook_wait_changes_only_the_verified_active_key_edge(forecast, history_case):
+    speed, feet, target = 650.0, 380.0, 185.0
+    release_t = 0.115
+    frames = [
+        replace(_frame(tick, feet + 1700 * offset**2, 3400 * offset,
+                       max(_VISION.playfield_x1 + 4 - _REF, edge - speed * offset),
+                       (_lamp(target - speed * offset),) if tick >= 8 else ()), vx_px_s=speed)
+        for tick, offset, edge in (
+            (7, -_DT, -22 if history_case == "scene_change" else -170),
+            (8, 0.0, -170),
+            (9, _DT, -170),
+        )
+    ]
+    def build(ts):
+        frame = _Forecast(speed_px_s=speed, visible=ts.valid_chandeliers, observed_lamps=2,
+                          evidence_source="observed", spacing_px=(425, 435))
+        if history_case == "template_only":
+            return replace(frame, first_px=85, spacing_px=(245, 255), support=3, evidence_source="template")
+        if history_case == "no_wide_spacing":
+            return replace(frame, spacing_px=None)
+        return frame
+
+    forecast(build)
+    ts = frames[1]
+    query = RouteQuery.from_tracked(ts, "relay", since_release_s=ts.t - release_t, vision=_VISION)
+    assert query is not None
+    historical_distances = (168, 169, 170) if history_case != "insufficient" else (168, 170)
+    routes = [
+        ObservedRoute(
+            f"run-20261215-21595{i}", "cliff-001", "landed",
+            (RouteCheckpoint(0.10, replace(query, lamp_px=distance)),),
+            (RouteAction("hook", 0.10, feet, 0, distance, unique_visible_target=history_case != "ambiguous"),
+             RouteAction("release", 0.50, 330, -250, None)),
+            RouteEvidence(("tail",), True, True, 0.8, 1.0, (0.10,), 0.9, (), "sustained_landing"),
+        ) for i, distance in enumerate(historical_distances)
+    ]
+    if history_case == "near_failure":
+        routes.append(replace(routes[0], route_id="cliff-002", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20261215-220000-2", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20260231-220000", outcome="fell"))
+    index = SuccessRouteIndex(tuple(routes))
+    cfg = BotConfig(dist_jitter_px=0.0)
+    outcomes = {}
+    for mode in ("off", "shadow", "active"):
+        rng = random.Random(7)
+        history = HistoricalHooks(_VISION, index)
+        history.start_run("20261215-220000")
+        policy = BotPolicy(cfg, rng=rng)
+        configure_lamp_policy(policy, _VISION, None, mode=mode, strategy="rolling", history=history)
+        # Start just after a verified release and deliver the same edge to both observers.
+        policy._grapple_release_t = release_t
+        history.note_dispatch(release_t, ActionDecision(False, "AIRBORNE", "grapple_release"),
+                              space_pressed=False, space_released=True)
+        decisions = []
+        space_down = False
+        shot_frame_plan = None
+        for frame in frames:
+            history.observe(frame)
+            decision = policy.step(frame)
+            decisions.append(decision)
+            if frame is ts:
+                shot_frame_plan = policy.last_cliff_plan
+            desired = decision.desired_space_down
+            history.note_dispatch(frame.t, decision, space_pressed=desired and not space_down,
+                                  space_released=space_down and not desired)
+            space_down = desired
+        outcomes[mode] = decisions, shot_frame_plan, rng.getstate()
+
+    off, shadow, active = (outcomes[mode] for mode in ("off", "shadow", "active"))
+    assert off[0] == shadow[0] and off[2] == shadow[2]
+    assert off[0][1].reason == "grapple_chandelier"
+    if history_case == "agreed":
+        assert not active[0][1].desired_space_down
+        assert active[0][2].reason == "grapple_chandelier"
+        assert shadow[1].reason == "historical_hook_wait"
+        assert active[1] == replace(shadow[1], applied=True)
+    else:
+        assert active[0] == off[0]
+        assert shadow[1].reason != "historical_hook_wait"
 
 
 @pytest.mark.parametrize(

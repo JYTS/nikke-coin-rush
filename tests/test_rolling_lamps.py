@@ -5,7 +5,9 @@ import pytest
 
 from coinrush.bot.cliff_actions import CliffAction, CliffActionPlan
 from coinrush.bot.cliff_route import CliffPlan
+from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.rolling_lamp_eval import _prior_layouts, _round_cutoff
 from coinrush.bot.rolling_lamps import HistoricalHooks, configure_lamp_policy
 from coinrush.bot.run_stats import CliffPlanningStats
 from coinrush.bot.success_routes import (
@@ -45,7 +47,8 @@ def _routes(ts, *, shot_distances=(225, 230, 235)):
         routes.append(ObservedRoute(
             f"run-20261215-21595{i}", "cliff-001", "landed", (RouteCheckpoint(0.0, query),),
             (RouteAction("jump", 0.03, 552, 0, 380), RouteAction("jump_release", 0.12, 450, 0, 330),
-             RouteAction("hook", shot_t, 430, 200, distance), RouteAction("release", 0.50, 400, -300, None)),
+             RouteAction("hook", shot_t, 430, 200, distance, unique_visible_target=True),
+             RouteAction("release", 0.50, 400, -300, None)),
             RouteEvidence(("tail",), True, True, 0.9, 1.1, (shot_t,), 0.9, (), "sustained_landing"),
         ))
     return tuple(routes)
@@ -137,3 +140,19 @@ def test_rolling_strategy_requires_explicit_config(tmp_path, value, strategy):
     config = tmp_path / "bot.toml"
     config.write_text("[bot]\n" + (f"lamp_strategy = {value}\n" if value else ""), encoding="utf-8")
     assert load_config(config).bot.lamp_strategy == strategy
+
+
+def test_replay_cutoff_requires_start_evidence_and_excludes_late_or_invalid_layouts():
+    cutoff = "20261215-210130"
+    run = "run-20261215-210200"
+    assert _round_cutoff(cutoff, run, None) is None
+    assert _round_cutoff(cutoff, run, "20261215-210000") is None
+    assert _round_cutoff(cutoff, run, "20261215-210201") is None
+    assert _round_cutoff(cutoff, run, "20260231-210140") is None
+    assert _round_cutoff(cutoff, run, "20261215-210140") == cutoff
+
+    feature = LampFeature(90, 309, frozenset(), frozenset())
+    ids = ("run-20261215-210129", "run-20261215-210130-2", "run-20261215-210131",
+           "run-20260231-210129", "unknown")
+    samples = tuple(LampSample(run_id, feature, "single", None, None) for run_id in ids)
+    assert _prior_layouts(samples, cutoff) == samples[:1]
