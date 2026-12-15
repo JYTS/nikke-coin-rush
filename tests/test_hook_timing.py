@@ -228,6 +228,8 @@ def test_unknown_shore_cli_keeps_the_four_and_three_lamp_prefix(capsys):
 
 @pytest.mark.parametrize(("width", "jump_times", "expected_outcome"), [
     (420, (0.57, 1.76), "landed"),
+    # The tail clears in the first substep of the frame that would time out.
+    (2920, (0.57,), "landed"),
     (3800, (0.57,), "time_limit"),
 ])
 def test_ground_laser_continues_after_shore_and_requires_ground_past_tail(
@@ -277,7 +279,9 @@ def test_ground_laser_continues_after_shore_and_requires_ground_past_tail(
     assert result.damage_hits == world.damage_hits > 0
     assert result.outcome == expected_outcome
     if expected_outcome == "landed":
-        assert world.airborne_past_tail and world.on_ground and world.world_x > clear_x
+        assert world.on_ground and world.world_x > clear_x
+        assert world.airborne_past_tail == (len(jump_times) == 2)
+        assert world.t < lab._MAX_EPISODE_S and world.death_cause is None
     else:
         assert world.world_x < clear_x and world.death_cause == "time_limit"
 

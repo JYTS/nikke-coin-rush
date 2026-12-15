@@ -138,10 +138,14 @@ class _HookTrace(_EpisodeTrace):
 class _HookStudyWorld(SimWorld):
     """Observe the real input and catch counters at the physics substep boundary."""
 
-    def __init__(self, *args, trace: _HookTrace, **kwargs) -> None:
+    def __init__(
+        self, *args, trace: _HookTrace | None, laser_exit_x: float | None = None, **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._trace = trace
         self._frame = 0
+        self._laser_exit_x = laser_exit_x
+        self.landed_past_laser = False
 
     def step(self, dt: float, desired_space_down: bool) -> SimStepResult:
         result = super().step(dt, desired_space_down)
@@ -152,6 +156,11 @@ class _HookStudyWorld(SimWorld):
         t = self.t
         jumps, attempts, whiffs = self.jumps, self.grapples, self.grapple_whiffs
         super()._step_sub(sub_dt, desired_space_down, rising_edge)
+        if self._laser_exit_x is not None and not self.done and self.on_ground and self.world_x > self._laser_exit_x:
+            self.landed_past_laser = True
+            self.done = True
+        if self._trace is None:
+            return
         if self.jumps > jumps and self._trace.first_jump is None:
             self._trace.first_jump = (self._frame, t)
         if self.grapples > attempts:
@@ -392,7 +401,7 @@ def _simulate(
 ) -> RouteResult:
     centers = tuple(_CLIFF_START_X + case.first_lead_px + offset for offset in case.offsets_px)
     cliff_end = centers[-1] + _LANDING_GAP
-    landing_x = cliff_end
+    laser_exit_x = None
     obstacles = () if case.laser is None else (case.laser,)
     ground_laser = case.ground_laser if isinstance(case, _GroundLaserCase) else None
     if ground_laser is not None:
@@ -400,13 +409,16 @@ def _simulate(
         tail = start + ground_laser.width_px
         obstacles += (SimObstacle("laser", start, tail, ground_laser.y1, ground_laser.y2),)
         centers += tuple(start + offset for offset in ground_laser.lamp_offsets_px)
-        landing_x = tail + ground_laser.tail_clearance_px
+        laser_exit_x = tail + ground_laser.tail_clearance_px
 
     noise_seeds = random.Random(seed + 1_000_000)
     frame_rng = random.Random(0)
     timing_rng = random.Random(seed + 3_000_000)
     hook_trace = trace if isinstance(trace, _HookTrace) else None
-    make_world = SimWorld if hook_trace is None else partial(_HookStudyWorld, trace=hook_trace)
+    make_world = (
+        SimWorld if hook_trace is None and laser_exit_x is None else
+        partial(_HookStudyWorld, trace=hook_trace, laser_exit_x=laser_exit_x)
+    )
     world = make_world(
         cliffs=(SimCliff(_CLIFF_START_X, cliff_end),),
         obstacles=obstacles,
@@ -472,7 +484,9 @@ def _simulate(
             grapple_frames.append(frame)
         if world.attached_ch is not None:
             caught_lamps[world.grapples] = world.attached_ch.cid
-        landed = world.world_x > landing_x and world.on_ground and (ground_laser is None or not world.done)
+        landed = (
+            world.world_x > cliff_end and world.on_ground if laser_exit_x is None else world.landed_past_laser
+        )
         frame += 1
 
     if hook_trace is not None:
