@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
+from threading import Event, enumerate as running_threads, get_ident
+from time import monotonic
 from types import SimpleNamespace
 
 import cv2
@@ -10,15 +13,20 @@ from pynput import keyboard
 
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
-from coinrush.bot import runner as runner_module
+from coinrush.bot import flight_log, runner as runner_module
+from coinrush.bot.guarded_grapple import GrappleContact
 from coinrush.bot.auto_start import AutoStartBatch
+from coinrush.bot.guarded_run import GuardedRestartMouse, GuardedSingleRun
+from coinrush.bot.guarded_vision import GuardedSceneEvidence
 from coinrush.bot.runner import BotRunner
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
 from coinrush.humanizer import Humanizer
 from coinrush.input import KeyController
 from coinrush.vision.detector import VisionDetector
+from coinrush.vision.settlement import is_settlement_ready
 from coinrush.vision.types import GameState
+from coinrush.window import GuardedTargetError
 from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, _jump_frame, _settle_frame, _settle_unready_frame, _win
 from tests.test_vision import _blank_frame, _draw_hud
 
@@ -33,6 +41,10 @@ class Step:
     foreground: bool = True
     keys: tuple = ()
     hwnd: int = 0x100
+    interactive: bool = True
+    identity_known: bool = True
+    resized: bool = False
+    offset_x: int = 0
 
 
 def _pause_frame():
@@ -53,14 +65,21 @@ class ScriptedGame:
         self.index = 0
         self.t = start_t
         self.closed = False
+        self.capture_closed = Event()
+        self.capture_threads = set()
+        self.closing_thread = None
         self.captured = []
         self.key_frames = []
+        self.force_background = False
         countdown = _blank_frame()
         _draw_hud(countdown, hp_frac=1.0)
         cv2.rectangle(countdown, (510, 240), (770, 420), (20, 200, 240), -1)
         cv2.rectangle(countdown, (535, 265), (745, 395), (170, 95, 20), -1)
         fresh_play = _jump_frame()
         _draw_hud(fresh_play, hp_frac=0.98)
+        fresh_play[22:45, 599:647] = 235
+        fresh_play[22:45, 689:725] = 235
+        fresh_play[67:76, 503:519] = 235
         low_hp = _jump_frame()
         low_hp[81:95, 493:784] = 0
         _draw_hud(low_hp, hp_frac=0.436)
@@ -70,12 +89,22 @@ class ScriptedGame:
         rush_b[264, 800] = (200, 200, 200)
         game_over = _blank_frame()
         _draw_hud(game_over, hp_frac=0.0)
+        hud_only = _blank_frame()
+        _draw_hud(hud_only, hp_frac=0.50)
         flash = _blank_frame()
         flash[:, 372:908] = 248
+        rush_flash = rush_a.copy()
+        cv2.rectangle(rush_flash, (480, 280), (800, 610), (20, 140, 245), -1)
+        rush_exit_flash = fresh_play.copy()
+        cv2.rectangle(rush_exit_flash, (480, 280), (800, 610), (20, 140, 245), -1)
+        partial_hud_flash = _blank_frame()
+        cv2.rectangle(partial_hud_flash, (785, 20), (825, 65), (20, 140, 245), -1)
+        cv2.rectangle(partial_hud_flash, (480, 280), (800, 610), (20, 140, 245), -1)
         self.frames = {
-            "game_over": game_over, "unknown": _blank_frame(), "flash": flash,
+            "game_over": game_over, "hud_only": hud_only, "unknown": _blank_frame(), "flash": flash,
             "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
-            "rush_a": rush_a, "rush_b": rush_b,
+            "rush_a": rush_a, "rush_b": rush_b, "rush_flash": rush_flash,
+            "rush_exit_flash": rush_exit_flash, "partial_hud_flash": partial_hud_flash,
             "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
             "unready": _settle_unready_frame(), "missing": None, "loading": _blank_frame() * 0,
         }
@@ -100,30 +129,53 @@ class ScriptedGame:
         return _win(self.step.hwnd)
 
     def is_foreground(self, hwnd):
-        return self.step.foreground and self.step.hwnd == hwnd
+        return not self.force_background and self.step.foreground and self.step.hwnd == hwnd
+
+    def guarded_view(self):
+        if not self.step.identity_known or self.step.hwnd != 0x100:
+            raise GuardedTargetError("目标游戏窗口、进程身份或权限发生变化")
+        if not self.step.interactive or not self.is_foreground(0x100):
+            return None
+        window = self.find_window()
+        rect = window.client_rect_screen
+        if self.step.resized or self.step.offset_x:
+            window = replace(window, client_rect_screen=replace(
+                rect, left=rect.left + self.step.offset_x, right=rect.right + self.step.offset_x - self.step.resized,
+            ))
+        return window
 
     def grab_playfield_canvas(self, *_args):
         assert self.is_foreground(self.step.hwnd) and self.hk.is_active
+        self.capture_threads.add(get_ident())
         self.captured.append(self.index)
         return self.frames[self.step.screen]
 
     def close_thread(self):
+        self.closing_thread = get_ident()
         self.closed = True
+        self.capture_closed.set()
 
 
 class FakeMouse:
-    def __init__(self, game, click_ok):
+    def __init__(self, game, click_ok, fail_first_release, on_move=None):
         self.game = game
         self.click_ok = click_ok
         self.moves = []
         self.events = []
+        self.fail_first_release = fail_first_release
+        self.on_move = on_move
 
     def move(self, x, y):
         self.moves.append((self.game.index, x, y))
+        if self.on_move is not None:
+            self.on_move(self.game)
         return True
 
     def left_button(self, up):
         self.events.append((self.game.index, up))
+        if up and self.fail_first_release:
+            self.fail_first_release = False
+            return False
         return up or self.click_ok
 
 
@@ -131,58 +183,121 @@ class FakeMouse:
 def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def run(
         steps, *, max_runs=1, start_t=0.0, click_ok=True, save_logs=False, automatic=True,
-        on_decision=None, fail_key_down_at=None,
+        on_decision=None, fail_key_down_at=None, guarded_seconds=None, expected_code=0,
+        restart_delay_s=0.2, cursor_on_target=True, real_save=False, verify_before_click=None,
+        fail_first_mouse_release=False, before_work=None, blocked_stage=None, fail_key_up=False, ocr_backend=None,
+        on_mouse_move=None, after_run=None,
     ):
         cfg = AppConfig()
         cfg.recording.dir = str(tmp_path)
         cfg.bot = BotConfig(
-            max_runs=max_runs, auto_restart=automatic, restart_delay_s=0.2,
+            max_runs=max_runs, auto_restart=automatic, restart_delay_s=restart_delay_s,
             enable_human_jitter=False, save_run_logs=save_logs, save_death_clip=False,
         )
         hk = HotkeyListener(initially_active=True)
         game = ScriptedGame(steps, hk, start_t)
+        released = Event()
+        if blocked_stage == "capture":
+            grab = game.grab_playfield_canvas
+
+            def instrumented_grab(*args):
+                before_work(game, released)
+                return grab(*args)
+
+            monkeypatch.setattr(game, "grab_playfield_canvas", instrumented_grab)
         monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: game.t))
         monkeypatch.setattr(hk.stop_event, "wait", game.wait)
         saved = []
-        monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kw: saved.append(kw["run_stats"]))
-        mouse = FakeMouse(game, click_ok)
+        save_run_artifacts = runner_module.save_run_artifacts
+
+        def save(**kwargs):
+            saved.append(kwargs["run_stats"])
+            if real_save:
+                return save_run_artifacts(**kwargs)
+            return None
+
+        monkeypatch.setattr(runner_module, "save_run_artifacts", save)
+        monkeypatch.setattr(flight_log, "_code_version", lambda: {})
+        mouse = FakeMouse(game, click_ok, fail_first_mouse_release, on_move=on_mouse_move)
         keys = FakeKeyBackend()
         send_key = keys.send
 
         def send(scancode, up):
             game.key_frames.append((game.index, up))
-            return send_key(scancode, up) and (up or game.index != fail_key_down_at)
+            if up and not fail_key_up:
+                released.set()
+            return send_key(scancode, up) and (not fail_key_up if up else game.index != fail_key_down_at)
 
         monkeypatch.setattr(keys, "send", send)
         policy = BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x)
+        detector = VisionDetector(cfg.vision)
+        if blocked_stage == "inference":
+            analyze = detector.analyze
+
+            def instrumented_analyze(canvas):
+                before_work(game, released)
+                return analyze(canvas)
+
+            monkeypatch.setattr(detector, "analyze", instrumented_analyze)
+        if blocked_stage == "policy":
+            decide = policy.step
+
+            def instrumented_policy(ts):
+                before_work(game, released)
+                return decide(ts)
+
+            monkeypatch.setattr(policy, "step", instrumented_policy)
         if on_decision is not None:
             step = policy.step
             monkeypatch.setattr(policy, "step", lambda tracked: on_decision(game, step(tracked)))
         hwnd = [0x100]
+        guarded = (
+            None if guarded_seconds is None else GuardedSingleRun(
+                guarded_seconds, game.t, game.guarded_view,
+                verify_before_click=None if verify_before_click is None else lambda: verify_before_click(game),
+            )
+        )
+
+        def can_send_input():
+            if not (hk.is_active and not hk.stop_event.is_set() and game.is_foreground(hwnd[0])):
+                return False
+            return guarded is None or (not hk.pause_count and guarded.input_fresh(game.t))
+
         ctrl = KeyController(
             backend=keys,
-            is_foreground=lambda: game.is_foreground(hwnd[0]) and hk.is_active and not hk.stop_event.is_set(),
+            is_foreground=can_send_input,
             humanizer=Humanizer(HumanizerConfig(enabled=False)),
             sleep_fn=lambda _s: None,
             register_atexit=False,
-            mouse_backend=mouse,
+            mouse_backend=mouse if guarded is None else GuardedRestartMouse(mouse, lambda *_point: True, guarded.abort),
+            authorize_press=None if guarded is None else lambda point: guarded.authorize_press(
+                point, clock=lambda: game.t, cursor_at_point=lambda *_point: cursor_on_target,
+            ),
         )
         runner = BotRunner(
             capture_source=game,
             window_provider=game,
             key_controller=ctrl,
-            detector=VisionDetector(cfg.vision),
+            detector=detector,
             tracker=PerceptionTracker(cfg.bot, cfg.vision),
             policy=policy,
             hotkeys=hk,
             cfg=cfg,
             active_hwnd_box=hwnd,
-            ocr_backend=FakeOcrBackend(),
-            auto_start_target=_win() if automatic else None,
+            ocr_backend=ocr_backend if ocr_backend is not None else FakeOcrBackend(),
+            auto_start_target=_win() if automatic and guarded is None else None,
+            guarded_run=guarded,
+            guarded_focus_ok=None if guarded is None else (
+                lambda: game.step.interactive and game.is_foreground(0x100)
+            ),
         )
-        assert runner.run() == 0
+        exit_code = runner.run()
+        if after_run is not None:
+            after_run(game)
+        assert exit_code == expected_code
         assert game.closed
-        assert not ctrl.pressed_keys
+        assert bool(ctrl.pressed_keys) == fail_key_up
+        assert not any(thread.name == "coinrush-input-lease" for thread in running_threads())
         return game, mouse, keys, saved
 
     return run
@@ -206,6 +321,443 @@ def test_auto_start_counts_only_new_play_from_own_click(run_batch, max_runs):
     assert keys.events == [(0x39, up) for _ in click_steps for up in (False, True)]
     assert 2 not in game.captured
     assert [stats["start_observed"] for stats in saved] == [True] * max_runs
+
+
+def _guarded_opening():
+    return [Step(advance=0.125)] * 3 + [
+        Step("countdown", advance=0.125), Step("fresh", advance=0.125),
+    ]
+
+
+def test_guarded_save(run_batch, tmp_path, capsys):
+    steps = [
+        Step(advance=0.125, interactive=False), Step(advance=0.125, foreground=False),
+        Step("unready", advance=0.125),
+        *_guarded_opening(), Step("game_over", advance=0.125),
+        Step("unready", advance=0.125), Step(advance=0.125),
+    ]
+    game, mouse, keys, saved = run_batch(
+        steps, guarded_seconds=15, save_logs=True, max_runs=20, real_save=True, expected_code=3,
+    )
+    assert game.captured == [2, 3, 4, 5, 5, 6, 7, 8, 9, 10]
+    assert mouse.moves == [(5, 715, 633)]
+    assert mouse.events == [(5, False), (5, True)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert game.key_frames == [(7, False), (8, True)]
+    assert [stats["start_observed"] for stats in saved] == [True]
+    assert (tmp_path / "runs.csv").is_file()
+    assert len(list(tmp_path.glob("runs/*/settlement.png"))) == 1
+    assert len(list(tmp_path.glob("runs/*/meta.json"))) == 1
+    assert "本局已结算（已完成 1/1 局）" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("interrupt", [
+    Step(advance=0.125, foreground=False), Step(advance=0.125, interactive=False),
+    Step(advance=0.125, identity_known=False), Step(advance=0.125, resized=True),
+    Step("unready", advance=0.125), Step(advance=0.125, keys=(_F8, _F8)),
+    Step(advance=0.125, keys=(_F9,)),
+])
+def test_guarded_single_run_cancels_after_readiness_even_before_click(run_batch, interrupt):
+    steps = [Step(advance=0.125)] * 3 + [interrupt, Step(advance=0.125)]
+    game, mouse, keys, saved = run_batch(
+        steps, guarded_seconds=15, restart_delay_s=0.5, expected_code=1,
+    )
+    assert game.index == 3
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+@pytest.mark.parametrize("interrupt", [
+    Step("fresh", advance=0.125, foreground=False), Step("fresh", advance=0.125, interactive=False),
+    Step("fresh", advance=0.125, hwnd=0x200), Step("fresh", advance=0.125, resized=True),
+    Step("fresh", advance=0.5), Step("unknown", advance=0.125),
+    Step("missing", advance=0.125), Step("countdown", advance=0.125),
+    Step("paused", advance=0.125), Step("flash", advance=0.125),
+    Step("fresh", advance=0.125, keys=(_F9,)), Step("fresh", advance=0.125, keys=(_F8, _F8)),
+])
+def test_guarded_single_run_releases_held_key_and_never_recovers(run_batch, interrupt):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), interrupt, Step(advance=0.125)],
+        guarded_seconds=15, expected_code=1, save_logs=True,
+    )
+    assert game.index == 5
+    assert mouse.events == [(2, False), (2, True)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert game.key_frames == [(4, False), (5, True)]
+    assert not saved
+
+
+@pytest.mark.parametrize("next_screen", ["fresh", "unknown"])
+def test_guarded_single_run_does_not_take_over_unconfirmed_opening(run_batch, next_screen):
+    steps = [Step(advance=0.125)] * 3 + [Step(next_screen, advance=0.125), Step()]
+    game, mouse, keys, saved = run_batch(steps, guarded_seconds=15, expected_code=1)
+    assert game.index == 3
+    assert mouse.events == [(2, False), (2, True)]
+    assert not (keys.events or saved)
+
+
+def test_guarded_single_run_does_not_resume_after_terminal_evidence(run_batch):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("game_over", advance=0.125), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1,
+    )
+    assert game.index == 6
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
+
+
+def test_guarded_single_run_rechecks_after_policy(run_batch):
+    def lose_focus(game, decision):
+        if game.index == 5:
+            game.force_background = True
+        return decision
+
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, on_decision=lose_focus,
+    )
+    assert game.index == 5
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
+
+
+def test_guarded_single_run_refuses_misdirected_click_without_retry(run_batch):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step()], guarded_seconds=15, expected_code=1, cursor_on_target=False,
+    )
+    assert game.index == 2
+    assert mouse.moves == [(2, 715, 633)]
+    assert not (mouse.events or keys.events or saved)
+
+
+def test_guarded_single_run_releases_mouse_again_on_failure_and_stops(run_batch):
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, fail_first_mouse_release=True,
+    )
+    assert game.index == 2
+    assert mouse.events == [(2, False), (2, True), (2, True)]
+    assert not (keys.events or saved)
+
+
+def test_guarded_single_run_rechecks_build_and_config_before_click(run_batch):
+    def version_changed(_game):
+        raise ValueError("当前源码、入口或布局库与已核验版本不同")
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, verify_before_click=version_changed,
+    )
+    assert game.index == 2
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+def test_guarded_click_rechecks_screen_after_reading_build(run_batch):
+    def change_page(game):
+        game.frames["settle"] = game.frames["unknown"]
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, verify_before_click=change_page,
+    )
+    assert game.index == 2
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+def test_guarded_click_requires_button_at_cursor(run_batch):
+    def obscure_click_point(game):
+        frame = game.frames["settle"].copy()
+        cv2.rectangle(frame, (698, 623), (731, 644), (30, 30, 30), -1)
+        assert is_settlement_ready(frame)
+        game.frames["settle"] = frame
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, verify_before_click=obscure_click_point,
+    )
+    assert game.index == 2
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+def test_guarded_click_rejects_same_foreground_window_shifted_by_move(run_batch):
+    def shift_window(game):
+        game.steps[game.index] = replace(game.step, offset_x=35)
+        assert game.is_foreground(0x100)
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, on_mouse_move=shift_window,
+    )
+    assert game.index == 2
+    assert mouse.moves == [(2, 715, 633)]
+    assert not (mouse.events or keys.events or saved)
+
+
+@pytest.mark.parametrize(("blocked_stage", "fault"), [
+    ("capture", "focus"), ("capture", "lock"), ("capture", "lease"), ("capture", "stop"),
+    ("inference", "focus"), ("policy", "lease"),
+])
+def test_guarded_releases_while_runner_is_blocked(run_batch, blocked_stage, fault):
+    def block_runner(game, released):
+        if game.index != 5:
+            return
+        if fault == "focus":
+            game.force_background = True
+        elif fault == "lock":
+            game.steps[5] = replace(game.step, interactive=False)
+        elif fault == "lease":
+            game.t += 0.3
+        else:
+            game.send_hotkeys(_F9)
+        assert released.wait(0.5), "Key must be released before the runner can continue"
+        game.force_background = False
+
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, before_work=block_runner, blocked_stage=blocked_stage,
+    )
+    assert game.index == 5
+    assert game.key_frames == [(4, False), (5, True)]
+    assert mouse.events == [(2, False), (2, True)]
+    assert not saved
+
+
+@pytest.mark.parametrize(("stage", "reason"), [
+    ("capture", "游戏画面采集超时"), ("inference", "游戏画面识别超时"), ("policy", "策略决策超时"),
+])
+def test_guarded_timeout_returns_without_waiting_for_stalled_call(run_batch, capsys, stage, reason):
+    allow_capture_return = Event()
+    blocked_at = []
+    slot = 5
+
+    def block_capture(game, _released):
+        if game.index == slot:
+            blocked_at.append(monotonic())
+            allow_capture_return.wait(2.0)
+
+    def check_return(game):
+        try:
+            assert monotonic() - blocked_at[0] < 0.8
+            assert not game.capture_closed.is_set()
+        finally:
+            allow_capture_return.set()
+            assert game.capture_closed.wait(0.5)
+
+    game, mouse, _, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, before_work=block_capture, blocked_stage=stage,
+        after_run=check_return,
+    )
+    assert game.key_frames == [(4, False), (5, True)]
+    assert game.capture_threads == {game.closing_thread}
+    assert len(mouse.moves) == 1
+    assert not saved
+    assert reason in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("check", ["is_settlement_ready", "is_restart_button_at", "guarded_scene_evidence"])
+def test_guarded_visual_gate_is_bounded_before_dispatch(run_batch, monkeypatch, check):
+    unblock = Event()
+    blocked_at = []
+
+    def stalled(*_args, **_kwargs):
+        blocked_at.append(monotonic())
+        unblock.wait(2.0)
+        return True
+
+    def after_run(game):
+        try:
+            assert monotonic() - blocked_at[0] < 0.8
+            assert not game.capture_closed.is_set()
+        finally:
+            unblock.set()
+            assert game.capture_closed.wait(0.5)
+
+    monkeypatch.setattr(runner_module, check, stalled)
+    game, mouse, _, saved = run_batch(
+        [*_guarded_opening(), Step("hud_only", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, after_run=after_run,
+    )
+    if check == "guarded_scene_evidence":
+        assert mouse.events == [(2, False), (2, True)]
+        assert game.key_frames == [(4, False), (5, True)]
+    else:
+        assert not (mouse.moves or mouse.events or game.key_frames)
+    assert not saved
+
+
+@pytest.mark.parametrize("last_screen", ["settle", "unknown"])
+def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, monkeypatch, tmp_path, last_screen):
+    monkeypatch.setattr(
+        runner_module, "guarded_scene_evidence",
+        lambda _canvas, perc, *_args, **_kwargs: GuardedSceneEvidence(
+            full_hud=True, confirmed_fall=not perc.player.detected,
+        ),
+    )
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("hud_only", advance=0.125),
+            Step("fresh", advance=0.125), Step(last_screen, advance=0.125),
+        ],
+        guarded_seconds=15, expected_code=3 if last_screen == "settle" else 1, real_save=True,
+    )
+    assert game.index == 7
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert bool(saved) == (last_screen == "settle")
+    assert len(list(tmp_path.glob("runs/*/settlement.png"))) == (1 if last_screen == "settle" else 0)
+
+
+@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost", "slow_frame"])
+def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run_batch, monkeypatch, outcome):
+    def swing_evidence(_canvas, perc, *_args, **_kwargs):
+        contact = None
+        if perc.player.detected or outcome != "missing_wire":
+            contact = GrappleContact(490, 269, not perc.player.detected)
+        return GuardedSceneEvidence(full_hud=True, grapple_contact=contact)
+
+    def grapple_decision(game, decision):
+        hold = game.index <= 5
+        return replace(decision, desired_space_down=hold, state="GRAPPLING" if hold else "AIRBORNE")
+
+    def delay_bridge(game, released):
+        if game.index == 6:
+            game.t += 0.03
+            assert released.wait(0.5)
+
+    monkeypatch.setattr(runner_module, "guarded_scene_evidence", swing_evidence)
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("fresh", advance=0.0625),
+            Step("hud_only", advance=0.14 if outcome == "slow_frame" else 0.0625),
+            Step("fresh", foreground=outcome != "focus_lost", advance=0.0625), Step(advance=0.0625),
+        ],
+        guarded_seconds=15, expected_code=3 if outcome == "settle" else 1, on_decision=grapple_decision,
+        before_work=delay_bridge if outcome == "slow_frame" else None,
+        blocked_stage="inference" if outcome == "slow_frame" else None,
+    )
+    assert game.key_frames == [(4, False), (6 if outcome in ("missing_wire", "slow_frame") else 7, True)]
+    assert len(mouse.moves) == 1
+    assert bool(saved) == (outcome == "settle")
+
+
+def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step(advance=0.125)],
+        guarded_seconds=15, expected_code=1, fail_key_up=True,
+    )
+    assert game.key_frames[0] == (4, False)
+    assert all(up for _, up in game.key_frames[1:])
+    assert len(game.key_frames) >= 3
+    assert len(mouse.moves) == len(saved) == 1
+    assert "Windows 未确认释放所有已按下的输入" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("fault", "idx"), [
+    (None, 13), ("focus", 6), ("unknown", 6), ("timeout", 11),
+])
+def test_guarded_only_resumes_same_run_after_rush_transition(run_batch, fault, idx):
+    transition = Step("rush_flash", advance=0.125)
+    rush = Step("rush_a", advance=0.125)
+    gameplay = Step("fresh", advance=0.125)
+    if fault == "focus":
+        following = [replace(rush, foreground=False), rush]
+    elif fault == "unknown":
+        following = [Step("unknown", advance=0.125), rush]
+    elif fault == "timeout":
+        following = [gameplay] * 6
+    else:
+        following = [rush] * 3 + [replace(transition, screen="rush_exit_flash")] + [gameplay] * 3 + [Step(advance=0.125)]
+    game, mouse, _, saved = run_batch(
+        [*_guarded_opening(), transition, *following],
+        guarded_seconds=15, expected_code=1 if fault else 3,
+    )
+    assert game.index == idx
+    assert game.key_frames[:2] == [(4, False), (5, True)]
+    assert all(up or index in (4, 8, 12) for index, up in game.key_frames)
+    assert len(mouse.moves) == 1
+    assert bool(saved) == (fault is None)
+
+
+def test_guarded_rejects_native_flash_with_only_a_pause_color_block(run_batch):
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("partial_hud_flash", advance=0.125),
+            *([Step("rush_a", advance=0.125)] * 3), Step(),
+        ],
+        guarded_seconds=15, expected_code=1,
+    )
+    raw = VisionDetector(AppConfig().vision).analyze(game.frames["partial_hud_flash"])
+    assert raw.state == GameState.PLAYING and raw.is_rush_transition
+    assert game.index == 5
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
+
+
+@pytest.mark.parametrize(("ocr_mode", "expected_code"), [
+    ("consistent", 0), ("missing", 3), ("conflicting", 3), ("error", 3),
+])
+def test_guarded_score_evidence(run_batch, tmp_path, ocr_mode, expected_code):
+    def recognize(_png):
+        assert len(list(tmp_path.glob("runs/*/settlement.png"))) == 1
+        if ocr_mode == "error":
+            raise RuntimeError("fake OCR failure")
+        if ocr_mode == "missing":
+            return []
+        if ocr_mode == "conflicting":
+            return ["DIST 100", "DIST 102", "COIN 101", "SCORE 12105"]
+        return ["DIST 100", "COIN 101", "SCORE 12105"]
+
+    run_batch(
+        [*_guarded_opening(), *([Step("fresh", advance=0.125)] * 85), Step(advance=0.125)],
+        guarded_seconds=15, expected_code=expected_code, real_save=True,
+        ocr_backend=SimpleNamespace(recognize_png=recognize),
+    )
+    (evidence,) = tmp_path.glob("runs/*/settlement.png")
+    report = json.loads(evidence.with_name("meta.json").read_text(encoding="utf-8"))
+    assert report["completion"]["status"] == "observed"
+    assert report["run_stats"]["guarded_score_status"] == ("trusted" if expected_code == 0 else "review")
+    assert not (tmp_path / "runs.csv").exists()
+    assert flight_log.summarize_runs(tmp_path)["scores_count"] == (1 if expected_code == 0 else 0)
+
+
+def test_guarded_saves_partial_settlement_without_counting_score(run_batch, tmp_path):
+    run_batch(
+        [*_guarded_opening(), Step("unready", advance=0.125), Step(foreground=False, advance=0.125)],
+        guarded_seconds=15, expected_code=1, real_save=True,
+    )
+    (evidence,) = tmp_path.glob("runs/*/settlement.png")
+    report = json.loads(evidence.with_name("meta.json").read_text(encoding="utf-8"))
+    assert "guarded_settlement_interrupted" in report["completion"]["review_reasons"]
+    assert flight_log.summarize_runs(tmp_path)["scores_count"] == 0
+
+
+@pytest.mark.parametrize("wait_s", [15, 300])
+def test_guarded_single_run_has_finite_preparation(run_batch, wait_s):
+    game, mouse, keys, saved = run_batch(
+        [Step(foreground=False), Step(advance=wait_s - 0.125, interactive=False), Step(advance=0.125)],
+        guarded_seconds=wait_s, expected_code=1,
+    )
+    assert game.index == 2
+    assert not (game.captured or mouse.events or keys.events or saved)
+
+
+def test_guarded_single_run_times_out_after_one_click(run_batch, capsys):
+    steps = [Step(advance=0.125)] * 3 + [Step(advance=0.25)] * 32
+    game, mouse, keys, saved = run_batch(steps, guarded_seconds=15, expected_code=1)
+    assert game.index == len(steps) - 1
+    assert mouse.events == [(2, False), (2, True)]
+    assert not (keys.events or saved)
+    assert "未在 8 秒内确认本次开局" in capsys.readouterr().out
+
+
+def test_guarded_single_run_releases_key_at_round_deadline(run_batch, capsys):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=300.0), Step()],
+        guarded_seconds=15, expected_code=1,
+    )
+    assert game.index == 5
+    assert mouse.events == [(2, False), (2, True)]
+    assert game.key_frames == [(4, False), (5, True)]
+    assert not saved
+    assert "已达到本局 5 分钟上限" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("max_runs", [0, -1, 21, 2.0, True])

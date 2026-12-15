@@ -189,6 +189,24 @@ def is_settlement_ready(
     return score_yel >= 150
 
 
+def is_restart_button_at(frame_bgr: np.ndarray, x: int, y: int) -> bool:
+    """Require the fixed click to sit inside the detected orange button body."""
+    roi = frame_bgr[600:670, 640:790]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    orange = cv2.inRange(hsv, (8, 160, 160), (24, 255, 255))
+    px, py = x - 640, y - 600
+    # Bridge narrow text strokes while rejecting a gap or overlay at the actual click point.
+    filled = cv2.morphologyEx(orange, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 5)))
+    if not (0 <= px < filled.shape[1] and 0 <= py < filled.shape[0] and filled[py, px]):
+        return False
+    borders, _ = cv2.findContours(filled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    point = (float(px), float(py))
+    return any(
+        cv2.contourArea(border) >= 1200 and cv2.pointPolygonTest(border, point, True) >= 5.0
+        for border in borders
+    )
+
+
 def _clean_white_on_black(roi_bgr: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
     up = cv2.resize(gray, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
