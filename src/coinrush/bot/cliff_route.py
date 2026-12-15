@@ -530,14 +530,27 @@ class CliffRoutePlanner:
         clock_vy = self._jump_vy + self._cfg.gravity_px_s2 * (ts.t - jump_t)
         # A small reversal near the real apex is plausible. Require both
         # the jump clock and several successive silhouettes to support ascent.
-        return (
+        if not (
             jump_t <= oldest.t
             and clock_vy <= -180.0
             and previous.vy < 0.0
             and oldest.center_y > rising.center_y > previous.center_y
             and oldest.center_y - current.center_y >= 8.0
             and 0.0 < current.center_y - previous.center_y <= 8.0
-        )
+        ):
+            return False
+
+        # The ray fit uses the tracked instantaneous velocity. During a
+        # roll it can briefly disagree with the change in body center.
+        # Check these segments against the jump clock instead.
+        for before, after in ((oldest, rising), (rising, previous), (previous, current)):
+            dt = after.t - before.t
+            mid_jump_s = (before.t - jump_t) + 0.5 * dt
+            expected_dy = (self._jump_vy + self._cfg.gravity_px_s2 * mid_jump_s) * dt
+            if (abs(after.x - before.x) > 10.0 + 240.0 * dt
+                    or abs(after.center_y - before.center_y - expected_dy) > 15.0):
+                return False
+        return True
 
     def air_plan(
         self, frame: _RouteFrame, baseline_lamp: Chandelier | None, ready_s: float,

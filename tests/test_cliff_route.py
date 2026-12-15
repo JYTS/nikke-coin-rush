@@ -484,8 +484,10 @@ def test_low_rescue_hook_keeps_priority_when_a_later_ray_is_available(forecast):
     assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
 
 
-@pytest.mark.parametrize("evidence", ["rising", "missing_pose", "already_descending"])
-def test_first_cliff_hook_waits_for_a_real_descent_only_with_corroborated_ascent(evidence):
+@pytest.mark.parametrize("evidence", [
+    "rising", "missing_pose", "already_descending", "horizontal_outlier", "vertical_outlier",
+])
+def test_first_cliff_hook_only_rejects_a_reversal_during_confirmed_ascent(evidence):
     cfg = BotConfig(default_vx_px_s=680.0, tap_min_ms=80, tap_mean_ms=85, tap_max_ms=95)
     off_rng, shadow_rng = random.Random(1), random.Random(1)
     off = BotPolicy(cfg, rng=off_rng)
@@ -503,12 +505,15 @@ def test_first_cliff_hook_waits_for_a_real_descent_only_with_corroborated_ascent
         distance = 290.0 + cfg.default_vx_px_s * (9 - tick) * _DT
         if evidence == "already_descending" and tick == 8:
             vy = 50.0
+        if evidence == "vertical_outlier" and tick == 6:
+            center += 30.0
         frame = _frame(tick, center + 23, vy, edge, (_lamp(distance, 254),), grounded=tick < 4)
         player = frame.perception.player
         if evidence == "missing_pose" and tick == 6:
             player = replace(player, bbox=None, detected=False)
         else:
-            player = replace(player, bbox=BBox(_REF - 22, round(center - 23), _REF + 22, round(center + 23)))
+            x = _REF + 30 if evidence == "horizontal_outlier" and tick == 6 else _REF
+            player = replace(player, bbox=BBox(x - 22, round(center - 23), x + 22, round(center + 23)))
         frame = replace(frame, perception=replace(frame.perception, player=player), vx_px_s=cfg.default_vx_px_s)
 
         ordinary = off.step(frame)
