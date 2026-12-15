@@ -69,6 +69,7 @@ class CliffPlan:
 class _Pose:
     t: float
     x: float
+    center_y: float
     y: float
     vy: float
     grounded: bool
@@ -130,6 +131,7 @@ class CliffRoutePlanner:
         self._cfg = cfg
         self._ref_x = ref_x
         self._jump_vy = jump_vy
+        self._recent_poses: deque[_Pose] = deque(maxlen=4)
         self._recent_lamps: deque[tuple[float, tuple[Chandelier, ...]]] = deque(maxlen=2)
         self._landing_frames: deque[TrackedState] = deque(maxlen=2)
         self._flight = FlightEstimator(cfg, ref_x)
@@ -141,14 +143,14 @@ class CliffRoutePlanner:
         self._flight.reset()
 
     def _reset_route_geometry(self) -> None:
-        self._prev_pose: _Pose | None = None
+        self._recent_poses.clear()
         self._recent_lamps.clear()
         self._entry_probe: tuple[float, float, int] | None = None
         self._entry_evidence: _EntryEvidence | None = None
         self._missing_ground_t: float | None = None
 
     def observe(self, ts: TrackedState, forecast: CliffForecast | None, eff_vy: float) -> _RouteFrame | None:
-        prev = self._prev_pose
+        prev = self._recent_poses[-1] if self._recent_poses else None
         pose = self._pose(ts, eff_vy)
         if pose is None:
             bridge = self._bridge_ground(ts, forecast, prev)
@@ -161,13 +163,14 @@ class CliffRoutePlanner:
 
         sample_t = self._missing_ground_t
         self._missing_ground_t = None
-        self._prev_pose = pose
         dt = pose.t - (prev.t if sample_t is None else sample_t) if prev is not None else 0.0
         contiguous = _MIN_FRAME_S <= dt <= _MAX_FRAME_S
         if not contiguous or prev.grounded != pose.grounded:
+            self._recent_poses.clear()
             self._recent_lamps.clear()
             self._entry_probe = None
             self._entry_evidence = None
+        self._recent_poses.append(pose)
         recent_lamps = tuple(self._recent_lamps)
         self._recent_lamps.append((pose.t, ts.valid_chandeliers))
         if not contiguous or prev.grounded != pose.grounded:
@@ -517,6 +520,25 @@ class CliffRoutePlanner:
         width = min(window.end - window.start for window in windows)
         return representative.start, representative.end, width
 
+    def first_hook_ascent_conflict(self, frame: _RouteFrame, jump_t: float) -> bool:
+        """Identify a one-frame downward pose correction during a confirmed rise."""
+        ts = frame.ts
+        if (len(self._recent_poses) != self._recent_poses.maxlen
+                or not 0.0 < ts.vy_px_s <= 240.0 or ts.eff_feet_y is None or ts.eff_feet_y >= 450.0):
+            return False
+        oldest, rising, previous, current = self._recent_poses
+        clock_vy = self._jump_vy + self._cfg.gravity_px_s2 * (ts.t - jump_t)
+        # A small reversal near the real apex is plausible. Require both
+        # the jump clock and several successive silhouettes to support ascent.
+        return (
+            jump_t <= oldest.t
+            and clock_vy <= -180.0
+            and previous.vy < 0.0
+            and oldest.center_y > rising.center_y > previous.center_y
+            and oldest.center_y - current.center_y >= 8.0
+            and 0.0 < current.center_y - previous.center_y <= 8.0
+        )
+
     def air_plan(
         self, frame: _RouteFrame, baseline_lamp: Chandelier | None, ready_s: float,
     ) -> tuple[CliffPlan | None, Chandelier | None]:
@@ -765,7 +787,7 @@ class CliffRoutePlanner:
         ):
             return None
         y = ts.floor_y if ts.grounded else 0.5 * (feet + box.cy + _BODY_CENTER_TO_FEET_PX)
-        return _Pose(ts.t, box.cx, y, vy, ts.grounded)
+        return _Pose(ts.t, box.cx, box.cy, y, vy, ts.grounded)
 
     def _fall(self, y: float, vy: float, t: float) -> tuple[float, float]:
         cfg = self._cfg

@@ -1077,6 +1077,18 @@ class BotPolicy:
                 if route_frame is not None and height_ok:
                     try:
                         plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
+                        if (
+                            target is not None and not has_target_ch
+                            and self._state == "AIRBORNE"
+                            and self._last_jump_was_cliff and self._last_jump_start_t > self._last_land_t
+                            and not following_grapple and not over_laser
+                            and self._cliff_route.first_hook_ascent_conflict(route_frame, self._last_jump_start_t)
+                        ):
+                            plan = replace(
+                                plan, action="wait", reason="first_hook_ascent_conflict",
+                                window_start_s=None, window_end_s=None,
+                            )
+                            target = None
                     except Exception:
                         self._reset_cliff_route(report_error=True)
                         route_frame = landing_plan = landing_target = None

@@ -484,6 +484,57 @@ def test_low_rescue_hook_keeps_priority_when_a_later_ray_is_available(forecast):
     assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
 
 
+@pytest.mark.parametrize("evidence", ["rising", "missing_pose", "already_descending"])
+def test_first_cliff_hook_waits_for_a_real_descent_only_with_corroborated_ascent(evidence):
+    cfg = BotConfig(default_vx_px_s=680.0, tap_min_ms=80, tap_mean_ms=85, tap_max_ms=95)
+    off_rng, shadow_rng = random.Random(1), random.Random(1)
+    off = BotPolicy(cfg, rng=off_rng)
+    shadow = BotPolicy(cfg, rng=shadow_rng)
+    active = BotPolicy(cfg, rng=random.Random(1))
+    shadow.enable_lamp_planning(_VISION)
+    active.enable_lamp_planning(_VISION, active=True)
+
+    # One small downward box correction while the nominal jump is still rising.
+    centers = (534.5, 517, 501, 483, 461, 444, 425, 417, 409, 413, 397, 393, 392)
+    velocities = (0, -890, -860, -700, -620, -690, -550, -340, -308, 109, -610, -270, -115)
+    baseline_hooks, active_hooks = [], []
+    for tick, (center, vy) in enumerate(zip(centers, velocities)):
+        edge = 59.0 - cfg.default_vx_px_s * tick * _DT
+        distance = 290.0 + cfg.default_vx_px_s * (9 - tick) * _DT
+        if evidence == "already_descending" and tick == 8:
+            vy = 50.0
+        frame = _frame(tick, center + 23, vy, edge, (_lamp(distance, 254),), grounded=tick < 4)
+        player = frame.perception.player
+        if evidence == "missing_pose" and tick == 6:
+            player = replace(player, bbox=None, detected=False)
+        else:
+            player = replace(player, bbox=BBox(_REF - 22, round(center - 23), _REF + 22, round(center + 23)))
+        frame = replace(frame, perception=replace(frame.perception, player=player), vx_px_s=cfg.default_vx_px_s)
+
+        ordinary = off.step(frame)
+        assert shadow.step(frame) == ordinary
+        assert off_rng.getstate() == shadow_rng.getstate()
+        decision = active.step(frame)
+        if ordinary.reason == "grapple_chandelier":
+            baseline_hooks.append(tick)
+        if decision.reason == "grapple_chandelier":
+            active_hooks.append(tick)
+        if tick == 0:
+            assert decision == ordinary == ActionDecision(True, "JUMP_TAP", "jump_cliff")
+        if tick == 9:
+            plan = active.last_cliff_plan
+            assert plan is not None
+            if evidence == "rising":
+                assert plan == shadow.last_cliff_plan
+                assert (plan.action, plan.reason, plan.applied) == ("wait", "first_hook_ascent_conflict", False)
+                assert decision == ordinary == ActionDecision(False, "AIRBORNE", "hold_none")
+            else:
+                assert plan.reason == "hook_window_open" and plan.applied
+
+    assert baseline_hooks == [12]
+    assert active_hooks == ([12] if evidence == "rising" else [9])
+
+
 def test_default_strategy_uses_real_forecaster_to_wait_then_jump():
     library = tuple(LampSample(str(i), LampFeature(90.0, 343.0, frozenset(), frozenset()),
                                "multi", 500.0, spacing)
