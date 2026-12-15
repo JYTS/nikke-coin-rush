@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
@@ -20,7 +20,7 @@ from coinrush.bot.config import (
     LampPlanningMode,
     RushPlanningMode,
 )
-from coinrush.bot.flight_log import FlightRecorder, RecordedEvent, TraceEntry
+from coinrush.bot.flight_log import CLIFF_ACTIONS, CLIFF_EXAMPLES_PER_KIND, FlightRecorder, RecordedEvent, TraceEntry
 from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision
@@ -146,6 +146,20 @@ class LampPlanObservation(Protocol):
     def target_px(self) -> float | None: ...
 
 
+class CliffPlanObservation(LampPlanObservation, Protocol):
+    @property
+    def speed_px_s(self) -> float: ...
+
+    @property
+    def speed_trusted(self) -> bool: ...
+
+    @property
+    def window_start_s(self) -> float | None: ...
+
+    @property
+    def window_end_s(self) -> float | None: ...
+
+
 LampPlanningStatus = Literal["off", "ready", "unavailable", "failed"]
 
 
@@ -246,15 +260,143 @@ class LampPlanningStats:
         }
 
 
+def _rounded(value: float | None, scale: float = 1.0) -> float | None:
+    return round(value * scale, 1) if value is not None and math.isfinite(value * scale) else None
+
+
+class CliffPlanningStats:
+    """Keep frame and episode counts separate from verified input dispatch."""
+
+    def __init__(self, mode: LampPlanningMode, started_at: float) -> None:
+        self._mode = mode
+        self._started_at = started_at
+        self._observed = False
+        self._read_error_frames = 0
+        self._planner_error_frames = 0
+        self._previous: tuple[str, str] | None = None
+        self._waiting = False
+        self._actions = {
+            action: {"suggested_frames": 0, "suggested_episodes": 0, "executed": 0}
+            for action in CLIFF_ACTIONS
+        }
+        self._baseline_inputs = {"jump": 0, "hook": 0}
+        self._blocked = dict.fromkeys(CLIFF_ACTIONS, 0)
+        self._blocked_reasons: Counter[str] = Counter()
+        self._examples: dict[tuple[str, str], list[dict]] = {}
+        self._omitted = 0
+
+    def interrupt(self) -> None:
+        self._previous = None
+        self._waiting = False
+
+    def read_failed(self) -> None:
+        self._read_error_frames += 1
+        self.interrupt()
+
+    def observe(
+        self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, *,
+        space_down: bool, space_pressed: bool, interruption: str | None,
+    ) -> None:
+        if plan is None:
+            self.interrupt()
+            return
+
+        self._observed = True
+        self._planner_error_frames += int(plan.reason == "planner_error")
+        action = plan.action
+        current = (action, plan.route)
+        new_episode = current != self._previous
+        self._previous = current
+        counts = self._actions.get(action)
+        if counts is not None:
+            counts["suggested_frames"] += 1
+            counts["suggested_episodes"] += int(new_episode)
+        if new_episode and (counts is not None or action == "baseline"):
+            self._record(t, plan, "suggested")
+
+        input_action = None
+        if decision.state == "JUMP_TAP" and decision.reason.startswith("jump_"):
+            input_action = "jump"
+        elif decision.reason == "grapple_chandelier":
+            input_action = "hook"
+        applied = self._mode == "active" and plan.applied
+        if not applied and space_pressed and input_action is not None and interruption is None:
+            self._baseline_inputs[input_action] += 1
+            self._record(t, plan, "baseline_input", input_action=input_action)
+
+        blocked_by = interruption
+        if applied and blocked_by is None:
+            if action == "wait" and not decision.desired_space_down and space_down:
+                blocked_by = "release_failed"
+            elif action == input_action and not space_pressed:
+                blocked_by = "space_held" if space_down else "input_failed"
+        if applied and counts is not None and blocked_by is not None:
+            self._blocked[action] += 1
+            self._blocked_reasons[blocked_by] += 1
+            self._record(t, plan, "blocked", blocked_by=blocked_by)
+
+        waiting = applied and blocked_by is None and action == "wait" and not decision.desired_space_down
+        sent = applied and blocked_by is None and space_pressed and action == input_action
+        if counts is not None and (sent or (waiting and not self._waiting)):
+            counts["executed"] += 1
+            self._record(t, plan, "executed")
+        self._waiting = waiting
+        if interruption is not None:
+            self.interrupt()
+
+    def _record(
+        self, t: float, plan: CliffPlanObservation, outcome: str, *,
+        blocked_by: str | None = None, input_action: str | None = None,
+    ) -> None:
+        examples = self._examples.setdefault((input_action or plan.action, outcome), [])
+        if len(examples) >= CLIFF_EXAMPLES_PER_KIND:
+            self._omitted += 1
+            return
+        examples.append({
+            "action": plan.action,
+            "executed": outcome == "executed",
+            "blocked_by": blocked_by,
+            "baseline_input": input_action,
+            "at_ms": round((t - self._started_at) * 1000, 1),
+            "route": plan.route[:LAMP_EXAMPLE_TEXT_LIMIT],
+            "reason": plan.reason[:LAMP_EXAMPLE_TEXT_LIMIT],
+            "target_px": _rounded(plan.target_px),
+            "speed_px_s": _rounded(plan.speed_px_s),
+            "speed_trusted": plan.speed_trusted,
+            "window_start_ms": _rounded(plan.window_start_s, 1000),
+            "window_end_ms": _rounded(plan.window_end_s, 1000),
+            "launch_delay_ms": _rounded(getattr(plan, "launch_delay_s", None), 1000),
+            "observed_lamps": getattr(plan, "observed_lamps", None),
+            "template_support": getattr(plan, "template_support", None),
+        })
+
+    def summary(self) -> dict | None:
+        if not self._observed and not self._read_error_frames:
+            return None
+        return {
+            "actions": {action: counts.copy() for action, counts in self._actions.items()} if self._observed else None,
+            "baseline_inputs": self._baseline_inputs.copy() if self._observed else None,
+            "blocked": self._blocked.copy() if self._observed else None,
+            "blocked_reasons": dict(self._blocked_reasons) if self._observed else None,
+            "planner_error_frames": self._planner_error_frames,
+            "read_error_frames": self._read_error_frames,
+            "examples": sorted(
+                (entry for group in self._examples.values() for entry in group), key=lambda row: row["at_ms"],
+            ),
+            "omitted_examples": self._omitted,
+        }
+
+
 class LampRunStats:
     """Keep lamp observations for a round even if the control session is interrupted."""
 
     def __init__(
         self, factory: Callable[[], LampObserver] | None, library_status: str,
-        planning: LampPlanningStats, on_failure: Callable[[], None],
+        planning: LampPlanningStats, on_failure: Callable[[], None], *, started_at: float,
     ) -> None:
         self._library_status = library_status
         self.planning = planning
+        self._cliff = CliffPlanningStats(planning.mode, started_at)
         self._on_failure = on_failure
         self._observer: LampObserver | None = None
         self._segment_open = False
@@ -276,6 +418,7 @@ class LampRunStats:
 
     def interrupt(self, reason: str) -> None:
         self.planning.interrupt()
+        self._cliff.interrupt()
         if self._observer is None or not self._segment_open:
             return
         self._segment_open = False
@@ -284,11 +427,29 @@ class LampRunStats:
         except Exception:
             self._disable()
 
+    def cliff_interrupted(
+        self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, reason: str,
+    ) -> None:
+        if plan is not None and plan.applied:
+            self._cliff.observe(
+                t, plan, decision, space_down=False, space_pressed=False, interruption=reason,
+            )
+
     def observe(
-        self, tracked: TrackedState, reason: str, space_pressed: bool, *,
+        self, tracked: TrackedState, decision: ActionDecision, space_pressed: bool, *,
         input_interrupted: bool, space_released: bool, space_down: bool, plan: LampPlanObservation | None,
+        cliff_plan: CliffPlanObservation | None, cliff_read_failed: bool,
     ) -> None:
         perc = tracked.perception
+        if not (perc.is_transition or perc.is_rush):
+            if cliff_read_failed:
+                self._cliff.read_failed()
+            else:
+                self._cliff.observe(
+                    tracked.t, cliff_plan, decision, space_down=space_down,
+                    space_pressed=space_pressed, interruption=decision.reason if input_interrupted else None,
+                )
+        reason = decision.reason
         if input_interrupted:
             self.interrupt(reason)
             return
@@ -318,9 +479,12 @@ class LampRunStats:
                 evidence = self._observer.summary()
             except Exception:
                 self._disable()
+        planning = self.planning.summary()
+        if (cliff := self._cliff.summary()) is not None:
+            planning["cliff"] = cliff
         return {
             **evidence,
-            "planning": self.planning.summary(),
+            "planning": planning,
             "library_status": self._library_status,
             "observer_failed": self._failed,
             "observation_timing": {

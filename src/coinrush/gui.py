@@ -12,7 +12,14 @@ from tkinter import ttk
 
 from coinrush.bot.auto_start import AUTO_START_ROUNDS
 from coinrush.bot.config import LAMP_PLANNING_LABELS, RUSH_PLANNING_LABELS, lamp_planning_mode, rush_planning_mode
-from coinrush.bot.flight_log import is_ranked_run, lamp_planning_example_text, lamp_planning_text, rush_planning_text
+from coinrush.bot.flight_log import (
+    cliff_planning_example_text,
+    cliff_planning_text,
+    is_ranked_run,
+    lamp_planning_example_text,
+    lamp_planning_text,
+    rush_planning_text,
+)
 from coinrush.config import AppConfig
 from coinrush.gui_session import MANUAL_ROUNDS, GuiServices, RunRequest, WindowStatus
 
@@ -341,6 +348,10 @@ class Console:
         self.lamp_picker = self._planning_picker(
             options, "接灯", LAMP_PLANNING_LABELS, lamp_planning_mode(self.cfg.bot.lamp_planning),
         )
+        self._wrapped(
+            options, text="默认仅评估。动态接灯可调整断崖起跳和出钩时机。停止后可切回原策略。",
+            pady=(0, self.px(8)),
+        )
         self.rush_picker = self._planning_picker(
             options, "RUSH预测", RUSH_PLANNING_LABELS, rush_planning_mode(self.cfg.bot.rush_planning),
         )
@@ -630,6 +641,10 @@ class Console:
         if planning is not None:
             for example in planning["examples"]:
                 detail += f"\n  {lamp_planning_example_text(example)}"
+        detail += f"\n{cliff_planning_text(planning)}"
+        if (cliff := (planning or {}).get("cliff")) is not None:
+            for example in cliff["examples"]:
+                detail += f"\n  {cliff_planning_example_text(example)}"
         detail += f"\n{rush_planning_text(row.get('rush_planning'))}"
         if review:
             detail += f"\n复核原因　{review}"

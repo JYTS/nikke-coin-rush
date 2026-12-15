@@ -515,12 +515,17 @@ def _opt_int(value: object) -> int | None:
     return parsed if parsed >= 0 else None
 
 
-def _nonnegative_number(value: object) -> float | None:
+def _finite_number(value: object) -> float | None:
     try:
         parsed = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _nonnegative_number(value: object) -> float | None:
+    parsed = _finite_number(value)
+    return parsed if parsed is not None and parsed >= 0 else None
 
 
 def _read_meta(path: Path | None) -> dict:
@@ -655,6 +660,76 @@ def _lamp_counts(evidence: dict | None) -> dict[str, int] | None:
     }
 
 
+CLIFF_ACTIONS = ("jump", "hook", "wait")
+CLIFF_EXAMPLES_PER_KIND = 3
+_CLIFF_ACTION_LABELS = {"jump": "起跳", "hook": "出钩", "wait": "等待", "baseline": "沿用原策略"}
+_CLIFF_BLOCK_LABELS = {
+    "focus_lost": "失焦", "paused": "暂停", "stopped": "停止", "batch_stopped": "批次停止",
+    "input_failed": "发送失败", "release_failed": "松键失败", "space_held": "SPACE 仍处于按下状态",
+}
+
+
+def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    actions = raw.get("actions")
+    counts = None
+    if isinstance(actions, dict):
+        counts = {}
+        for action in CLIFF_ACTIONS:
+            entry = actions.get(action)
+            counts[action] = {
+                key: _opt_int(entry.get(key)) if isinstance(entry, dict) else None
+                for key in ("suggested_frames", "suggested_episodes", "executed")
+            }
+
+    def outcome_counts(key: str, actions: tuple[str, ...]) -> dict | None:
+        values = raw.get(key)
+        return {action: _opt_int(values.get(action)) for action in actions} if isinstance(values, dict) else None
+
+    examples = []
+    if isinstance(entries := raw.get("examples"), list):
+        for entry in entries[:(3 * len(CLIFF_ACTIONS) + 3) * CLIFF_EXAMPLES_PER_KIND]:
+            if not isinstance(entry, dict) or entry.get("action") not in (*CLIFF_ACTIONS, "baseline"):
+                continue
+            if not all(isinstance(entry.get(key), str) for key in ("route", "reason")):
+                continue
+            block = entry.get("blocked_by")
+            baseline = entry.get("baseline_input")
+            examples.append({
+                "action": entry["action"],
+                "route": entry["route"][:LAMP_EXAMPLE_TEXT_LIMIT],
+                "reason": entry["reason"][:LAMP_EXAMPLE_TEXT_LIMIT],
+                "executed": entry.get("executed") is True,
+                "blocked_by": block if isinstance(block, str) and block in _CLIFF_BLOCK_LABELS else None,
+                "baseline_input": baseline if baseline in ("jump", "hook") else None,
+                "at_ms": _nonnegative_number(entry.get("at_ms")),
+                **{key: _finite_number(entry.get(key)) for key in (
+                    "target_px", "speed_px_s", "window_start_ms", "window_end_ms", "launch_delay_ms",
+                )},
+                "speed_trusted": entry.get("speed_trusted") if type(entry.get("speed_trusted")) is bool else None,
+                "observed_lamps": _opt_int(entry.get("observed_lamps")),
+                "template_support": _opt_int(entry.get("template_support")),
+            })
+    if brief:
+        by_action: dict[tuple[str, bool], dict] = {}
+        for entry in examples:
+            key = (entry["baseline_input"] or entry["action"], entry["blocked_by"] is not None)
+            if key not in by_action or entry["executed"] or not by_action[key]["executed"]:
+                by_action[key] = entry
+        examples = sorted(by_action.values(), key=lambda entry: entry["at_ms"] or 0)
+    return {
+        "actions": counts,
+        "baseline_inputs": outcome_counts("baseline_inputs", ("jump", "hook")),
+        "blocked": outcome_counts("blocked", CLIFF_ACTIONS),
+        "blocked_reasons": outcome_counts("blocked_reasons", tuple(_CLIFF_BLOCK_LABELS)),
+        "planner_error_frames": _opt_int(raw.get("planner_error_frames")),
+        "read_error_frames": _opt_int(raw.get("read_error_frames")),
+        "examples": examples,
+        "omitted_examples": _opt_int(raw.get("omitted_examples")),
+    }
+
+
 def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
     planning = evidence.get("planning") if evidence is not None else None
     if not isinstance(planning, dict):
@@ -686,7 +761,7 @@ def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
             })
     if brief:
         examples = list({entry["action"]: entry for entry in examples}.values())
-    return {
+    result = {
         "schema_version": 1,
         "mode": mode,
         "status": status,
@@ -697,6 +772,9 @@ def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
         "examples": examples,
         "omitted_examples": _opt_int(planning.get("omitted_examples")),
     }
+    if (cliff := _cliff_planning(planning.get("cliff"), brief=brief)) is not None:
+        result["cliff"] = cliff
+    return result
 
 
 def lamp_planning_text(planning: dict | None) -> str:
@@ -725,6 +803,79 @@ def lamp_planning_example_text(example: dict) -> str:
     ):
         if example[key] is not None:
             fields.append(f"{label} {example[key]:g} {unit}")
+    return " · ".join(fields)
+
+
+def cliff_planning_text(planning: dict | None) -> str:
+    if planning and planning["mode"] == "off":
+        return "断崖路线未评估（原策略）"
+    cliff = (planning or {}).get("cliff")
+    if cliff is None:
+        return "断崖路线记录未知"
+
+    def count(action: str, key: str) -> str:
+        value = cliff["actions"][action][key]
+        return str(value) if value is not None else "未知"
+
+    if cliff["actions"] is None:
+        summary = "断崖路线记录未知"
+    else:
+        suggested = " · ".join(
+            f"{_CLIFF_ACTION_LABELS[action]} {count(action, 'suggested_frames')} / {count(action, 'suggested_episodes')}"
+            for action in CLIFF_ACTIONS
+        )
+        summary = (
+            f"断崖建议（帧 / 段） {suggested} | 实际干预 起跳发送 {count('jump', 'executed')} 次 · "
+            f"出钩发送 {count('hook', 'executed')} 次 · 主动等待 {count('wait', 'executed')} 段"
+        )
+        if baseline := cliff.get("baseline_inputs"):
+            values = " · ".join(
+                f"{_CLIFF_ACTION_LABELS[action]} {value if value is not None else '未知'}"
+                for action, value in baseline.items()
+            )
+            summary += f" | 规划帧原策略发送 {values}"
+        if (blocked := cliff.get("blocked")) and any(blocked.values()):
+            values = " · ".join(
+                f"{_CLIFF_ACTION_LABELS[action]} {value}" for action, value in blocked.items() if value
+            )
+            summary += f" | 拦截 {values}"
+            if reasons := cliff.get("blocked_reasons"):
+                labels = " · ".join(
+                    f"{_CLIFF_BLOCK_LABELS[reason]} {value}" for reason, value in reasons.items() if value
+                )
+                if labels:
+                    summary += f"（{labels}）"
+    if failures := cliff.get("planner_error_frames"):
+        summary += f" | 路线评估失败 {failures} 帧"
+    if failures := cliff.get("read_error_frames"):
+        summary += f" | 路线读取失败 {failures} 帧"
+    return summary
+
+
+def cliff_planning_example_text(example: dict) -> str:
+    action = example["action"]
+    label = _CLIFF_ACTION_LABELS[action]
+    if action != "baseline":
+        label = (
+            ("实际等待" if action == "wait" else f"已发送{label}")
+            if example["executed"] else f"建议{label}"
+        )
+    if block := example.get("blocked_by"):
+        label = f"{_CLIFF_ACTION_LABELS[action]}被拦截（{_CLIFF_BLOCK_LABELS[block]}）"
+    elif baseline := example.get("baseline_input"):
+        label = f"原策略发送{_CLIFF_ACTION_LABELS[baseline]}"
+    fields = [label, example["route"], example["reason"]]
+    if (target := example["target_px"]) is not None:
+        fields.append(f"目标距离 {target:g} px")
+    if (speed := example["speed_px_s"]) is not None:
+        trust = {True: "（可信）", False: "（未确认）", None: ""}[example["speed_trusted"]]
+        fields.append(f"滚速 {speed:g} px/s{trust}")
+    start, end = example["window_start_ms"], example["window_end_ms"]
+    if start is not None or end is not None:
+        window = " ～ ".join(f"{value:g}" if value is not None else "未知" for value in (start, end))
+        fields.append(f"相对窗口 {window} ms")
+    if (at := example["at_ms"]) is not None:
+        fields.append(f"局内 {at:g} ms")
     return " · ".join(fields)
 
 
