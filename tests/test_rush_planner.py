@@ -53,9 +53,10 @@ def test_fixed_word_delays_first_coin_jump_until_launch_window(fps: int) -> None
             active_ttc = (x - _PLAYER_X) / _SPEED
             assert plan is not None and plan.action == "jump" and plan.support >= 3
             assert plan.speed_px_s == pytest.approx(_SPEED, abs=25)
+            assert 0.45 <= plan.target_px / plan.speed_px_s <= 0.56
             break
     assert baseline_ttc == pytest.approx(0.779, abs=0.001)
-    assert active_ttc is not None and 0.45 <= active_ttc <= 0.56
+    assert active_ttc is not None and 0.44 <= active_ttc <= 0.57
 
 
 @pytest.mark.parametrize("experimental", [False, True])
@@ -158,7 +159,8 @@ def test_entry_calibration_handles_first_h_beyond_one_period() -> None:
             assert plan is not None and plan.reason == "phase_calibrating"
             assert plan.target_px > 773
         if decision.desired_space_down:
-            assert 0.45 <= (x - _PLAYER_X) / _SPEED <= 0.56
+            assert plan is not None and 0.45 <= plan.target_px / plan.speed_px_s <= 0.56
+            assert 0.44 <= (x - _PLAYER_X) / _SPEED <= 0.57
             break
     else:
         pytest.fail("no launch aligned to the first H")
@@ -255,17 +257,25 @@ def test_coin_strategy_keeps_baseline_ground_taps_in_an_ordinary_word() -> None:
         assert active.step(ts) == baseline.step(ts)
 
 
-@pytest.mark.parametrize("upper_count", [0, 2, 3])
-def test_coin_strategy_adds_a_phase_jump_only_with_a_dense_upper_band(upper_count: int) -> None:
+@pytest.mark.parametrize(("upper_count", "upper_y", "upper_x", "jump"), [
+    (0, 270, (795, 836, 874), False),
+    (2, 270, (795, 836, 874), False),
+    (3, 270, (795, 836, 874), True),
+    (3, 317, (795, 836, 874), False),
+    (3, 270, (500, 540, 581), False),
+])
+def test_coin_strategy_adds_a_phase_jump_only_with_a_dense_reachable_upper_band(
+    upper_count: int, upper_y: int, upper_x: tuple[int, ...], jump: bool,
+) -> None:
     active = _policy()
     active.enable_rush_planning(active=True)
-    upper = tuple(_coin(x, 270) for x in (795, 836, 874)[:upper_count])
+    upper = tuple(_coin(x, upper_y) for x in upper_x[:upper_count])
     for t in (0.0, 0.025):
         assert not active.step(_tracked(t, _word(1000 - _SPEED * t, letters="S") + upper)).desired_space_down
     decision = active.step(_tracked(0.05, _word(1000 - _SPEED * 0.05, letters="S") + upper))
-    assert decision.desired_space_down is (upper_count >= 3)
+    assert decision.desired_space_down is jump
     plan = active.last_rush_plan
-    if upper_count >= 3:
+    if jump:
         assert plan is not None and plan.reason == "phase_upper_coins" and plan.applied
     else:
         assert plan is None
@@ -297,6 +307,36 @@ def test_coin_strategy_only_stays_low_when_visible_coins_support_it(monkeypatch,
         assert shadow.last_rush_plan is not None and not shadow.last_rush_plan.applied
     else:
         assert active.last_rush_plan is None
+
+
+def test_coin_strategy_preserves_an_existing_emergency_grapple(monkeypatch) -> None:
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: False)
+    active = _policy()
+    active.enable_rush_planning(active=True)
+    for t, feet, vy in ((0.0, 354.0, 650.0), (0.025, 370.0, 730.0), (0.05, 390.0, 820.0)):
+        ts = _airborne(_tracked(t, _word(715 - _SPEED * t)))
+        assert not active.step(replace(ts, eff_feet_y=feet, vy_px_s=vy)).desired_space_down
+    x = 715 - _SPEED * 0.075
+    ts = _airborne(_tracked(0.075, _word(x), (_lamp(x),)))
+    assert active.step(replace(ts, eff_feet_y=415.0, vy_px_s=900.0)).reason == "grapple_chandelier"
+    assert active.last_rush_plan is None
+
+
+def test_coin_strategy_uses_baseline_shot_when_band_observation_fails(monkeypatch) -> None:
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
+    active = _policy()
+    active.enable_rush_planning(active=True)
+    for t in (0.0, 0.025, 0.05):
+        assert not active.step(_airborne(_tracked(t, _word(715 - _SPEED * t)))).desired_space_down
+
+    def broken_coin_band(*args, **kwargs):
+        raise RuntimeError("simulated coin-band observation failure")
+
+    monkeypatch.setattr("coinrush.bot.rush_planner.RushPlanner.coin_band", broken_coin_band)
+    x = 715 - _SPEED * 0.075
+    ts = _airborne(_tracked(0.075, _word(x), (_lamp(x),)))
+    assert active.step(ts).reason == "grapple_chandelier"
+    assert active.last_rush_plan is None
 
 
 def test_active_planner_preserves_entry_release_and_tap_release(monkeypatch) -> None:

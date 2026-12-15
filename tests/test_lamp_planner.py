@@ -312,6 +312,9 @@ def test_optional_planning_errors_preserve_release_and_cooldown(
     assert active.last_lamp_plan is None
     paused = replace(close_target, perception=replace(close_target.perception, state=GameState.PAUSED))
     assert active.step(paused) == baseline.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+    assert active.lamp_horizon_failed is (method == "horizon")
+    active.enable_lamp_planning(_VISION, active=True)
+    assert not active.lamp_horizon_failed
 
 
 def test_reliable_far_window_competes_with_near_early_release(fake_horizon: None) -> None:

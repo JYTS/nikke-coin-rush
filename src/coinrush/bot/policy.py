@@ -64,6 +64,7 @@ class BotPolicy:
         self._lamp_horizon: LampHorizonTracker | None = None
         self._lamp_planner: LampPlanner | None = None
         self._lamp_planning_active = False
+        self._lamp_horizon_failed = False
         self._last_lamp_plan: LampPlan | None = None
         self._rush_planner: RushPlanner | None = None
         self._rush_planning_active = False
@@ -83,7 +84,13 @@ class BotPolicy:
         self._lamp_horizon = LampHorizonTracker(vision, library)
         self._lamp_planner = LampPlanner(self._cfg, self._ref_x)
         self._lamp_planning_active = active
+        self._lamp_horizon_failed = False
         self._last_lamp_plan = None
+
+    @property
+    def lamp_horizon_failed(self) -> bool:
+        """Whether a failed update disabled lamp planning since the last enable."""
+        return self._lamp_horizon_failed
 
     @property
     def last_lamp_plan(self) -> LampPlan | None:
@@ -418,9 +425,11 @@ class BotPolicy:
             try:
                 horizon = self._lamp_horizon.update(ts)
             except Exception:
-                # Keep safety and key transitions on the normal policy path.
-                if self._lamp_planner is not None:
-                    self._lamp_planner.reset()
+                # A failed update can leave incomplete geometry. Keep the ordinary
+                # action state and cooldowns, and discard the optional analysis.
+                self._lamp_horizon_failed = True
+                self._lamp_horizon = None
+                self._lamp_planner = None
         cfg = self._cfg
         p = ts.perception
         prev_t = self._prev_ts_t
@@ -463,6 +472,7 @@ class BotPolicy:
                     # Optional perception must not interrupt tap or grapple release.
                     rush_planner.reset()
                     rush_planner = None
+                    rush_phase = None
             feet_y = ts.eff_feet_y
             prev_rush_air = self._prev_rush_air
             self._prev_rush_air = None
@@ -830,9 +840,14 @@ class BotPolicy:
                         else base_grapple_max
                     )
                     baseline_lamp = None
+                    stayed_with_coins = False
                     for ch in ts.valid_chandeliers:
                         if ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0:
                             continue
+                        emergency_target = (
+                            not laser_handoff and in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi
+                            and (not p.is_rush or verified_rush_fall)
+                        )
                         if (
                             near_lamp_shield_aim is not None
                             and ray_lo <= ch.dist_px <= 0.85 * base_grapple_max
@@ -863,11 +878,7 @@ class BotPolicy:
                             )
                         else:
                             has_target_ch = (
-                                (
-                                    not laser_handoff
-                                    and in_window_emergency and lo_ch <= ch.dist_px <= emergency_hi
-                                    and (not p.is_rush or verified_rush_fall)
-                                )
+                                emergency_target
                                 or (
                                     (
                                         ray_lo <= ch.dist_px <= eff_air_hi
@@ -896,13 +907,15 @@ class BotPolicy:
                         if has_target_ch:
                             if baseline_lamp is None:
                                 baseline_lamp = ch
-                            if rush_coin_band == "letters":
-                                break
-                            if rush_phase is None or rush_planner.allows_lamp(rush_phase, ch, rush_coin_band):
-                                aimed_lamp = ch
-                                break
+                            if rush_phase is not None and not rush_planner.allows_lamp(rush_phase, ch, rush_coin_band):
+                                continue
+                            if rush_coin_band == "letters" and not emergency_target:
+                                stayed_with_coins = True
+                                continue
+                            aimed_lamp = ch
+                            break
                     if rush_phase is not None and baseline_lamp is not None and aimed_lamp is None:
-                        reason = "phase_stay_with_coins" if rush_coin_band == "letters" else "phase_lamp_conflict"
+                        reason = "phase_stay_with_coins" if stayed_with_coins else "phase_lamp_conflict"
                         self._last_rush_plan = RushPlan.from_phase(
                             rush_phase, "wait", reason, applied=self._rush_planning_active,
                         )

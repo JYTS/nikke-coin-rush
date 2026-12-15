@@ -54,11 +54,33 @@ def test_lamp_report_handles_previous_runs_predictions_and_unfinished_observatio
     assert main(args) == 0
     stdout = capsys.readouterr().out
     assert "遭遇未知（无有效记录）" in stdout
+    assert "接灯记录未知" in stdout
     assert "终局疑似坠崖" in stdout
     assert "记录 3 次遭遇（省略 4 次）" in stdout
     assert "多灯预测 2（核对多灯 1，观测单灯 0，未核实 1）" in stdout
     assert "确认通过 1，未确认 1" in stdout
     assert "中断 focus_lost" in stdout
+
+
+def test_lamp_report_explains_plans_even_if_lamp_observation_failed(tmp_path, capsys):
+    planning = {
+        "schema_version": 1, "mode": "shadow", "status": "ready",
+        "suggested_releases": 1, "sent_releases": 0, "omitted_examples": 0, "error_frames": 2,
+        "examples": [
+            {"action": "baseline", "route": "unknown", "reason": "occluded", "hold_ms": 200},
+            {"action": "release", "route": "relay", "reason": "visible", "target_px": 720, "at_ms": 2450},
+        ],
+    }
+    evidence = {"schema_version": 1, "encounters": [], "observer_failed": True, "planning": planning}
+    save_run_observation(tmp_path, "stopped", {"lamp_evidence": evidence})
+    args = ["run-report", "--lamps", "--recordings-dir", str(tmp_path)]
+    assert main(args) == 0
+    stdout = capsys.readouterr().out
+    assert "仅评估 | 建议提前松手 1 次 | 成功发送 0 次" in stdout
+    assert "评估失败 2 帧" in stdout
+    assert "沿用原策略 · unknown · occluded · 持爪 200 ms" in stdout
+    assert "建议提前松手 · relay · visible · 目标 720 px · 局内 2450 ms" in stdout
+    assert "遭遇未知（观察失败）" in stdout
 
 
 @pytest.mark.parametrize("version", [True, 1.0, 2])

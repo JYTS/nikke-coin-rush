@@ -12,7 +12,7 @@ from coinrush.bot.rush_phase import (
     _MAX_FRAME_GAP_S,
     _PERIOD,
     _PITCH,
-    _coin_grid,
+    _coin_grids,
     _match_coins,
 )
 from coinrush.bot.tracker import TrackedState
@@ -30,8 +30,9 @@ _FIRST_LOCK_GRACE_S = 0.12
 _PLAYABLE_LAMP_COUNT = 7
 _MIN_UPPER_GOLD = 3
 _MIN_FORMATION_GOLD = 6
-_UPPER_COIN_Y = 319.0
+_UPPER_COIN_Y = 312.0  # The letter top row at y=322 permits 10 px of vision error.
 _FORMATION_BOTTOM_Y = 486.0
+_UPPER_APPROACH_S = 0.32
 
 RushStrategy = Literal["coins", "cadence"]
 RushCoinBand = Literal["upper", "letters"]
@@ -145,13 +146,18 @@ class RushPlanner:
     def coin_band(self, ts: TrackedState, phase: RushPhase | None) -> RushCoinBand | None:
         if self._strategy != "coins" or phase is None:
             return None
+        upper_min_x = self._ref_x
+        if ts.grounded:
+            # A grounded player still needs to approach the lamp and get
+            # airborne. High gold already close by will scroll away first.
+            upper_min_x += max(0.0, phase.target_px - phase.speed_px_s * _UPPER_APPROACH_S)
         upper = letters = 0
         for coin in ts.perception.collectibles:
             if coin.kind != "gold_coin" or coin.bbox.cx <= self._ref_x:
                 continue
-            if coin.bbox.cy < _UPPER_COIN_Y:
+            if coin.bbox.cy < _UPPER_COIN_Y and coin.bbox.cx >= upper_min_x:
                 upper += 1
-            elif coin.bbox.cy <= _FORMATION_BOTTOM_Y:
+            elif _UPPER_COIN_Y <= coin.bbox.cy <= _FORMATION_BOTTOM_Y:
                 letters += 1
         if upper >= _MIN_UPPER_GOLD:
             return "upper"
@@ -188,16 +194,13 @@ class RushPlanner:
             return None
         match = _match_coins(p.collectibles)
         if match is None:
-            grid = _coin_grid(p.collectibles)
-            if grid is None:
-                return None
-            origin, columns = grid
-            if sum(mask.bit_count() >= 2 for mask in columns.values()) < 2:
-                return None
-            # An incomplete grid gives no H distance. Report the forward edge
-            # of the visible evidence and let this frame defer an early tap.
-            target_px = origin + max(columns) * _PITCH - self._ref_x
-            return RushPlan("wait", "phase_grid_calibrating", target_px, False, 0, _ENTRY_SPEED_PX_S)
+            for origin, columns in _coin_grids(p.collectibles):
+                if sum(mask.bit_count() >= 2 for mask in columns.values()) >= 2:
+                    # Report the forward edge of the visible grid until the word
+                    # is resolved and a target H can be identified.
+                    target_px = origin + max(columns) * _PITCH - self._ref_x
+                    return RushPlan("wait", "phase_grid_calibrating", target_px, False, 0, _ENTRY_SPEED_PX_S)
+            return None
         target_px = self._entry_target(ts, (match[0] - self._ref_x) % _PERIOD, _ENTRY_SPEED_PX_S, _PERIOD)
         if _LAUNCH_EARLY_S < target_px / _ENTRY_SPEED_PX_S <= _MAX_WAIT_LEAD_S:
             # A single frame can justify a short wait, never a new key press.

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from coinrush.bot.config import BotConfig
+from coinrush.bot.config import BotConfig, lamp_planning_mode
 from coinrush.vision.config import VisionConfig
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -366,6 +370,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     bot_raw = _section("bot")
     bd = BotConfig()
+    raw_lamp_planning = bot_raw.get("lamp_planning", bd.lamp_planning)
+    planning_mode = lamp_planning_mode(raw_lamp_planning)
+    if raw_lamp_planning != planning_mode:
+        logger.warning("无效的 bot.lamp_planning %r，使用原策略", raw_lamp_planning)
     bot_cfg = BotConfig(
         target_fps=int(bot_raw.get("target_fps", bd.target_fps)),
         default_vx_px_s=float(bot_raw.get("default_vx_px_s", bd.default_vx_px_s)),
@@ -418,6 +426,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         save_run_logs=bool(bot_raw.get("save_run_logs", bd.save_run_logs)),
         save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
         save_lamp_evidence=bool(bot_raw.get("save_lamp_evidence", bd.save_lamp_evidence)),
+        lamp_planning=planning_mode,
         clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
         auto_restart=bool(bot_raw.get("auto_restart", bd.auto_restart)),
         max_runs=int(bot_raw.get("max_runs", bd.max_runs)),

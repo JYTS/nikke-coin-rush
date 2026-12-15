@@ -3,6 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
+
+
+LampPlanningMode = Literal["off", "shadow", "active"]
+LAMP_PLANNING_LABELS: dict[LampPlanningMode, str] = {
+    "off": "原策略",
+    "shadow": "仅评估",
+    "active": "动态接灯（实验）",
+}
+LAMP_EXAMPLES_PER_ACTION = 8
+LAMP_EXAMPLE_TEXT_LIMIT = 120
+
+
+def lamp_planning_mode(value: object) -> LampPlanningMode:
+    """Require an exact, explicit opt-in to dynamic control."""
+    if value == "active":
+        return "active"
+    if value == "shadow":
+        return "shadow"
+    return "off"
 
 
 @dataclass
@@ -65,3 +85,4 @@ class BotConfig:
     save_event_clips: bool = True
     max_events_per_run: int = 8
     save_lamp_evidence: bool = True
+    lamp_planning: LampPlanningMode = "shadow"
