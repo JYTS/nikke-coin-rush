@@ -156,8 +156,10 @@ def test_cli_uses_config_and_inclusive_cutoff_and_writes_only_json(tmp_path, cap
 def test_rebuild_output_drives_cliff_search_with_utf8_bom(tmp_path, capsys):
     run = tmp_path / "run-20261214-123456"
     _clip(run, range(32), bank=2200)
+    config = tmp_path / "offline.toml"
+    config.write_text("", encoding="utf-8")
 
-    assert main(["cliff-rebuild", str(run), "--json"]) == 0
+    assert main(["--config", str(config), "cliff-rebuild", str(run), "--json"]) == 0
     rebuilt_stdout = capsys.readouterr().out
     rebuilt = json.loads(rebuilt_stdout)
     assert [len(case["offsets_px"]) for case in rebuilt["cases"]] == [2, 3, 4]
