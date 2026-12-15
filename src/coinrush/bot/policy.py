@@ -1392,6 +1392,7 @@ class BotPolicy:
                     route_target = target
 
                 history_wait = None
+                wide_relay_wait = False
                 flight_t = max(self._last_jump_start_t, self._grapple_release_t)
                 can_defer_hook = flight_t > max(self._last_land_t, self._hook_wait_flight_t)
                 ordinary_hook = self._last_cliff_plan
@@ -1444,6 +1445,7 @@ class BotPolicy:
                             window_start_s=wait_s, window_end_s=wait_s, observed_lamps=route_frame.forecast.observed_lamps,
                         )
                         if action == "wait":
+                            wide_relay_wait = True
                             route_wait_suggested = True
                         elif not has_target_ch:
                             route_target = lamp
@@ -1470,7 +1472,8 @@ class BotPolicy:
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
                     if worth and route_wait:
-                        self._hook_wait_flight_t = flight_t
+                        if history_wait is not None or wide_relay_wait:
+                            self._hook_wait_flight_t = flight_t
                         if has_target_ch:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
                         if relay_wait is not None:

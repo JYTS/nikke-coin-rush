@@ -242,8 +242,8 @@ def test_221740_successful_second_hook_stays_on_frame_70(strategy):
             assert action == ActionDecision(True, "GRAPPLING", "grapple_hold")
 
 
-@pytest.mark.parametrize("first_wait", ["history", "wide"])
-def test_rolling_does_not_stack_history_and_wide_waits_on_one_flight(monkeypatch, first_wait):
+@pytest.mark.parametrize("first_wait", ["history", "wide", "ordinary"])
+def test_rolling_wait_limit_applies_only_to_history_and_wide_relay(monkeypatch, first_wait):
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
     policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
     policy._state = "AIRBORNE"
@@ -257,6 +257,10 @@ def test_rolling_does_not_stack_history_and_wide_waits_on_one_flight(monkeypatch
 
     def ordinary_plan(frame, ordinary, ready_s):
         assert ordinary is frame.lamps[0]
+        if first_wait == "ordinary":
+            if frame.ts is first:
+                return CliffPlan("wait", "relay", "hook_window_opens_after_wait"), None
+            return CliffPlan("hook", "relay", "hook_window_open"), None
         if (frame.ts is first) == (first_wait == "history"):
             return CliffPlan("hook", "relay", "hook_window_open"), None
         return CliffPlan("baseline", "unknown", "no_verified_hook_window"), None
@@ -279,8 +283,20 @@ def test_rolling_does_not_stack_history_and_wide_waits_on_one_flight(monkeypatch
     monkeypatch.setattr(policy._wide_relay, "consider", wide_wait)
 
     assert policy.step(first) == ActionDecision(False, "AIRBORNE", "hold_none")
-    reason = "historical_hook_wait" if first_wait == "history" else "wide_relay_wait"
+    reason = {
+        "history": "historical_hook_wait",
+        "wide": "wide_relay_wait",
+        "ordinary": "hook_window_opens_after_wait",
+    }[first_wait]
     assert policy.last_cliff_plan.reason == reason and policy.last_cliff_plan.applied
+    if first_wait == "ordinary":
+        assert policy.step(next_frame) == ActionDecision(False, "AIRBORNE", "hold_none")
+        assert policy.last_cliff_plan.reason == "historical_hook_wait" and policy.last_cliff_plan.applied
+        assert policy._hook_wait_flight_t == policy._grapple_release_t
+        assert history_calls == [next_frame.t]
+        assert wide_calls == []
+        return
+
     assert policy.step(next_frame) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
     if first_wait == "history":
         assert history_calls == [first.t]
