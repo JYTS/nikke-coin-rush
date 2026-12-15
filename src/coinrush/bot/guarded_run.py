@@ -98,9 +98,8 @@ class GuardedSingleRun:
         self._verifying_rush_exit = False
         self._last_visible_play: tuple[float, FramePerception] | None = None
         self._earlier_visible_play: tuple[float, FramePerception] | None = None
-        self._last_grapple_input_t: float | None = None
+        self._grapple_trusted_at: float | None = None
         self._last_grapple_contact: tuple[float, GrappleContact] | None = None
-        self._grapple_key_held = False
         self.keep_grapple = False
         self.has_fallen = False
         self.monitor_join_failed = False
@@ -132,19 +131,56 @@ class GuardedSingleRun:
         return None
 
     def recent_grapple_contact(self, t: float) -> GrappleContact | None:
-        last = self._last_grapple_contact
-        if last is not None and t - last[0] <= self.GRAPPLE_BRIDGE_S:
+        with self._finish_lock:
+            trusted_at = self._grapple_trusted_at
+            last = self._last_grapple_contact
+        if (
+            trusted_at is not None and t - trusted_at < self.GRAPPLE_BRIDGE_S
+            and last is not None and t - last[0] < self.GRAPPLE_BRIDGE_S
+        ):
             return last[1]
         return None
 
     def recent_grapple_input(self, t: float) -> bool:
-        last = self._last_grapple_input_t
-        return last is not None and t - last <= self.GRAPPLE_BRIDGE_S
+        trusted_at = self._grapple_trusted_at
+        return trusted_at is not None and t - trusted_at < self.GRAPPLE_BRIDGE_S
 
     def record_space_dispatch(self, t: float, *, grappling: bool, down: bool, pressed: bool) -> None:
-        self._grapple_key_held = grappling and down and (pressed or self._grapple_key_held)
-        if self._grapple_key_held:
-            self._last_grapple_input_t = t
+        with self._finish_lock:
+            if pressed or not down or not grappling:
+                self._clear_grapple()
+            if pressed and down and grappling and self._finished is None:
+                last = self._last_visible_play
+                if last is not None and last[1].is_rush:
+                    return
+                if last is not None and t - last[0] < self.GRAPPLE_BRIDGE_S:
+                    self._grapple_trusted_at = last[0]
+                else:
+                    self._finish("发出抓钩后画面凭据已失效")
+
+    def _clear_grapple(self) -> None:
+        self._grapple_trusted_at = None
+        self._last_grapple_contact = None
+        self.keep_grapple = False
+
+    def _finish(self, reason: str) -> None:
+        if self._finished is None:
+            self._finished = reason
+        self._input_t = None
+        self._clear_grapple()
+
+    def _expire_grapple(self, t: float) -> bool:
+        trusted_at = self._grapple_trusted_at
+        if trusted_at is not None and t - trusted_at >= self.GRAPPLE_BRIDGE_S:
+            self._finish("挂钩画面凭据已超时")
+            return True
+        return False
+
+    def confirm_grapple_hold(self, t: float, *, space_down: bool) -> bool:
+        if self.stop_reason(t) is None and self.keep_grapple and space_down:
+            return True
+        self.abort("无法维持已核验的挂钩")
+        return False
 
     def can_verify_rush_exit(self, t: float) -> bool:
         last = self._last_rush_exit_t
@@ -157,13 +193,14 @@ class GuardedSingleRun:
 
     def abort(self, reason: str) -> None:
         with self._finish_lock:
-            if self._finished is None:
-                self._finished = reason
-            self._input_t = None
+            self._finish(reason)
 
     def stop_reason(self, t: float) -> str | None:
-        if self._finished is not None:
-            return self._finished
+        with self._finish_lock:
+            if self._finished is not None:
+                return self._finished
+            if self._expire_grapple(t):
+                return self._finished
         clicked_at = self._clicked_at
         terminal_since = self._terminal_since
         rush_transition_at = self._rush_transition_at
@@ -327,11 +364,11 @@ class GuardedSingleRun:
 
     def observe(
         self, t: float, perc: FramePerception, ready: bool, evidence: GuardedSceneEvidence | None = None,
-        *, space_down: bool = False,
+        *, space_down: bool = False, clock: Callable[[], float] | None = None,
     ) -> bool:
         self._input_t = None
         self.keep_grapple = False
-        if self.stop_reason(t) is not None:
+        if self.stop_reason(t if clock is None else clock()) is not None:
             return False
         if self._last_frame_t is not None and t - self._last_frame_t > self.MAX_FRAME_GAP_S:
             self.interrupt(t)
@@ -341,6 +378,18 @@ class GuardedSingleRun:
 
         state = perc.state
         visible_play = state == GameState.PLAYING and perc.player.detected and not perc.is_transition
+        if self.playing and state == GameState.PLAYING and evidence is not None and evidence.full_hud and (
+            self.has_fallen or evidence.confirmed_fall
+        ):
+            if self._terminal_since is None:
+                self._terminal_since = t
+            self.has_fallen = True
+            self._rush_transition_at = None
+            self._last_verified_flash_t = None
+            self._verifying_rush_exit = False
+            with self._finish_lock:
+                self._clear_grapple()
+            return False
         if (
             self.playing and self._terminal_since is None and state == GameState.PLAYING
             and not perc.is_rush and not perc.is_transition and not self.in_rush_transition
@@ -351,19 +400,27 @@ class GuardedSingleRun:
                 last = self._last_visible_play
                 prior_contact = self.recent_grapple_contact(t)
                 if (
-                    space_down and self._grapple_key_held and self.recent_grapple_input(t)
+                    space_down and self.recent_grapple_input(t)
                     and prior_contact is not None and grapple.follows(prior_contact) and last is not None
-                    and t - last[0] <= self.GRAPPLE_BRIDGE_S
                 ):
-                    self._last_grapple_contact = (t, grapple)
-                    self.keep_grapple = True
+                    with self._finish_lock:
+                        if self._grapple_trusted_at is not None and self._finished is None:
+                            self._last_grapple_contact = (t, grapple)
+                            self.keep_grapple = True
                 else:
                     self.abort("无法连续确认同一次挂钩")
                 return False
-            self._last_grapple_contact = (t, grapple)
         if visible_play and self._terminal_since is None:
             self._earlier_visible_play = self._last_visible_play
             self._last_visible_play = (t, perc)
+            if space_down and not perc.is_rush and not self.in_rush_transition:
+                with self._finish_lock:
+                    if self._grapple_trusted_at is not None and self._finished is None:
+                        if self._expire_grapple(t if clock is None else clock()):
+                            return False
+                        self._grapple_trusted_at = max(self._grapple_trusted_at, t)
+                        if evidence is not None and evidence.full_hud and evidence.grapple_contact is not None:
+                            self._last_grapple_contact = (t, evidence.grapple_contact)
         if not self.playing:
             if state == GameState.COUNTDOWN:
                 self._saw_countdown = True
@@ -386,21 +443,12 @@ class GuardedSingleRun:
             self._rush_transition_at = None
             self._last_verified_flash_t = None
             self._verifying_rush_exit = False
-            if ready:
-                with self._finish_lock:
-                    if self._finished is None:
-                        self.completed_runs = 1
-                        self._finished = "本局已结算"
+            with self._finish_lock:
+                self._clear_grapple()
+                if ready and self._finished is None:
+                    self.completed_runs = 1
+                    self._finish("本局已结算")
             return True
-        if evidence is not None:
-            if (self.has_fallen or evidence.confirmed_fall) and state == GameState.PLAYING and evidence.full_hud:
-                if self._terminal_since is None:
-                    self._terminal_since = t
-                self.has_fallen = True
-                self._rush_transition_at = None
-                self._last_verified_flash_t = None
-                self._verifying_rush_exit = False
-                return False
 
         phase_confirmed = evidence is not None and evidence.full_hud and evidence.phase_confirmed
         exit_flash = (

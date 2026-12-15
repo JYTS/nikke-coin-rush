@@ -149,8 +149,7 @@ def guarded_scene_evidence(
     if perc.player.detected:
         return GuardedSceneEvidence(
             full_hud=True, phase_confirmed=rush_hud or normal_hud,
-            confirmed_fall=previous is not None and prior_grapple is None
-            and _continuous_cliff_descent(perc, previous, earlier, cfg),
+            confirmed_fall=previous is not None and _continuous_cliff_descent(perc, previous, earlier, cfg),
         )
     if previous is None or (last := previous.player.bbox) is None:
         return GuardedSceneEvidence(full_hud=True)
@@ -162,7 +161,7 @@ def guarded_scene_evidence(
         return GuardedSceneEvidence(full_hud=True, rush_roll=_has_avatar_shape(hsv, patch, last, fell=False))
 
     if (
-        prior_grapple is None and not perc.is_rush and not previous.is_rush and not perc.has_ground_under_player
+        not perc.is_rush and not previous.is_rush and not perc.has_ground_under_player
         and perc.next_cliff_dist_px == 0 and previous.next_cliff_dist_px == 0
         and last.y2 >= cfg.floor_surface_y + 18
     ):

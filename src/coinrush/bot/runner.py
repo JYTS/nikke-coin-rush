@@ -807,9 +807,21 @@ class BotRunner:
                         else:
                             frame_allowed = guarded.observe(
                                 now_t, perc, batch_ready, evidence, space_down="space" in self._ctrl.pressed_keys,
+                                clock=time.perf_counter,
                             )
                         if not frame_allowed:
                             if guarded is not None and guarded.keep_grapple:
+                                if (
+                                    self._hk.stop_event.is_set() or not self._hk.is_active
+                                    or self._hk.pause_count != pause_count
+                                    or guarded.window(time.perf_counter(), cached_win.client_rect_screen) is None
+                                    or not guarded.confirm_grapple_hold(
+                                        time.perf_counter(), space_down="space" in self._ctrl.pressed_keys,
+                                    )
+                                ):
+                                    guarded.abort("挂钩续持前复核失败")
+                                    self._ctrl.release_all()
+                                    break
                                 run.break_observation("grapple_visual_bridge")
                                 self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
                                 continue

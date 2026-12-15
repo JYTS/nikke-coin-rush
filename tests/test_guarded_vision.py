@@ -1,4 +1,5 @@
 from dataclasses import replace
+from threading import Event
 
 import cv2
 import numpy as np
@@ -71,6 +72,9 @@ def test_fall_requires_shape_below_the_cutoff_and_a_started_descent_over_a_cliff
     previous = _play(player=BBox(437, 553, 490, 600), cliff=True)
     current = _play(cliff=True)
     assert guarded_scene_evidence(canvas, current, previous, VisionConfig()).confirmed_fall
+    assert guarded_scene_evidence(
+        canvas, current, previous, VisionConfig(), prior_grapple=GrappleContact(619, 260, False),
+    ).confirmed_fall
     assert not guarded_scene_evidence(canvas, _play(cliff=False), previous, VisionConfig()).confirmed_fall
     assert not guarded_scene_evidence(canvas, current, _play(player=BBox(430, 462, 484, 523), cliff=True), VisionConfig()).confirmed_fall
     assert not guarded_scene_evidence(
@@ -84,6 +88,9 @@ def test_continuous_cliff_descent_confirms_fall_before_player_leaves_search_band
     first = _play(player=BBox(436, 537, 478, 579), cliff=True)
     low = _play(player=BBox(442, 573, 489, 600), cliff=True)
     assert guarded_scene_evidence(_hud(), low, first, cfg, earlier=earlier).confirmed_fall
+    assert guarded_scene_evidence(
+        _hud(), low, first, cfg, earlier=earlier, prior_grapple=GrappleContact(619, 260, False),
+    ).confirmed_fall
     assert not guarded_scene_evidence(_hud(), low, first, cfg).confirmed_fall
     assert not guarded_scene_evidence(_hud(), low, low, cfg, earlier=earlier).confirmed_fall
     assert not guarded_scene_evidence(_hud(), replace(low, cliffs=()), first, cfg, earlier=earlier).confirmed_fall
@@ -136,6 +143,85 @@ def test_same_grapple_bridge_can_only_keep_an_accepted_held_key():
             assert guard.stop_reason(0.35) is not None
         else:
             assert guard.stop_reason(0.3) is not None
+
+
+def test_late_visual_result_cannot_renew_grapple_lease():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    player = _start(guard)
+    guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=True)
+    primary = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(500, 269, False))
+    assert guard.observe(0.25, player, False, primary, space_down=True)
+    bridge = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(480, 269, True))
+    assert not guard.observe(0.38, _play(), False, bridge, space_down=True, clock=lambda: 0.41)
+    assert not guard.keep_grapple
+    assert guard.stop_reason(0.41) == "挂钩画面凭据已超时"
+
+
+def test_grapple_monitor_releases_at_original_deadline_during_bridge():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    player = _start(guard)
+    guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=True)
+    primary = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(500, 269, False))
+    assert guard.observe(0.25, player, False, primary, space_down=True)
+    bridge = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(480, 269, True))
+    assert not guard.observe(0.38, _play(), False, bridge, space_down=True)
+    assert guard.confirm_grapple_hold(0.39, space_down=True)
+    now = [0.39]
+    released = Event()
+
+    def release():
+        released.set()
+        return True
+
+    with guard.watch_input(lambda: now[0], lambda: True, lambda: True, release):
+        now[0] = 0.401
+        assert released.wait(0.5)
+        assert guard.stop_reason(now[0]) == "挂钩画面凭据已超时"
+    assert not guard.keep_grapple
+
+
+def test_rush_grapple_cannot_open_a_normal_swing_lease():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    player = _start(guard, rush=True)
+    guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=True)
+    assert guard.observe(0.30, player, False, space_down=True)
+    assert guard.observe(0.40, player, False, space_down=True)
+    assert guard.stop_reason(0.40) is None
+    assert not guard.recent_grapple_input(0.40)
+
+
+def test_release_and_new_press_cannot_reuse_the_previous_grapple_contact():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    player = _start(guard)
+    guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=True)
+    primary = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(500, 269, False))
+    assert guard.observe(0.25, player, False, primary, space_down=True)
+    assert guard.recent_grapple_contact(0.26) is not None
+    guard.record_space_dispatch(0.26, grappling=False, down=False, pressed=False)
+    assert guard.recent_grapple_contact(0.27) is None
+    assert guard.observe(0.33, player, False)
+    guard.record_space_dispatch(0.335, grappling=True, down=True, pressed=True)
+    bridge = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(480, 269, True))
+    assert not guard.observe(0.35, _play(), False, bridge, space_down=True)
+    assert not guard.keep_grapple
+    assert guard.stop_reason(0.35) == "无法连续确认同一次挂钩"
+
+
+def test_confirmed_fall_latches_before_any_grapple_continuation():
+    guard = GuardedSingleRun(15, 0.0, lambda: None)
+    player = _start(guard)
+    guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=True)
+    primary = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(500, 269, False))
+    assert guard.observe(0.25, player, False, primary, space_down=True)
+    fall = GuardedSceneEvidence(
+        full_hud=True, confirmed_fall=True, grapple_contact=GrappleContact(480, 269, True),
+    )
+    assert not guard.observe(0.3, _play(cliff=True), False, fall, space_down=True)
+    assert guard.has_fallen and not guard.keep_grapple
+    assert guard.recent_grapple_contact(0.3) is None
+    bridge = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(480, 269, True))
+    assert not guard.observe(0.31, _play(), False, bridge)
+    assert guard.stop_reason(0.31) is None
 
 
 def test_same_rush_roll_recovery_requires_three_consecutive_primary_detections():

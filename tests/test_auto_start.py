@@ -604,7 +604,7 @@ def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, m
     assert len(list(tmp_path.glob("runs/*/settlement.png"))) == (1 if last_screen == "settle" else 0)
 
 
-@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost"])
+@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost", "slow_frame"])
 def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run_batch, monkeypatch, outcome):
     def swing_evidence(_canvas, perc, *_args, **_kwargs):
         contact = None
@@ -616,15 +616,23 @@ def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run
         hold = game.index <= 5
         return replace(decision, desired_space_down=hold, state="GRAPPLING" if hold else "AIRBORNE")
 
+    def delay_bridge(game, released):
+        if game.index == 6:
+            game.t += 0.03
+            assert released.wait(0.5)
+
     monkeypatch.setattr(runner_module, "guarded_scene_evidence", swing_evidence)
     game, mouse, _, saved = run_batch(
         [
-            *_guarded_opening(), Step("fresh", advance=0.0625), Step("hud_only", advance=0.0625),
+            *_guarded_opening(), Step("fresh", advance=0.0625),
+            Step("hud_only", advance=0.14 if outcome == "slow_frame" else 0.0625),
             Step("fresh", foreground=outcome != "focus_lost", advance=0.0625), Step(advance=0.0625),
         ],
         guarded_seconds=15, expected_code=3 if outcome == "settle" else 1, on_decision=grapple_decision,
+        before_work=delay_bridge if outcome == "slow_frame" else None,
+        blocked_stage="inference" if outcome == "slow_frame" else None,
     )
-    assert game.key_frames == [(4, False), (6 if outcome == "missing_wire" else 7, True)]
+    assert game.key_frames == [(4, False), (6 if outcome in ("missing_wire", "slow_frame") else 7, True)]
     assert len(mouse.moves) == 1
     assert bool(saved) == (outcome == "settle")
 
