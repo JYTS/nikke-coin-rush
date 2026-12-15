@@ -1,6 +1,6 @@
 # 固定 RUSH 金币配对检验
 
-`rush-routes` 在同一合成场景和种子下分别运行原策略、只评估和主动预测。三组均使用 `PerceptionTracker` 与 `BotPolicy`。原策略使用默认设置，只评估调用 `enable_rush_planning(active=False)`，主动预测调用 `enable_rush_planning(active=True)`。入口独立于跨崖灯路策略，使用项目默认的策略和视觉配置。
+`rush-routes` 在同一合成场景和种子下分别运行原策略、只评估和主动预测。三组均使用 `PerceptionTracker` 与 `BotPolicy`。原策略使用默认设置，只评估调用 `enable_rush_planning(active=False)`，主动预测调用 `enable_rush_planning(active=True)` 并使用默认的 `coins` 策略。入口独立于跨崖灯路策略，使用项目默认的策略和视觉配置。
 
 ```powershell
 $env:PYTHONPATH = "src"

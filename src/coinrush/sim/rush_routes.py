@@ -42,6 +42,10 @@ class RushCase:
     partial_detection: bool
     release_model: Literal["fixed", "height"]
 
+    def __post_init__(self) -> None:
+        if self.fps <= 0:
+            raise ValueError("RUSH 场景帧率必须为正数。")
+
 
 CASES = (
     RushCase("near-30-normal-visible-fixed", 30, 685, False, False, "fixed"),
@@ -187,7 +191,7 @@ def _observe(world: SimWorld, normal: FramePerception, frame: _Frame) -> FramePe
 
 
 def _run(
-    case: RushCase, seed: int, config: WorldConfig, frames: tuple[_Frame, ...],
+    seed: int, config: WorldConfig, frames: tuple[_Frame, ...],
     lamps: tuple[SimChandelier, ...], coins: tuple[SimCollectible, ...], mode: _Mode,
 ) -> tuple[_Outcome, tuple[ActionDecision, ...]]:
     world = _RushWorld(lamps, coins, config)
@@ -272,7 +276,7 @@ def _paired_case(case: RushCase, seed: int) -> dict:
     config = _world_config(case, seed)
     frames = _frame_tape(case, seed)
     lamps, coins = _layout(case)
-    runs = {mode: _run(case, seed, config, frames, lamps, coins, mode) for mode in _MODES}
+    runs = {mode: _run(seed, config, frames, lamps, coins, mode) for mode in _MODES}
     baseline, baseline_decisions = runs["baseline"]
     shadow, shadow_decisions = runs["shadow"]
     active, active_decisions = runs["active"]

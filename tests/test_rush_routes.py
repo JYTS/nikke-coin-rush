@@ -1,6 +1,7 @@
 """Synthetic-only verification for the fixed RUSH paired evaluation."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -52,13 +53,19 @@ def test_fixed_layout_uses_independent_numeric_geometry():
     assert min(coin.y1 for coin in high_coins) == 206 - 14
 
 
+@pytest.mark.parametrize("fps", [0, -30])
+def test_fixed_layout_rejects_nonpositive_frame_rate(fps):
+    with pytest.raises(ValueError, match="帧率"):
+        replace(routes.CASES[0], fps=fps)
+
+
 def test_real_baseline_collects_and_catches_with_no_image_and_no_late_lamp_chase():
     case = routes.CASES[1]
     seed = 42
     frames = routes._frame_tape(case, seed)
     config = routes._world_config(case, seed)
     lamps, coins = routes._layout(case)
-    outcome, decisions = routes._run(case, seed, config, frames, lamps, coins, "baseline")
+    outcome, decisions = routes._run(seed, config, frames, lamps, coins, "baseline")
 
     missing, = [i for i, frame in enumerate(frames) if frame.missing_image]
     assert frames[missing].t_s == pytest.approx(2.4, abs=0.04)
@@ -131,3 +138,25 @@ def test_shadow_check_detects_regressions_without_changed_space(monkeypatch, cha
     assert pair["shadow_operations_match"] is change_rng
     assert pair["shadow_rng_match"] is not change_rng
     assert pair["shadow_world_match"]
+
+
+def test_real_planner_changes_operations_only_when_active():
+    report = routes.evaluate_rush_routes((42,), cases=routes.CASES[1:2])
+    assert report["shadow_pass"]
+    group, = report["groups"]
+    pair, = group["pairs"]
+    baseline = pair["modes"]["baseline"]
+    shadow = pair["modes"]["shadow"]
+    active = pair["modes"]["active"]
+
+    assert shadow["plan_frames"] > 0 and not shadow["applied_plans"]
+    assert baseline["operation_changes"] == shadow["operation_changes"]
+    assert active["applied_plans"]
+    # The worlds stay identical until the first applied intervention.
+    first_change = pair["first_active_operation_change"]
+    assert first_change == active["applied_plans"][0]["frame"]
+    assert first_change < pair["first_ending_frame"]
+    assert all(i < pair["first_ending_frame"] for i in active["grapple_frames"])
+    assert all(plan["frame"] < pair["first_ending_frame"] for plan in active["applied_plans"])
+    assert active["operation_changes"] != baseline["operation_changes"]
+    assert pair["delta_gold"] == active["gold"] - baseline["gold"]
