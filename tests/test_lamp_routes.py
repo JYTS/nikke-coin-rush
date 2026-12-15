@@ -48,6 +48,21 @@ def test_legacy_baseline_and_real_landing() -> None:
     assert result.damage_hits == result.grapple_whiffs == result.other_uncaught_attempts == 0
 
 
+@pytest.mark.parametrize("launch_speed", (520, 735, 810))
+def test_standard_simulation_applies_rolling_only_on_a_safe_shore(launch_speed: int) -> None:
+    case = replace(_case("tight-39"), offsets_px=(0, 260), speed_px_s=510)
+    ordinary = lab.simulate(case, launch_speed, 2, "active")
+    rolling = lab.simulate(case, launch_speed, 2, "rolling")
+    trace = lab._HookTrace()
+
+    assert lab._simulate(case, launch_speed, 2, "rolling", trace=trace) == rolling
+    assert ordinary.outcome == rolling.outcome == "landed"
+    assert ordinary.damage_hits == rolling.damage_hits == 0
+    assert rolling.grapple_frames == ordinary.grapple_frames
+    applied = [plan for plan in trace.cliff_plans.values() if plan["reason"] == "rolling_shore_release"]
+    assert len(applied) == 1 and applied[0]["applied"] and applied[0]["decision_reason"] == "grapple_release"
+
+
 def test_ground_contact_is_required_even_beyond_far_edge(monkeypatch) -> None:
     worlds = []
 

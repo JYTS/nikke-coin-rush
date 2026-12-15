@@ -8,11 +8,12 @@ from types import ModuleType
 import pytest
 
 from coinrush.bot import falling_relay
-from coinrush.bot.cliff_route import CliffPlan
+from coinrush.bot.cliff_actions import CliffActionHint, CliffActionPlanner
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.tracker import TrackedState
+from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
@@ -482,6 +483,62 @@ def test_low_rescue_hook_keeps_priority_when_a_later_ray_is_available(forecast):
     assert active.step(prior) == base.step(prior)
     assert active.step(cur) == base.step(cur) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
     assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
+
+
+@pytest.mark.parametrize("evidence", [
+    "rising", "missing_pose", "already_descending", "horizontal_outlier", "vertical_outlier",
+])
+def test_first_cliff_hook_only_rejects_a_reversal_during_confirmed_ascent(evidence):
+    cfg = BotConfig(default_vx_px_s=680.0, tap_min_ms=80, tap_mean_ms=85, tap_max_ms=95)
+    off_rng, shadow_rng = random.Random(1), random.Random(1)
+    off = BotPolicy(cfg, rng=off_rng)
+    shadow = BotPolicy(cfg, rng=shadow_rng)
+    active = BotPolicy(cfg, rng=random.Random(1))
+    shadow.enable_lamp_planning(_VISION)
+    active.enable_lamp_planning(_VISION, active=True)
+
+    # One small downward box correction while the nominal jump is still rising.
+    centers = (534.5, 517, 501, 483, 461, 444, 425, 417, 409, 413, 397, 393, 392)
+    velocities = (0, -890, -860, -700, -620, -690, -550, -340, -308, 109, -610, -270, -115)
+    baseline_hooks, active_hooks = [], []
+    for tick, (center, vy) in enumerate(zip(centers, velocities)):
+        edge = 59.0 - cfg.default_vx_px_s * tick * _DT
+        distance = 290.0 + cfg.default_vx_px_s * (9 - tick) * _DT
+        if evidence == "already_descending" and tick == 8:
+            vy = 50.0
+        if evidence == "vertical_outlier" and tick == 6:
+            center += 30.0
+        frame = _frame(tick, center + 23, vy, edge, (_lamp(distance, 254),), grounded=tick < 4)
+        player = frame.perception.player
+        if evidence == "missing_pose" and tick == 6:
+            player = replace(player, bbox=None, detected=False)
+        else:
+            x = _REF + 30 if evidence == "horizontal_outlier" and tick == 6 else _REF
+            player = replace(player, bbox=BBox(x - 22, round(center - 23), x + 22, round(center + 23)))
+        frame = replace(frame, perception=replace(frame.perception, player=player), vx_px_s=cfg.default_vx_px_s)
+
+        ordinary = off.step(frame)
+        assert shadow.step(frame) == ordinary
+        assert off_rng.getstate() == shadow_rng.getstate()
+        decision = active.step(frame)
+        if ordinary.reason == "grapple_chandelier":
+            baseline_hooks.append(tick)
+        if decision.reason == "grapple_chandelier":
+            active_hooks.append(tick)
+        if tick == 0:
+            assert decision == ordinary == ActionDecision(True, "JUMP_TAP", "jump_cliff")
+        if tick == 9:
+            plan = active.last_cliff_plan
+            assert plan is not None
+            if evidence == "rising":
+                assert plan == shadow.last_cliff_plan
+                assert (plan.action, plan.reason, plan.applied) == ("wait", "first_hook_ascent_conflict", False)
+                assert decision == ordinary == ActionDecision(False, "AIRBORNE", "hold_none")
+            else:
+                assert plan.reason == "hook_window_open" and plan.applied
+
+    assert baseline_hooks == [12]
+    assert active_hooks == ([12] if evidence == "rising" else [9])
 
 
 def test_default_strategy_uses_real_forecaster_to_wait_then_jump():
@@ -1231,3 +1288,130 @@ def test_continuous_descent_recheck_rejects_two_frames_without_net_drop():
         assert not decision.desired_space_down
 
     assert active._falling_relay._recheck is None
+
+
+def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
+    cfg = BotConfig(default_vx_px_s=760.0, enable_human_jitter=False)
+    policy = BotPolicy(cfg)
+    policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    for tick in range(4):
+        back = (5 - tick) * _DT
+        feet = 275.0 - 40.0 * back + 1700.0 * back**2
+        frame = _frame(tick, feet, 40.0 - 3400.0 * back, -180, (_lamp(205.0 + 760.0 * back, 253),))
+        frame = replace(frame, vx_px_s=760.0)
+        assert not policy.step(frame).desired_space_down
+
+    plan = policy.last_cliff_action_plan
+    assert plan is not None and not plan.applied
+    hook, = plan.actions
+    assert hook.kind == "hook" and hook.earliest_s >= 0.15
+    assert hook.latest_s + 0.170 <= plan.horizon_s == 0.8
+
+    for tick in range(4, 16):
+        frame = _frame(tick, 320.0, 460.0, -180, ())
+        assert not policy.step(frame).desired_space_down
+        assert policy.last_cliff_action_plan is None
+
+
+@pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
+def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
+    speed = 510.0
+    cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
+    route, shadow, active = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(3)]
+    route.enable_lamp_planning(_VISION, active=True)
+    shadow.enable_lamp_planning(_VISION, strategy="rolling")
+    active.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    for tick in range(11):
+        t = tick * _DT
+        feet = 414.0 + 310.0 * min(t, 0.1) - 260.0 * max(0.0, t - 0.1)
+        vy = 310.0 if t < 0.1 else -260.0
+        if shore == "weak_rise" and tick >= 7:
+            feet, vy = 424.5 + 3.0 * (10 - tick), -115.0
+        frame = _frame(tick, feet, vy, -180, (_lamp(205.0 - speed * t, 253),))
+        bank_x = _RIGHT if shore == "unseen" else round(_REF + 300.0 - speed * t)
+        cliffs = (CliffSegment(370, bank_x),)
+        obstacles = ()
+        player = frame.perception.player
+        if shore == "narrow":
+            cliffs += (CliffSegment(bank_x + 86, _RIGHT),)
+        if shore == "laser" and tick == 10:
+            bbox = BBox(bank_x + 105, 530, bank_x + 128, 552)
+            obstacles = (Obstacle("laser", bbox, bbox.x1 - _REF),)
+        if shore == "occluded" and tick == 10:
+            player = replace(player, bbox=None, detected=False, feet_y=None)
+        frame = replace(frame, vx_px_s=speed, perception=replace(
+            frame.perception, cliffs=cliffs, obstacles=obstacles, player=player,
+        ))
+        ordinary = route.step(frame)
+        assert shadow.step(frame) == ordinary
+        decision = active.step(frame)
+        if tick == 0:
+            assert ordinary.reason == "grapple_chandelier"
+        elif tick < 10:
+            assert decision == ordinary == ActionDecision(True, "GRAPPLING", "grapple_hold")
+
+    assert ordinary == ActionDecision(True, "GRAPPLING", "grapple_hold")
+    if shore == "clear":
+        assert decision == ActionDecision(False, "AIRBORNE", "grapple_release")
+        planned = shadow.last_cliff_action_plan
+        assert planned is not None and not planned.applied
+        assert [action.kind for action in planned.actions] == ["release", "land"]
+        assert planned.actions[0].earliest_s == 0.0
+        assert 0.0 < planned.actions[1].earliest_s <= planned.actions[1].latest_s <= planned.horizon_s
+        assert active.last_cliff_action_plan == replace(planned, applied=True)
+        assert active.last_cliff_plan.reason == "rolling_shore_release"
+    else:
+        assert decision == ordinary
+        assert active.last_cliff_action_plan is None
+
+
+@pytest.mark.parametrize(
+    ("fixtures", "bank", "end", "speed", "feet", "vy", "rise_bounds"),
+    [
+        ("no_boost", 172, _RIGHT - _REF, 510.0, 424.5, -115.0, (-190.0, -40.0)),
+        ("fixed_810", 100, 430, 760.0, 275.5, -0.85 * 810.0, (-375.0, -225.0)),
+    ],
+)
+def test_rolling_shore_rejects_early_fall_and_late_landing(fixtures, bank, end, speed, feet, vy, rise_bounds):
+    cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
+    route = CliffRoutePlanner(cfg, _REF, -1080.0)
+    planner = CliffActionPlanner(route)
+    ts = _frame(10, feet, -115.0 if fixtures == "no_boost" else -300.0, -180, ())
+    cliffs = (CliffSegment(370, _REF + bank),)
+    if _REF + end < _RIGHT:
+        cliffs += (CliffSegment(_REF + end, _RIGHT),)
+    ts = replace(ts, vx_px_s=speed, perception=replace(ts.perception, cliffs=cliffs))
+    forecast = _Forecast(speed_px_s=speed, bank_px=bank)
+    frame = _RouteFrame(ts, forecast, _DT, feet, ts.vy_px_s, ())
+
+    edge = bank if fixtures == "no_boost" else end
+    edge_y, _ = predict_ballistic_y(feet, vy, edge / speed, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
+    if fixtures == "no_boost":
+        assert edge_y > ts.floor_y
+    else:
+        assert edge_y < ts.floor_y
+    assert planner._release_landing(frame, feet - 27.5, 0.0, *rise_bounds) is None
+
+
+@pytest.mark.parametrize(("hint_px", "support", "target_px"), [(190.0, 3, 190.0), (260.0, 3, 75.0), (190.0, 2, 75.0)])
+def test_rolling_route_hint_only_ranks_real_hook_windows(hint_px, support, target_px):
+    route = CliffRoutePlanner(BotConfig(enable_human_jitter=False), _REF, -1080.0)
+    queries = []
+
+    def lookup(frame, phase, since_release_s):
+        queries.append((frame.t, phase, since_release_s))
+        return CliffActionHint(hint_px, 0.04, 0.12, support)
+
+    planner = CliffActionPlanner(route, lookup)
+    lamps = (_lamp(75.0, 255), _lamp(190.0, 255))
+    ts = _frame(12, 303.0, 230.0, -170.0, lamps)
+    forecast = _Forecast(speed_px_s=750.0, visible=lamps)
+    frame = _RouteFrame(ts, forecast, _DT, 303.0, 230.0, lamps)
+    plan = planner.free_plan(frame, 0.0, since_release_s=0.14)
+    assert plan is not None
+    assert plan.actions[0].target_px == target_px
+    assert queries == [(ts.t, "relay", 0.14)]
+
+    # Even a highly supported hint cannot create a window during cooldown.
+    assert planner.free_plan(frame, 0.75, since_release_s=0.14) is None
+    assert len(queries) == 1
