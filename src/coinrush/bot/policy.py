@@ -7,6 +7,7 @@ import random
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from coinrush.bot.cliff_actions import CliffActionLookup, CliffActionPlan, CliffActionPlanner
 from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.falling_relay import FallingRelay
@@ -72,9 +73,11 @@ class BotPolicy:
         self._last_lamp_plan: LampPlan | None = None
         self._cliff_forecaster: CliffForecaster | None = None
         self._cliff_route: CliffRoutePlanner | None = None
+        self._cliff_actions: CliffActionPlanner | None = None
         self._falling_relay: FallingRelay | None = None
         self._laser_handoff: LaserHandoff | None = None
         self._last_cliff_plan: CliffPlan | None = None
+        self._last_cliff_action_plan: CliffActionPlan | None = None
         self._rush_planner: RushPlanner | None = None
         self._rush_planning_active = False
         self._last_rush_plan: RushPlan | None = None
@@ -87,14 +90,19 @@ class BotPolicy:
         *,
         active: bool = False,
         strategy: str = "route",
+        action_lookup: CliffActionLookup | None = None,
     ) -> None:
-        """Evaluate cliff and laser routes, or select the release-only comparison."""
+        """Evaluate lamp routes with an optional rolling action forecast.
+
+        The rolling strategy accepts a causal lookup to rank verified
+        windows and may release early to a confirmed shore in active mode.
+        """
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
-        if strategy not in ("route", "release"):
+        if strategy not in ("route", "release", "rolling"):
             raise ValueError(f"Unknown lamp planning strategy: {strategy!r}")
         forecaster = None
-        if strategy == "route":
+        if strategy != "release":
             from coinrush.bot.cliff_forecast import CliffForecaster
 
             forecaster = CliffForecaster(self._ref_x, playfield_x1=vision.playfield_x1)
@@ -104,13 +112,16 @@ class BotPolicy:
         self._cliff_forecaster = forecaster
         self._cliff_route = (CliffRoutePlanner(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                              if forecaster is not None else None)
+        self._cliff_actions = (CliffActionPlanner(self._cliff_route, action_lookup)
+                               if strategy == "rolling" else None)
         self._falling_relay = FallingRelay(self._cfg, self._ref_x) if forecaster is not None else None
         self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
-                               if strategy == "route" else None)
+                               if forecaster is not None else None)
         self._lamp_planning_active = active
         self._lamp_horizon_failed = False
         self._last_lamp_plan = None
         self._last_cliff_plan = None
+        self._last_cliff_action_plan = None
 
     @property
     def lamp_horizon_failed(self) -> bool:
@@ -124,6 +135,10 @@ class BotPolicy:
     @property
     def last_cliff_plan(self) -> CliffPlan | None:
         return self._last_cliff_plan
+
+    @property
+    def last_cliff_action_plan(self) -> CliffActionPlan | None:
+        return self._last_cliff_action_plan
 
     def enable_rush_planning(self, *, active: bool = False, strategy: RushStrategy = "coins") -> None:
         """Observe fixed-wave RUSH decisions and optionally use them."""
@@ -146,6 +161,7 @@ class BotPolicy:
             self._lamp_planner.reset()
         self._last_lamp_plan = None
         self._last_cliff_plan = None
+        self._last_cliff_action_plan = None
         self._reset_cliff_route()
         self._reset_laser_handoff()
         if self._rush_planner is not None:
@@ -173,6 +189,8 @@ class BotPolicy:
 
     def _reset_cliff_route(self, *, report_error: bool = False) -> None:
         try:
+            if self._cliff_actions is not None:
+                self._cliff_actions.reset()
             if self._falling_relay is not None:
                 self._falling_relay.reset()
             if self._cliff_route is not None:
@@ -184,6 +202,7 @@ class BotPolicy:
             self._falling_relay = None
             self._cliff_route = None
             self._cliff_forecaster = None
+            self._cliff_actions = None
             report_error = True
         if report_error:
             self._last_cliff_plan = CliffPlan("baseline", "unknown", "planner_error")
@@ -223,8 +242,10 @@ class BotPolicy:
             return None, None
         try:
             forecast = self._cliff_forecaster.update(ts, horizon)
-            route_frame = self._cliff_route.observe(ts, forecast, eff_vy)
             holding = self._state == "GRAPPLING"
+            route_frame = self._cliff_route.observe(
+                ts, forecast, eff_vy, holding_for_actions=holding and self._cliff_actions is not None,
+            )
             after_release = self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
             landing_frame = (self._cliff_route.observe_landing(ts, forecast, holding=holding)
                              if holding or after_release else None)
@@ -516,9 +537,32 @@ class BotPolicy:
             for ch in ts.valid_chandeliers
         )
 
+    def _observe_cliff_actions(
+        self, frame: _RouteFrame, ready_s: float, *, cliff_trigger: float | None = None,
+        baseline_hold_s: float | None = None, since_release_s: float | None = None,
+        first_cliff_jump_t: float | None = None,
+    ) -> None:
+        planner = self._cliff_actions
+        if planner is None:
+            return
+        try:
+            if baseline_hold_s is not None:
+                self._last_cliff_action_plan = planner.hold_plan(frame, baseline_hold_s, ready_s)
+            else:
+                if (first_cliff_jump_t is not None
+                        and self._cliff_route.first_hook_ascent_conflict(frame, first_cliff_jump_t)):
+                    ready_s = max(ready_s, frame.frame_s)
+                self._last_cliff_action_plan = planner.free_plan(
+                    frame, ready_s, cliff_trigger=cliff_trigger, since_release_s=since_release_s,
+                )
+        except Exception:
+            # A diagnostic failure must leave the active route and key state intact.
+            self._cliff_actions = None
+
     def step(self, ts: TrackedState) -> ActionDecision:
         self._last_lamp_plan = None
         self._last_cliff_plan = None
+        self._last_cliff_action_plan = None
         self._last_rush_plan = None
         horizon = None
         if self._lamp_horizon is not None:
@@ -730,6 +774,12 @@ class BotPolicy:
                 or hit_chain_handoff
                 or self._close_cliff_handoff(ts, hold_elapsed, dt_step)
             )
+            if route_frame is not None and self._cliff_actions is not None:
+                jump_ready_s = cfg.grapple_after_jump_min_s - (ts.t - self._jump_release_t)
+                self._observe_cliff_actions(
+                    route_frame, jump_ready_s,
+                    baseline_hold_s=0.0 if baseline_release else chain_min_hold_s - hold_elapsed,
+                )
             if not baseline_release and horizon is not None and self._lamp_planner is not None:
                 try:
                     plan = self._lamp_planner.suggest(
@@ -743,7 +793,18 @@ class BotPolicy:
                 if plan is not None and plan.action == "release" and self._lamp_planning_active:
                     plan = replace(plan, applied=True)
                 self._last_lamp_plan = plan
-            if baseline_release or (self._last_lamp_plan is not None and self._last_lamp_plan.applied):
+            rolling = self._last_cliff_action_plan
+            rolling_release = (
+                not baseline_release and self._lamp_planning_active and rolling is not None
+                and rolling.actions[0].kind == "release" and rolling.actions[0].earliest_s == 0.0
+                and rolling.actions[-1].kind == "land"
+            )
+            if rolling_release:
+                self._last_cliff_action_plan = replace(rolling, applied=True)
+                self._last_cliff_plan = CliffPlan(
+                    "release", "shore", "rolling_shore_release", applied=True, target_px=rolling.actions[-1].target_px,
+                )
+            if baseline_release or rolling_release or (self._last_lamp_plan is not None and self._last_lamp_plan.applied):
                 self._grapple_release_t = ts.t
                 self._swing_waits_for_contact |= release_for_landing
                 if release_for_landing and ts.measured_floor_approach:
@@ -832,6 +893,17 @@ class BotPolicy:
             cfg.grapple_after_jump_min_s - (ts.t - self._jump_release_t),
             cfg.grapple_release_cooldown_s - (ts.t - self._grapple_release_t),
         )
+        first_cliff_jump_t = (
+            self._last_jump_start_t
+            if self._state == "AIRBORNE" and self._last_jump_was_cliff and self._last_jump_start_t > self._last_land_t
+            and not following_grapple and not over_laser
+            else None
+        )
+        if route_frame is not None and self._cliff_actions is not None and not ts.grounded:
+            self._observe_cliff_actions(
+                route_frame, hook_ready_s, first_cliff_jump_t=first_cliff_jump_t,
+                since_release_s=ts.t - self._grapple_release_t if following_grapple else None,
+            )
         landing_plan = landing_target = None
         try:
             if landing_frame is not None and following_grapple and not swing_jump_ready:
@@ -1079,10 +1151,8 @@ class BotPolicy:
                         plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
                         if (
                             target is not None and not has_target_ch
-                            and self._state == "AIRBORNE"
-                            and self._last_jump_was_cliff and self._last_jump_start_t > self._last_land_t
-                            and not following_grapple and not over_laser
-                            and self._cliff_route.first_hook_ascent_conflict(route_frame, self._last_jump_start_t)
+                            and first_cliff_jump_t is not None
+                            and self._cliff_route.first_hook_ascent_conflict(route_frame, first_cliff_jump_t)
                         ):
                             plan = replace(
                                 plan, action="wait", reason="first_hook_ascent_conflict",
@@ -1187,6 +1257,8 @@ class BotPolicy:
                                 )
                             except Exception:
                                 self._disable_laser_handoff()
+                        if self._cliff_actions is not None:
+                            self._cliff_actions.start_hold(ts, aimed_lamp, eff_vy)
                         if self._lamp_planner is not None:
                             self._lamp_planner.start_hold(ts, aimed_lamp, eff_vy)
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
@@ -1317,6 +1389,12 @@ class BotPolicy:
             if reason is None and not p.is_rush and not swing_landing:
                 reason, pickup_target = self._pickup_jump(ts, dt_step, obs_trigger, cliff_trigger)
 
+            if route_frame is not None and self._cliff_actions is not None and reason in (
+                None, "jump_cliff", "jump_for_chandelier",
+            ):
+                self._observe_cliff_actions(
+                    route_frame, hook_ready_s, cliff_trigger=cliff_trigger,
+                )
             if route_frame is not None and not urgent_cliff_edge and not swing_landing and not swing_jump_ready:
                 try:
                     plan = self._cliff_route.ground_plan(route_frame, reason, cliff_trigger, hook_ready_s)

@@ -1,0 +1,295 @@
+"""Bounded action forecasts from observed cliff and player geometry."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
+
+from coinrush.bot.lamp_planner import _release_pose
+from coinrush.bot.tracker import TrackedState
+
+if TYPE_CHECKING:
+    from coinrush.bot.cliff_route import CliffRoutePlanner, _RouteFrame
+    from coinrush.vision.types import Chandelier
+
+
+_HORIZON_S = 0.8
+_SAMPLE_S = 0.040
+_MAX_SHOT_S = _HORIZON_S - 0.170  # Reserve the full claw simulation after a predicted input.
+_LANDING_CLEARANCE_PX = 18.0
+_MAX_RELEASE_PROJECTION_S = 0.425
+_ACTION = Literal["jump", "hook", "release", "land"]
+CliffActionPhase = Literal["approach", "first_hook", "relay"]
+
+
+@dataclass(frozen=True)
+class CliffActionHint:
+    """Optional retrieval evidence in this frame's relative coordinates."""
+
+    target_px: float
+    window_start_s: float
+    window_end_s: float
+    support: int
+
+    def matches(self, action: CliffAction) -> bool:
+        return (
+            self.support >= 3 and action.kind == "hook" and action.target_px is not None
+            and abs(self.target_px - action.target_px) <= 30.0
+            and 0.0 <= self.window_start_s <= action.latest_s
+            and action.earliest_s <= self.window_end_s <= _HORIZON_S
+            and self.window_start_s <= self.window_end_s
+        )
+
+
+CliffActionLookup = Callable[[TrackedState, CliffActionPhase, float | None], CliffActionHint | None]
+
+
+@dataclass(frozen=True)
+class CliffAction:
+    kind: _ACTION
+    earliest_s: float
+    latest_s: float
+    target_px: float | None = None
+
+
+@dataclass(frozen=True)
+class CliffActionPlan:
+    """An ordered prefix to re-evaluate with the next observation."""
+
+    actions: tuple[CliffAction, ...]
+    horizon_s: float = _HORIZON_S
+    applied: bool = False
+
+
+@dataclass(frozen=True)
+class _Shot:
+    t: float
+    feet_y: float
+    vy: float
+    target_px: float
+    scroll: float
+
+
+class CliffActionPlanner:
+    """Look ahead through free flight and one measured swing release."""
+
+    def __init__(self, route: CliffRoutePlanner, lookup: CliffActionLookup | None = None) -> None:
+        self._route = route
+        self._lookup = lookup
+        self.reset()
+
+    def reset(self) -> None:
+        self._shot: _Shot | None = None
+        self._lookup_at: float | None = None
+        self._lookup_phase: CliffActionPhase | None = None
+        self._hint: CliffActionHint | None = None
+
+    def start_hold(self, ts: TrackedState, lamp: Chandelier | None, vy: float) -> None:
+        self.reset()
+        self._shot = (
+            _Shot(ts.t, ts.eff_feet_y, vy, lamp.dist_px, ts.vx_px_s)
+            if lamp is not None and ts.eff_feet_y is not None else None
+        )
+
+    def free_plan(
+        self,
+        frame: _RouteFrame,
+        ready_s: float,
+        *,
+        cliff_trigger: float | None = None,
+        since_release_s: float | None = None,
+    ) -> CliffActionPlan | None:
+        if frame.wait_only:
+            return None
+        route, ts = self._route, frame.ts
+        step = max(frame.frame_s, _SAMPLE_S)
+        frame = replace(frame, lamps=frame.lamps[:2])
+        if cliff_trigger is not None:
+            edge = ts.perception.next_cliff_dist_px
+            if not (ts.grounded and ts.perception.player.on_ground and ts.perception.has_ground_under_player):
+                return None
+            speed = frame.forecast.speed_px_s
+            if edge is None or not max(45.0, cliff_trigger) <= edge <= 0.26 * speed:
+                return None
+            last = (edge - max(45.0, cliff_trigger)) / route._fast_speed(speed)
+            candidates = tuple(dict.fromkeys((0.0, min(step, last), last)))
+            options = []
+            for launch in candidates:
+                jump = CliffAction("jump", launch, launch, edge)
+                land = self._landing(
+                    frame, launch, lambda t: route._fall(ts.floor_y, route._jump_vy, t)[0] + 8.0,
+                )
+                if land is not None:
+                    return CliffActionPlan((jump, land))
+                window = route._ground_window(frame, launch, ready_s, sample_s=step, max_shot_s=_MAX_SHOT_S)
+                if window is not None:
+                    hook = CliffAction("hook", window.start, window.end, window.lamp.dist_px)
+                    options.append(CliffActionPlan((jump, hook)))
+            return self._select(frame, options, "approach", None)
+
+        if ts.grounded or ts.perception.player.on_ground or ts.perception.has_ground_under_player:
+            return None
+        land = self._landing(frame, 0.0, lambda t: route._fall(frame.y + 8.0, frame.vy + 70.0, t)[0])
+        if land is not None:
+            return CliffActionPlan((land,))
+        if math.isnan(ready_s) or ready_s > _HORIZON_S:
+            return None
+        first = math.ceil(max(0.0, ready_s - 1e-9) / step)
+        last = math.floor(_MAX_SHOT_S / step)
+        windows = route._windows(
+            frame, frame.y, frame.vy, 0.0, tuple(i * step for i in range(first, last + 1)),
+            first_only=self._lookup is None,
+        )
+        options = [
+            CliffActionPlan((CliffAction("hook", window.start, window.end, window.lamp.dist_px),))
+            for window in windows
+        ]
+        phase = "first_hook" if since_release_s is None else "relay"
+        return self._select(frame, options, phase, since_release_s)
+
+    def hold_plan(
+        self, frame: _RouteFrame, baseline_wait_s: float, jump_ready_s: float,
+    ) -> CliffActionPlan | None:
+        route, ts = self._route, frame.ts
+        cfg = route._cfg
+        shot = self._shot
+        if (shot is None or frame.wait_only or ts.grounded or ts.perception.player.on_ground
+                or ts.perception.has_ground_under_player):
+            return None
+        held_s = ts.t - shot.t
+        if not cfg.grapple_min_hold_s <= held_s < cfg.grapple_max_hold_s or frame.vy >= -100.0:
+            return None
+        unhooked_y, unhooked_vy = route._fall(shot.feet_y, shot.vy, held_s)
+        if frame.y > unhooked_y - 18.0 or frame.vy > unhooked_vy - 180.0:
+            return None
+        # A rising current pose by itself also occurs during a missed claw.
+        # Confirm coherent recent pull-up before planning a release.
+        if not route.observed_pull_up(shot.t):
+            return None
+
+        speed = frame.forecast.speed_px_s
+        attached_px = shot.target_px - 0.5 * (shot.scroll + speed) * held_s
+        if attached_px <= -100.0:
+            return None
+        step = max(frame.frame_s, _SAMPLE_S)
+        wait = min(max(0.0, baseline_wait_s), (attached_px + 100.0) / speed, 0.16)
+        delays = tuple(dict.fromkeys((0.0, min(step, wait), wait)))
+        lamps = tuple(lamp for lamp in frame.lamps if lamp.dist_px >= max(60.0, attached_px + 105.0))[:2]
+        relay_frame = replace(frame, lamps=lamps)
+        options = []
+        for delay in delays:
+            center_y = max(235.0, ts.perception.player.bbox.cy + max(-550.0, frame.vy) * delay)
+            release = CliffAction("release", delay, delay)
+            land = self._release_landing(frame, center_y, delay)
+            if land is not None:
+                return CliffActionPlan((release, land))
+            earliest = max(cfg.grapple_release_cooldown_s, jump_ready_s - delay, frame.frame_s)
+            relay = self._relay(relay_frame, center_y, delay, earliest, step)
+            if relay is not None:
+                options.append(CliffActionPlan((release, relay)))
+        return self._select(frame, options, "relay", None)
+
+    def _relay(
+        self, frame: _RouteFrame, center_y: float, delay: float, earliest: float, step: float,
+    ) -> CliffAction | None:
+        if not frame.lamps or earliest > _MAX_RELEASE_PROJECTION_S:
+            return None
+        first = math.ceil((earliest - 1e-9) / step)
+        last = math.floor(min(_MAX_RELEASE_PROJECTION_S, _MAX_SHOT_S - delay) / step)
+        # Allow different shot times in the two release models. Their
+        # shared lamp is advisory until the controller sees the real arc.
+        windows = []
+        for height_based in (False, True):
+            previous = None
+            for sample in range(first, last + 1):
+                elapsed = sample * step
+                shot_time = delay + elapsed
+                y, vy = _release_pose(center_y, elapsed, height_based)
+                contact = self._route._verified_contact(frame, y, vy, shot_time, speed=None)
+                if contact is not None and contact is previous:
+                    windows.append((contact, shot_time - step, shot_time))
+                    break
+                previous = contact
+            else:
+                return None
+        fixed, fitted = windows
+        if fixed[0] is not fitted[0]:
+            return None
+        return CliffAction("hook", min(fixed[1], fitted[1]), max(fixed[2], fitted[2]), fixed[0].dist_px)
+
+    def _release_landing(self, frame: _RouteFrame, center_y: float, delay: float) -> CliffAction | None:
+        # Require an early bank crossing within the calibrated release arc,
+        # then verify that both full projections reach the visible shore.
+        bank = frame.forecast.bank_px
+        if bank is None or (bank + _LANDING_CLEARANCE_PX) / self._route._slow_speed(
+            frame.forecast.speed_px_s,
+        ) > delay + _MAX_RELEASE_PROJECTION_S:
+            return None
+        landings = []
+        for height_based in (False, True):
+            for pad in (-6.0, 6.0):
+                land = self._landing(
+                    frame, delay, lambda t: _release_pose(center_y + pad, t, height_based)[0],
+                )
+                if land is None:
+                    return None
+                landings.append(land)
+        return replace(landings[0], earliest_s=min(land.earliest_s for land in landings),
+                       latest_s=max(land.latest_s for land in landings))
+
+    def _landing(
+        self, frame: _RouteFrame, delay: float, height: Callable[[float], float],
+    ) -> CliffAction | None:
+        bank = frame.forecast.bank_px
+        ts = frame.ts
+        if bank is None or not math.isfinite(bank) or bank <= 0.0:
+            return None
+        right_px = ts.obstacle_right_limit_x - self._route._ref_x
+        end_px = min(
+            (gap.x1 - self._route._ref_x for gap in ts.perception.cliffs
+             if bank < gap.x1 - self._route._ref_x < right_px),
+            default=right_px,
+        )
+        speed = frame.forecast.speed_px_s
+        slow, fast = self._route._slow_speed(speed), self._route._fast_speed(speed)
+        bank_s = (bank + _LANDING_CLEARANCE_PX) / slow - delay
+        end_s = min(_HORIZON_S, (end_px - _LANDING_CLEARANCE_PX) / fast) - delay
+        if not 0.0 < bank_s < end_s:
+            return None
+        if height(bank_s) > ts.floor_y - _LANDING_CLEARANCE_PX or height(end_s) < ts.floor_y:
+            return None
+        lo, hi = bank_s, end_s
+        for _ in range(10):
+            mid = (lo + hi) * 0.5
+            if height(mid) < ts.floor_y:
+                lo = mid
+            else:
+                hi = mid
+        return CliffAction("land", delay + lo, delay + hi, bank)
+
+    def _select(
+        self, frame: _RouteFrame, options: list[CliffActionPlan], phase: CliffActionPhase,
+        since_release_s: float | None,
+    ) -> CliffActionPlan | None:
+        if len(options) < 2 or self._lookup is None:
+            return options[0] if options else None
+        now = frame.ts.t
+        if self._lookup_phase != phase or self._lookup_at is None or not 0.0 <= now - self._lookup_at < 0.1:
+            self._lookup_phase, self._lookup_at = phase, now
+            try:
+                self._hint = self._lookup(frame.ts, phase, since_release_s)
+            except Exception:
+                self._hint = None
+        hint = self._hint
+        if isinstance(hint, CliffActionHint):
+            age = now - self._lookup_at
+            hint = replace(
+                hint, target_px=hint.target_px - frame.forecast.speed_px_s * age,
+                window_start_s=max(0.0, hint.window_start_s - age), window_end_s=hint.window_end_s - age,
+            )
+            for plan in options:
+                if hint.matches(plan.actions[-1]):
+                    return plan
+        return options[0]
