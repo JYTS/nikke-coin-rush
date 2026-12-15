@@ -102,6 +102,46 @@ def test_cliff_search_cli_pairs_reconstructed_endings_and_holds_out_matching_lib
         assert pair["first_action_mismatch_frame"] is None
 
 
+def test_launch_override_changes_physics_and_keeps_default_assumptions(capsys):
+    assert cli.main([
+        "cliff-search", "--case", "shared-4", "--train-seed", "1200", "--val-seed", "3401", "--launch", "905", "--json",
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    case = next(case for case in search.DEFAULT_CASES if case.name == "shared-4")
+    row, = report["cases"]
+    assert report["launch_override_px_s"] == row["swing_launch_px_s"] == 905
+    assert report["reconstructed_physics_assumptions"]["swing_launch_vy_px_s"] == -905
+    assert row["validation"][0]["baseline"]["caught_lamps"] != search.simulate(case, 3401).report()["caught_lamps"]
+    assert case.swing_launch_px_s == 520
+
+
+def test_batch_accepts_120_cases_and_retains_source_counts():
+    base = search.DEFAULT_CASES[0]
+    batch = tuple(
+        replace(base, name=f"fixture-{i}", source="reconstructed", run_id=f"run-fixture-{i % 77}")
+        for i in range(120)
+    )
+    report = search.compare(batch)
+    assert len(report["cases"]) == report["input"]["selected_cases"] == 120
+    assert report["input"]["excluded_cases"] == 0
+    assert len(report["input"]["selected_reconstructed_runs"]) == 77
+    assert report["input"]["distinct_selected_worlds"] == 1
+    assert report["train_candidates"][0]["paired_trials"] == report["validation"]["paired_trials"] == 240
+
+
+def test_large_prefix_group_comparison_covers_every_layout(monkeypatch):
+    monkeypatch.setattr(search, "_MAX_ALL_PAIRS_LAYOUTS", 2)
+    base = search.DEFAULT_CASES[0]
+    cases = tuple(replace(base, name=f"bank-{gap}", landing_gap_px=gap) for gap in (220, 285, 340))
+    report = search.compare(cases, (1200,), (3401,))
+    group, = report["prefix_groups"]
+    pairs = group["prefix_comparisons"]
+    assert group["prefix_comparison_method"] == "adjacent_input_sequences"
+    assert report["prefix_invariants_passed"]
+    assert {pair["left_case"] for pair in pairs} | {pair["right_case"] for pair in pairs} == {case.name for case in cases}
+    assert all(row["selected"]["space_up_frames"] for row in group["validation_results"])
+
+
 def test_edges_and_substep_results_move_with_timing():
     case = next(case for case in search.DEFAULT_CASES if case.name == "shared-4")
     baseline = search.simulate(case, 1200)
@@ -180,3 +220,5 @@ def test_no_silent_sampling_or_seed_overlap(monkeypatch):
         search.compare(tuple(replace(case, name=f"case-{i}") for i in range(search.MAX_SELECTED_CASES + 1)))
     with pytest.raises(ValueError, match="超出单场仿真范围"):
         search.compare((replace(case, fps=241),))
+    with pytest.raises(ValueError, match="仿真预算"):
+        search.compare(tuple(replace(case, name=f"slow-{i}", fps=240, landing_gap_px=6500) for i in range(48)))

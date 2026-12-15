@@ -1116,7 +1116,7 @@ def build_parser() -> argparse.ArgumentParser:
     se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
     se_p.add_argument("--scoring", action="store_true", help="加入道具和 Coin Rush，输出离线收益估算")
 
-    from coinrush.sim import lamp_hook_study, lamp_routes
+    from coinrush.sim import cliff_search, lamp_hook_study, lamp_routes
 
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument(
@@ -1143,6 +1143,9 @@ def build_parser() -> argparse.ArgumentParser:
     cs_p.add_argument("--lamp-count", type=int, choices=range(2, 9), action="append", help="按灯数筛选，可重复指定")
     cs_p.add_argument("--train-seed", type=int, action="append", help="训练种子，可重复指定")
     cs_p.add_argument("--val-seed", type=int, action="append", help="留出验证种子，可重复指定")
+    cs_p.add_argument(
+        "--launch", type=int, choices=cliff_search.LAUNCH_SPEEDS, help="统一替换仿真假定的自动脱爪上抛速度（px/s）",
+    )
     cs_p.add_argument("--lamp-library", type=Path, help="为动态策略对照加载指定的历史样本库")
     cs_p.add_argument("--json", action="store_true", help="输出逐场配对、接灯和前缀核验结果")
 
@@ -1177,6 +1180,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         try:
             return show(
                 args.cases_json, args.case, args.lamp_count, args.train_seed, args.val_seed, args.lamp_library, args.json,
+                launch_px_s=args.launch,
             )
         except (OSError, ValueError) as exc:
             parser.error(str(exc))

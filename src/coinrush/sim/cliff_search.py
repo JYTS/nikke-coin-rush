@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import random
 import re
+import sys
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
@@ -23,10 +25,14 @@ CLIFF_START_X = 700
 LAMP_HALF_WIDTH = 73
 ASSUMED_LAG_MS = 24
 ASSUMED_DETACH_DIST_PX = 105
+ASSUMED_LAUNCH_PX_S = round(-WorldConfig.swing_launch_vy_px_s)
+LAUNCH_SPEEDS = (520, 735, 810, 905)
 MAX_CASE_FILE_BYTES = 8 * 1024 * 1024
-MAX_SELECTED_CASES = 48
+MAX_SELECTED_CASES = 160
 MAX_SEEDS_PER_SPLIT = 8
-MAX_SEARCH_TRIALS = 5_000
+MAX_SEARCH_TRIALS = 10_000
+MAX_SIM_FRAMES = 6_000_000
+_MAX_ALL_PAIRS_LAYOUTS = 16
 MAX_EPISODE_S = 12.0
 DEFAULT_TRAIN_SEEDS = (1200, 1201)
 DEFAULT_VAL_SEEDS = (3401, 3402)
@@ -35,7 +41,7 @@ _NOISE = NoiseProfile(enabled=True)
 _FALLS = {"fell_in_cliff", "fell_in_cliff_after_grapple"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CliffCase:
     name: str
     first_lead_px: int
@@ -50,7 +56,7 @@ class CliffCase:
     source: str = "synthetic"
     lag_ms: int = ASSUMED_LAG_MS
     detach_dist_px: int = ASSUMED_DETACH_DIST_PX
-    swing_launch_px_s: int = 520
+    swing_launch_px_s: int = ASSUMED_LAUNCH_PX_S
     obstacles: tuple[SimObstacle, ...] = ()
 
     @property
@@ -68,8 +74,8 @@ class CliffCase:
         )
 
     @property
-    def source_key(self) -> tuple[str, str]:
-        return self.source, self.run_id if self.source == "reconstructed" else self.name
+    def source_key(self) -> tuple[str, str | tuple]:
+        return self.source, self.run_id if self.source == "reconstructed" else self.world_key
 
 
 _FASTER = CliffCase("shared-6", 89, (0, 443, 886, 1329, 1772, 2215), 38, 823, 220, lag_ms=27)
@@ -105,7 +111,7 @@ _RELEASE = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Timing:
     jump: str
     hook: str
@@ -206,14 +212,14 @@ def load_cases(path: Path) -> tuple[CliffCase, ...]:
     return tuple(cases)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Tick:
     frame: int
     t_s: float
     x_px: float
 
 
-@dataclass
+@dataclass(slots=True)
 class Hook:
     pressed: Tick
     resolution: str = "pending"
@@ -221,14 +227,14 @@ class Hook:
     lamp_id: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Release:
     tick: Tick
     kind: str
     lamp_id: int | None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SpaceEdge:
     tick: Tick
     down: bool
@@ -237,7 +243,7 @@ class SpaceEdge:
     visible_lamp_distances_px: tuple[float, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Episode:
     outcome: str
     progress_from_bank_px: float
@@ -268,9 +274,11 @@ class Episode:
     def bank_shortfall_px(self) -> float:
         return max(0.0, -self.progress_from_bank_px)
 
-    def report(self) -> dict:
+    def report(self, *, include_edges: bool = True) -> dict:
         lamps = [hook.lamp_id for hook in self.attempts if hook.lamp_id is not None]
         result = asdict(self)
+        if not include_edges:
+            del result["space_edges"]
         result.update(
             landed=self.landed,
             uninjured_landed=self.uninjured,
@@ -279,6 +287,7 @@ class Episode:
             grapple_hits=self.grapple_hits,
             caught_lamps=lamps,
             other_uncaught_attempts=self.other_uncaught,
+            space_up_frames=[edge.tick.frame for edge in self.space_edges if not edge.down],
         )
         return result
 
@@ -422,7 +431,10 @@ def _select_cases(
     return selected
 
 
-def _validate_batch(cases: Sequence[CliffCase], train: Sequence[int], validation: Sequence[int]) -> None:
+def _validate_batch(
+    cases: Sequence[CliffCase], train: Sequence[int], validation: Sequence[int],
+    groups: Sequence[tuple[tuple[int, ...], tuple[CliffCase, ...]]],
+) -> int:
     for label, seeds in (("训练", train), ("验证", validation)):
         if not 1 <= len(seeds) <= MAX_SEEDS_PER_SPLIT or len(seeds) != len(set(seeds)):
             raise ValueError(f"{label}种子需互不重复，每组 1 至 {MAX_SEEDS_PER_SPLIT} 个")
@@ -439,6 +451,19 @@ def _validate_batch(cases: Sequence[CliffCase], train: Sequence[int], validation
     trial_count = len(cases) * len(train) * len(_TIMINGS)
     if trial_count > MAX_SEARCH_TRIALS:
         raise ValueError(f"预计 {trial_count} 次训练仿真，上限为 {MAX_SEARCH_TRIALS}，请筛选场景或减少训练种子")
+
+    # Budget at the fastest permitted frame sampling, even if all cases reach
+    # their time limit. Include four global validation comparisons per seed and
+    # the per-group candidate plus the two prefix trace replays.
+    per_case = {
+        case: 1 + math.ceil(_episode_duration(case) * case.fps / (1 - _NOISE.frame_dt_jitter_frac))
+        for case in cases
+    }
+    frames = sum(per_case.values()) * (len(train) * len(_TIMINGS) + len(validation) * 4)
+    frames += 3 * len(validation) * sum(sum(per_case[case] for case in members) for _, members in groups)
+    if frames > MAX_SIM_FRAMES:
+        raise ValueError(f"仿真预算约 {frames} 帧，上限为 {MAX_SIM_FRAMES}，请筛选场景或减少种子")
+    return frames
 
 
 def _seed_rows(cases: Sequence[CliffCase], seeds: Sequence[int]) -> list[tuple[CliffCase, int]]:
@@ -522,6 +547,40 @@ def _prefix_comparison(left: Sequence[Frame], right: Sequence[Frame]) -> dict:
     }
 
 
+def _prefix_input_order(traces: dict[CliffCase, list[Frame]]) -> list[CliffCase]:
+    # Each distinct input gets an arbitrary ordering token by exact equality.
+    # All traces sharing any given input prefix are contiguous after sorting,
+    # so adjacent comparisons detect every possible action disagreement.
+    input_ids: dict[TrackedState, int] = {}
+    keys = {
+        case: tuple(input_ids.setdefault(state, len(input_ids)) for state, _ in frames)
+        for case, frames in traces.items()
+    }
+    return sorted(traces, key=keys.__getitem__)
+
+
+def _replay_frames(case: CliffCase, seed: int, timing: Timing) -> list[Frame]:
+    frames: list[Frame] = []
+    simulate(case, seed, timing, frames=frames)
+    return frames
+
+
+def _compare_prefix_group(cases: Sequence[CliffCase], seeds: Sequence[int], selected: Timing) -> tuple[str, list[dict]]:
+    all_pairs = len(cases) <= _MAX_ALL_PAIRS_LAYOUTS
+    comparisons = []
+    for seed, timing in itertools.product(seeds, tuple(dict.fromkeys((_BASELINE, selected)))):
+        # Keep full tracked inputs for just one group/seed/candidate at a time.
+        frames = {case: _replay_frames(case, seed, timing) for case in cases}
+        pairs = itertools.combinations(cases, 2) if all_pairs else itertools.pairwise(_prefix_input_order(frames))
+        for left, right in pairs:
+            comparisons.append({
+                "left_case": left.name, "right_case": right.name, "seed": seed, "candidate": timing.name,
+                **_prefix_comparison(frames[left], frames[right]),
+            })
+        frames.clear()
+    return ("all_pairs" if all_pairs else "adjacent_input_sequences"), comparisons
+
+
 class _Search:
     def __init__(
         self, train: Sequence[int], validation: Sequence[int], library: tuple[LampSample, ...] | None,
@@ -530,7 +589,6 @@ class _Search:
         self.validation = validation
         self.library = library
         self._episodes: dict[tuple, Episode] = {}
-        self._frames: dict[tuple, list[Frame]] = {}
 
     def episode(self, case: CliffCase, seed: int, timing: Timing, *, reference: bool = False) -> Episode:
         key = case.world_key, seed, timing, reference
@@ -538,21 +596,13 @@ class _Search:
             self._episodes[key] = simulate(case, seed, timing, library=self.library if reference else None)
         return self._episodes[key]
 
-    def frames(self, case: CliffCase, seed: int, timing: Timing) -> list[Frame]:
-        key = case.world_key, seed, timing
-        if key not in self._frames:
-            frames: list[Frame] = []
-            simulate(case, seed, timing, frames=frames)
-            self._frames[key] = frames
-        return self._frames[key]
-
     def pairs(self, rows: Sequence[tuple[CliffCase, int]], timing: Timing) -> list[tuple[Episode, Episode]]:
         return [(self.episode(case, seed, _BASELINE), self.episode(case, seed, timing)) for case, seed in rows]
 
     def rank(self, cases: Sequence[CliffCase]) -> list[Timing]:
         # One historical run has one vote per seed. Repeated identical worlds
         # from that run get no extra weight, and variant endings share its vote.
-        sources: dict[tuple[str, str], dict[tuple, CliffCase]] = defaultdict(dict)
+        sources: dict[tuple[str, str | tuple], dict[tuple, CliffCase]] = defaultdict(dict)
         for case in cases:
             sources[case.source_key][case.world_key] = case
 
@@ -571,12 +621,14 @@ class _Search:
 
     def result_row(
         self, case: CliffCase, seed: int, selected: Timing, changed: Timing, *,
-        include_reference: bool = False,
+        include_reference: bool = False, include_edges: bool = True,
     ) -> dict:
         base = self.episode(case, seed, _BASELINE)
         result = self.episode(case, seed, selected)
         row = {
-            "case": case.name, "seed": seed, "baseline": base.report(), "selected": result.report(),
+            "case": case.name, "seed": seed,
+            "baseline": base.report(include_edges=include_edges),
+            "selected": result.report(include_edges=include_edges),
             "delta": _difference(base, result),
         }
         if changed not in (selected, _BASELINE):
@@ -619,16 +671,7 @@ class _Search:
         selected = ranked[0]
         val_pairs = self.pairs(validation, selected)
         distinct_worlds = {case.world_key: case for case in cases}
-        comparisons = [
-            {
-                "left_case": left.name, "right_case": right.name, "seed": seed, "candidate": timing.name,
-                **_prefix_comparison(self.frames(left, seed, timing), self.frames(right, seed, timing)),
-            }
-            for (left, right), seed, timing in itertools.product(
-                itertools.combinations(distinct_worlds.values(), 2), self.validation,
-                tuple(dict.fromkeys((_BASELINE, selected))),
-            )
-        ]
+        pair_method, comparisons = _compare_prefix_group(tuple(distinct_worlds.values()), self.validation, selected)
         return {
             "shared_offsets_px": offsets,
             "cases": [case.name for case in cases],
@@ -640,9 +683,10 @@ class _Search:
             "train": _paired_summary(self.pairs(train, selected)),
             "validation": _paired_summary(val_pairs),
             "validation_results": [
-                self.result_row(case, seed, selected, selected)
+                self.result_row(case, seed, selected, selected, include_edges=False)
                 for case, seed in validation
             ],
+            "prefix_comparison_method": pair_method,
             "prefix_comparisons": comparisons,
         }
 
@@ -651,10 +695,16 @@ def compare(
     cases: Sequence[CliffCase], train_seeds: Sequence[int] = DEFAULT_TRAIN_SEEDS,
     val_seeds: Sequence[int] = DEFAULT_VAL_SEEDS, *, names: Sequence[str] | None = None,
     lamp_counts: Sequence[int] | None = None, library: tuple[LampSample, ...] | None = None,
+    launch_px_s: int | None = None,
 ) -> dict:
     """Select fixed timing on training seeds, then measure on disjoint seeds."""
     selected_cases = _select_cases(cases, names, lamp_counts)
-    _validate_batch(selected_cases, train_seeds, val_seeds)
+    if launch_px_s is not None:
+        if type(launch_px_s) is not int or launch_px_s not in LAUNCH_SPEEDS:
+            raise ValueError(f"上抛速度必须为 {LAUNCH_SPEEDS} 中的一档")
+        selected_cases = tuple(replace(case, swing_launch_px_s=launch_px_s) for case in selected_cases)
+    prefix_groups = _prefixes(selected_cases)
+    estimated_frames = _validate_batch(selected_cases, train_seeds, val_seeds, prefix_groups)
     input_run_ids = {case.run_id for case in cases if case.source == "reconstructed"}
     active_library = None if library is None else tuple(sample for sample in library if sample.run_id not in input_run_ids)
     search = _Search(train_seeds, val_seeds, active_library)
@@ -663,7 +713,7 @@ def compare(
     best_changed = next(timing for timing in ranked if timing != _BASELINE)
     train = _seed_rows(selected_cases, train_seeds)
     validation = _seed_rows(selected_cases, val_seeds)
-    groups = [search.group_report(offsets, group) for offsets, group in _prefixes(selected_cases)]
+    groups = [search.group_report(offsets, group) for offsets, group in prefix_groups]
     report = {
         "schema_version": 1,
         "experiment": "cliff-search",
@@ -672,9 +722,10 @@ def compare(
         "lamp_width_px": 2 * LAMP_HALF_WIDTH,
         "noise": asdict(_NOISE),
         "tracker_initial_vx_px_s": BotConfig().default_vx_px_s,
+        "launch_override_px_s": launch_px_s,
         "reconstructed_physics_assumptions": {
             "lag_ms": ASSUMED_LAG_MS, "detach_dist_px": ASSUMED_DETACH_DIST_PX,
-            "swing_launch_vy_px_s": WorldConfig.swing_launch_vy_px_s,
+            "swing_launch_vy_px_s": -(launch_px_s or ASSUMED_LAUNCH_PX_S),
         },
         "train_seeds": list(train_seeds),
         "val_seeds": list(val_seeds),
@@ -682,6 +733,7 @@ def compare(
             "cases": len(cases),
             "selected_cases": len(selected_cases),
             "excluded_cases": len(cases) - len(selected_cases),
+            "estimated_frame_budget": estimated_frames,
             "case_filter": list(names or ()),
             "lamp_count_filter": list(lamp_counts or ()),
             "selected_reconstructed_runs": sorted(
@@ -736,7 +788,7 @@ def _print_report(report: dict) -> None:
 def show(
     cases_json: Path | None, names: Sequence[str] | None, lamp_counts: Sequence[int] | None,
     train_seeds: Sequence[int] | None, val_seeds: Sequence[int] | None, lamp_library: Path | None,
-    as_json: bool,
+    as_json: bool, *, launch_px_s: int | None = None,
 ) -> int:
     cases = DEFAULT_CASES if cases_json is None else load_cases(cases_json)
     library = None
@@ -747,9 +799,11 @@ def show(
     report = compare(
         cases, DEFAULT_TRAIN_SEEDS if train_seeds is None else train_seeds,
         DEFAULT_VAL_SEEDS if val_seeds is None else val_seeds, names=names, lamp_counts=lamp_counts, library=library,
+        launch_px_s=launch_px_s,
     )
     if as_json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        json.dump(report, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+        print()
     else:
         _print_report(report)
     return 0 if report["prefix_invariants_passed"] else 1
