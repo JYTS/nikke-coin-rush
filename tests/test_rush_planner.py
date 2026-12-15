@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import random
+from dataclasses import replace
+
+import pytest
+
+from coinrush.bot.config import BotConfig
+from coinrush.bot.policy import BotPolicy
+from coinrush.bot.tracker import TrackedState
+from coinrush.vision.types import BBox, GameState
+from tests.test_rush_phase import _coin, _lamp, _tracked, _word
+
+_PLAYER_X = 445
+_SPEED = 970.0
+
+
+def _policy(active: bool | None = None, *, experimental: bool = False) -> BotPolicy:
+    policy = BotPolicy(
+        BotConfig(enable_human_jitter=False),
+        experimental_rush_routing=experimental,
+    )
+    if active is not None:
+        policy.enable_rush_planning(active=active)
+    return policy
+
+
+def _airborne(ts: TrackedState) -> TrackedState:
+    p = ts.perception
+    player = replace(p.player, bbox=BBox(425, 360, 465, 420), feet_y=420.0, on_ground=False)
+    return replace(ts, perception=replace(p, player=player), grounded=False, eff_feet_y=420.0)
+
+
+@pytest.mark.parametrize("fps", [24, 40, 60])
+def test_fixed_word_delays_first_coin_jump_until_launch_window(fps: int) -> None:
+    baseline, active = _policy(), _policy(True)
+    baseline_ttc = active_ttc = None
+    for frame in range(fps):
+        t = frame / fps
+        x = _PLAYER_X + 756 - _SPEED * t
+        ts = _tracked(t, _word(x))
+        base = baseline.step(ts)
+        decision = active.step(ts)
+        plan = active.last_rush_plan
+        if frame == 0:
+            assert base.reason == "jump_rush_coins"
+            assert not decision.desired_space_down
+            assert plan is not None and plan.reason == "phase_calibrating" and plan.applied
+        if baseline_ttc is None and base.desired_space_down:
+            baseline_ttc = (x - _PLAYER_X) / _SPEED
+        if decision.desired_space_down:
+            active_ttc = (x - _PLAYER_X) / _SPEED
+            assert plan is not None and plan.action == "jump" and plan.support >= 3
+            assert plan.speed_px_s == pytest.approx(_SPEED, abs=25)
+            break
+    assert baseline_ttc == pytest.approx(0.779, abs=0.001)
+    assert active_ttc is not None and 0.45 <= active_ttc <= 0.56
+
+
+@pytest.mark.parametrize("experimental", [False, True])
+def test_observation_leaves_actions_reasons_and_random_stream_equal(experimental: bool) -> None:
+    rng_base, rng_shadow = random.Random(12), random.Random(12)
+    baseline = BotPolicy(rng=rng_base, experimental_rush_routing=experimental)
+    shadow = BotPolicy(rng=rng_shadow, experimental_rush_routing=experimental)
+    shadow.enable_rush_planning()
+    observations = 0
+    for frame in range(72):
+        t = frame / 60
+        x = 1201 - _SPEED * t
+        ts = _tracked(
+            t, _word(x), (_lamp(x),),
+            is_rush=frame < 65, ending=frame in (63, 64), transition=frame == 66,
+        )
+        if 14 <= frame < 35:
+            ts = _airborne(ts)
+        assert shadow.step(ts) == baseline.step(ts)
+        assert rng_shadow.getstate() == rng_base.getstate()
+        assert baseline.last_rush_plan is None
+        plan = shadow.last_rush_plan
+        if plan is not None:
+            assert not plan.applied
+            observations += 1
+    assert observations > 0
+    assert shadow.last_rush_plan is None
+
+
+def test_prejump_can_start_without_a_visible_lamp_and_repeat_after_landing() -> None:
+    active = _policy(True)
+    jump_times = []
+    last_jump = -1.0
+    for frame in range(54):
+        t = frame / 40
+        x = 1100 - _SPEED * t
+        lead = (x - _PLAYER_X) % 772 / _SPEED
+        ts = _tracked(t, _word(x, letters="S"))
+        if 0 < t - last_jump < 0.57:
+            ts = _airborne(ts)
+        decision = active.step(ts)
+        if decision.state == "JUMP_TAP" and decision.reason != "tap_hold":
+            plan = active.last_rush_plan
+            assert not ts.valid_chandeliers
+            assert plan is not None and plan.action == "jump" and plan.applied
+            assert decision.reason == "jump_rush_chandelier"
+            assert 0.45 <= lead <= 0.56
+            jump_times.append(t)
+            last_jump = t
+        assert decision.state != "GRAPPLING"
+    assert len(jump_times) == 2
+    assert jump_times[1] - jump_times[0] == pytest.approx(772 / _SPEED, abs=1 / 40)
+
+
+def test_entry_calibration_expires_and_unpatterned_coins_use_baseline() -> None:
+    active = _policy(True)
+    x = 1201.0
+    for t in (0.0, 0.034, 0.066):
+        # A static glyph never supplies enough coherent motion to lock.
+        assert not active.step(_tracked(t, _word(x))).desired_space_down
+        plan = active.last_rush_plan
+        assert plan is not None and plan.reason == "phase_calibrating"
+    assert active.step(_tracked(0.084, _word(x))).reason == "jump_rush_coins"
+    assert active.last_rush_plan is None
+
+    active.reset()
+    assert active.step(_tracked(7.0, (_coin(550, 399),))).reason == "jump_rush_coins"
+    assert active.last_rush_plan is None
+
+
+def test_entry_calibration_handles_first_h_beyond_one_period() -> None:
+    active, baseline = _policy(True), _policy()
+    for frame in range(40):
+        t = frame / 40
+        x = 1258 - _SPEED * t
+        ts = _tracked(t, _word(x))
+        decision = active.step(ts)
+        plan = active.last_rush_plan
+        if frame == 0:
+            assert baseline.step(ts).reason == "jump_rush_coins"
+            assert plan is not None and plan.reason == "phase_calibrating"
+            assert plan.target_px > 773
+        if decision.desired_space_down:
+            assert 0.45 <= (x - _PLAYER_X) / _SPEED <= 0.56
+            break
+    else:
+        pytest.fail("no launch aligned to the first H")
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_phase_only_filters_an_existing_airborne_shot(monkeypatch, active: bool) -> None:
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
+    policy = _policy(active)
+    for t in (0.0, 0.025):
+        assert not policy.step(_airborne(_tracked(t, _word(740 - _SPEED * t)))).desired_space_down
+
+    x = 740 - _SPEED * 0.05
+    shot = _airborne(_tracked(0.05, _word(x), (_lamp(x + 25),)))
+    decision = policy.step(shot)
+    plan = policy.last_rush_plan
+    assert plan is not None and plan.reason == "phase_lamp_unverified"
+    assert plan.action == "wait" and plan.applied is active
+    assert decision.desired_space_down is not active
+    if not active:
+        assert decision.reason == "grapple_chandelier"
+        return
+
+    # A matching, current lamp still needs to pass the existing ray check.
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: False)
+    x = 740 - _SPEED * 0.075
+    lamps = (_lamp(x + 25), _lamp(x))
+    assert not policy.step(_airborne(_tracked(0.075, _word(x), lamps))).desired_space_down
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
+    x = 740 - _SPEED * 0.10
+    assert policy.step(_airborne(_tracked(0.10, _word(x), (_lamp(x + 25), _lamp(x))))).reason == "grapple_chandelier"
+    assert policy.last_rush_plan is None
+    assert policy.step(_airborne(_tracked(0.90, ending=True))).reason == "grapple_release"
+
+
+@pytest.mark.parametrize("interrupt", ["gap", "lost_coins", "end", "transition", "pause", "exit"])
+def test_unstable_phase_and_stage_boundaries_fall_back(interrupt: str) -> None:
+    active, baseline = _policy(True), _policy()
+    for t in (0.0, 0.025, 0.05):
+        ts = _tracked(t, _word(1060 - _SPEED * t, letters="S"))
+        assert active.step(ts) == baseline.step(ts)
+    assert active.last_rush_plan is not None
+
+    now = 0.25 if interrupt == "gap" else 0.139
+    ts = _tracked(
+        now, (_coin(550, 399),), ending=interrupt == "end",
+        transition=interrupt == "transition", is_rush=interrupt != "exit",
+        state=GameState.PAUSED if interrupt == "pause" else GameState.PLAYING,
+    )
+    assert active.step(ts) == baseline.step(ts)
+    assert active.last_rush_plan is None
+
+
+def test_active_planner_preserves_entry_release_and_tap_release(monkeypatch) -> None:
+    active = _policy(True)
+    assert active.step(_tracked(0.0, is_rush=False)).reason == "hold_none"
+    assert active.step(_tracked(0.025, _word(1010))).reason == "rush_boundary_wait"
+    assert active.last_rush_plan is None
+    for t in (0.05, 0.075):
+        assert not active.step(_tracked(t, _word(1040 - _SPEED * t, letters="S"))).desired_space_down
+    assert active.step(_tracked(0.10, _word(1040 - _SPEED * 0.10, letters="S"))).reason == "jump_rush_chandelier"
+    assert active.step(_airborne(_tracked(0.15, ending=True))).reason == "tap_hold"
+    assert active.last_rush_plan is None
+
+    def broken_observer(*args, **kwargs):
+        raise RuntimeError("simulated observation failure")
+
+    monkeypatch.setattr("coinrush.bot.rush_planner.RushPlanner.observe", broken_observer)
+    assert active.step(_airborne(_tracked(0.20, ending=True))).reason == "tap_release"
+    assert active.last_rush_plan is None
