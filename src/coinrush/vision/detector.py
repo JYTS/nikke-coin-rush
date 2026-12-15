@@ -229,6 +229,7 @@ class VisionDetector:
                 infer_ms=(time.perf_counter() - t0) * 1000.0,
                 is_rush=is_rush,
                 is_transition=True,
+                is_rush_transition=True,
             )
 
         state = GameState.PLAYING if is_rush else (GameState.GAME_OVER_PENDING if hp_ratio <= 0.01 else GameState.PLAYING)

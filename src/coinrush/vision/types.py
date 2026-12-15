@@ -93,3 +93,4 @@ class FramePerception:
     is_rush: bool = False
     is_transition: bool = False
     rush_ending: bool = False  # Recognized timer is nearly empty.
+    is_rush_transition: bool = False  # Golden flash detected after confirming the game HUD.

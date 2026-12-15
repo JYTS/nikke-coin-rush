@@ -12,6 +12,7 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState
 from coinrush.cli import main
 from coinrush.sim import lamp_routes as lab
+from coinrush.sim.lamp_hook_study import HOOK_CASES
 from coinrush.sim.physics import SimChandelier, SimWorld, SwingReleaseCurve, WorldConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
@@ -61,6 +62,28 @@ def test_standard_simulation_applies_rolling_only_on_a_safe_shore(launch_speed: 
     assert rolling.grapple_frames == ordinary.grapple_frames
     applied = [plan for plan in trace.cliff_plans.values() if plan["reason"] == "rolling_shore_release"]
     assert len(applied) == 1 and applied[0]["applied"] and applied[0]["decision_reason"] == "grapple_release"
+
+
+def test_rolling_terminal_last_chance_catches_the_visible_last_lamp() -> None:
+    case = next(case for case in HOOK_CASES if case.name == "unknown-3")
+    curve = SwingReleaseCurve(gravity_px_s2=3500.0, apex_feet_y_px=262.5)
+    ordinary_trace, rolling_trace = lab._HookTrace(frames=[]), lab._HookTrace(frames=[])
+    ordinary = lab._simulate(case, None, 19, "active", curve, trace=ordinary_trace)
+    rolling = lab._simulate(case, None, 19, "rolling", curve, trace=rolling_trace)
+
+    assert ordinary.outcome == "fell_in_cliff_after_grapple"
+    assert rolling.outcome == "landed"
+    assert rolling.damage_hits == rolling.grapple_whiffs == 0
+    assert rolling.caught_lamps == (*ordinary.caught_lamps, len(case.offsets_px))
+    assert rolling.grapple_frames[:-1] == ordinary.grapple_frames
+    frame = rolling.grapple_frames[-1]
+    assert rolling_trace.frames[:frame] == ordinary_trace.frames[:frame]
+    assert rolling_trace.frame_randomness[:frame] == ordinary_trace.frame_randomness[:frame]
+    assert rolling_trace.frame_randomness[frame][:3] == ordinary_trace.frame_randomness[frame][:3]
+    proposal = rolling_trace.cliff_plans[frame]
+    assert proposal["reason"] == "rolling_terminal_last_chance"
+    assert proposal["applied"]
+    assert proposal["target_px"] in {lamp.dist_px for lamp in rolling_trace.frames[frame][0].perception.chandeliers}
 
 
 def test_ground_contact_is_required_even_beyond_far_edge(monkeypatch) -> None:

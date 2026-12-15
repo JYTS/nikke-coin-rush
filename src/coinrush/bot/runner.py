@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime
 from functools import partial
@@ -30,12 +31,16 @@ from coinrush.bot.flight_log import (
     RecordedEvent,
     TraceEntry,
     classify_death,
+    is_trusted_settlement,
     save_run_artifacts,
     save_run_observation,
+    save_settlement_image,
 )
+from coinrush.bot.guarded_run import GuardedSingleRun, GuardedWork, GuardedWorkStopped
+from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence, is_low_cliff_player
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.rolling_lamps import configure_lamp_policy, load_rolling_history
+from coinrush.bot.rolling_lamps import HistoricalHooks, configure_lamp_policy, load_rolling_history
 from coinrush.bot.run_stats import (
     CliffPlanObservation,
     LampPlanningStats,
@@ -59,12 +64,14 @@ from coinrush.vision.settlement import (
     SettlementResult,
     WinRtOcrBackend,
     is_settlement_ready,
+    is_restart_button_at,
     read_settlement,
 )
-from coinrush.vision.types import GameState
+from coinrush.vision.types import FramePerception, GameState
 from coinrush.window import Rect, WindowInfo
 
 logger = logging.getLogger(__name__)
+_RESTART_X, _RESTART_Y = 715, 633
 
 
 class PlayfieldCaptureSource(Protocol):
@@ -102,6 +109,8 @@ class BotRunner:
         ocr_backend: OcrBackend | None = None,
         *,
         auto_start_target: WindowInfo | None = None,
+        guarded_run: GuardedSingleRun | None = None,
+        guarded_focus_ok: Callable[[], bool] | None = None,
         session_target: WindowInfo | None = None,
         manual_limit: int | None = None,
         report: Callable[[str], None] | None = None,
@@ -119,6 +128,10 @@ class BotRunner:
         self._debug_window = debug_window
         self._ocr_backend: OcrBackend = ocr_backend if ocr_backend is not None else WinRtOcrBackend()
         self._auto_start_target = auto_start_target
+        self._guarded_run = guarded_run
+        self._guarded_focus_ok = guarded_focus_ok
+        if (guarded_run is None) != (guarded_focus_ok is None):
+            raise ValueError("单局保护须同时提供运行状态和独立前台检查")
         self._session_target = session_target or auto_start_target
         self._manual_limit = manual_limit
         self._report = report if report is not None else print
@@ -135,19 +148,79 @@ class BotRunner:
 
     def _click_restart(self, window: WindowInfo, rng: random.Random) -> bool:
         rect = window.client_rect_screen
-        jitter = self._bot_cfg.enable_human_jitter
+        jitter = self._guarded_run is None and self._bot_cfg.enable_human_jitter
         dx = rng.uniform(-18.0, 18.0) if jitter else 0.0
         dy = rng.uniform(-6.0, 6.0) if jitter else 0.0
         cx, cy = norm_to_client(
-            715.0 + dx,
-            633.0 + dy,
+            _RESTART_X + dx,
+            _RESTART_Y + dy,
             rect.width,
             rect.height,
             self._cfg.capture.out_w,
             self._cfg.capture.out_h,
         )
-        return self._ctrl.click_screen(
-            rect.left + int(round(cx)), rect.top + int(round(cy)), hold_s=0.055,
+        x, y = rect.left + int(round(cx)), rect.top + int(round(cy))
+        return self._ctrl.click_screen(x, y, hold_s=0.055)
+
+    def _grab_frame(self, rect: Rect, work: GuardedWork | None) -> np.ndarray | None:
+        vcfg = self._cfg.vision
+        args = (rect, vcfg.playfield_x1, vcfg.playfield_x2, self._cfg.capture.out_w, self._cfg.capture.out_h)
+        if work is None:
+            return self._capture.grab_playfield_canvas(*args)
+        return work.call(partial(self._capture.grab_playfield_canvas, *args), "游戏画面采集")
+
+    def _analyze_guarded_frame(
+        self, canvas: np.ndarray, work: GuardedWork, guarded: GuardedSingleRun, t: float,
+        *, click: bool = False,
+    ) -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
+        previous = guarded.recent_visible_play(t)
+        earlier = guarded.earlier_visible_play(t)
+        prior_grapple = guarded.recent_grapple_contact(t)
+        check_grapple = guarded.recent_grapple_input(t)
+        playing, has_fallen = guarded.playing, guarded.has_fallen
+        can_verify_exit, in_transition = guarded.can_verify_rush_exit(t), guarded.in_rush_transition
+
+        def analyze() -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
+            perc = self._detector.analyze(canvas)
+            ready = (
+                perc.state == GameState.SETTLEMENT and not perc.is_transition
+                and is_settlement_ready(canvas, self._cfg.vision)
+            )
+            if ready and click:
+                ready = is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
+            evidence = None
+            cfg = self._cfg.vision
+            check_exit = can_verify_exit and not perc.is_rush and (perc.is_rush_transition or in_transition)
+            check_player = not perc.is_transition and (
+                not perc.player.detected or has_fallen or is_low_cliff_player(perc, cfg)
+                or (check_grapple and not perc.is_rush)
+            )
+            if playing and perc.state == GameState.PLAYING and (
+                check_exit or check_player or guarded.needs_rush_confirmation(perc)
+            ):
+                evidence = guarded_scene_evidence(
+                    canvas, perc, previous, cfg, check_rush_exit=check_exit, check_grapple=check_grapple,
+                    prior_grapple=prior_grapple, earlier=earlier,
+                )
+            return perc, ready, evidence
+
+        return work.call(analyze, "游戏画面识别")
+
+    def _confirm_guarded_click(
+        self, window: WindowInfo, guarded: GuardedSingleRun, work: GuardedWork | None,
+    ) -> bool:
+        if work is None:
+            guarded.abort("缺少单局识别监护")
+            return False
+        canvas = self._grab_frame(window.client_rect_screen, work)
+        t = time.perf_counter()
+        if canvas is None:
+            guarded.abort("点击前无法重新捕获结算画面")
+            return False
+        _, ready, _ = self._analyze_guarded_frame(canvas, work, guarded, t, click=True)
+        return (
+            guarded.window(time.perf_counter(), window.client_rect_screen) is not None
+            and guarded.authorize_click(t, ready)
         )
 
     def run(self) -> int:
@@ -156,9 +229,11 @@ class BotRunner:
         vcfg = self._cfg.vision
         period = 1.0 / bcfg.target_fps
         win_name = "coinrush bot debug"
-        save_enabled = bcfg.save_run_logs or bcfg.save_death_clip
+        guarded = self._guarded_run
+        configured_save = bcfg.save_run_logs or bcfg.save_death_clip
+        save_enabled = configured_save or guarded is not None
         out_root = Path(self._cfg.recording.dir)
-        save_lamps = save_enabled and bcfg.save_lamp_evidence
+        save_lamps = configured_save and bcfg.save_lamp_evidence
         planning_mode = lamp_planning_mode(bcfg.lamp_planning)
         strategy = lamp_strategy(bcfg.lamp_strategy)
         self._report(f"[接灯] {LAMP_PLANNING_LABELS[planning_mode]}")
@@ -231,7 +306,7 @@ class BotRunner:
 
         toggle_key = self._cfg.hotkeys.toggle.upper()
         stop_key = self._cfg.hotkeys.stop.upper()
-        batch = (
+        batch = guarded or (
             AutoStartBatch(bcfg.max_runs, time.perf_counter())
             if self._auto_start_target is not None
             else None
@@ -266,6 +341,8 @@ class BotRunner:
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
         history_countdown: tuple[float, str] | None = None
+        settlement_save_failed = False
+        guarded_score_trusted = False
 
         def _disable_planning(reason: str) -> None:
             nonlocal planning_status, planning_failure
@@ -420,17 +497,32 @@ class BotRunner:
             pickups: PickupStats | None,
             reserved: bool,
         ) -> None:
+            nonlocal settlement_save_failed, guarded_score_trusted
             try:
+                settlement_dir = None
+                if guarded is not None:
+                    if s_canvas is None:
+                        raise ValueError("缺少结算画面")
+                    settlement_dir = save_settlement_image(out_root, s_canvas)
                 if pickups is not None:
                     try:
                         stats["pickup_evidence"] = _pickup_summary(pickups, reserved)
                     except Exception:
                         logger.exception("后台汇总道具观察失败")
-                settlement = (
-                    read_settlement(s_canvas, backend=self._ocr_backend)
-                    if s_canvas is not None
-                    else SettlementResult(None, None, None, ())
-                )
+                try:
+                    settlement = (
+                        read_settlement(s_canvas, backend=self._ocr_backend)
+                        if s_canvas is not None
+                        else SettlementResult(None, None, None, ())
+                    )
+                except Exception:
+                    if guarded is None:
+                        raise
+                    logger.exception("单局结算 OCR 失败，继续保存原画面")
+                    settlement = SettlementResult(None, None, None, confidence="missing", review_reasons=("ocr_error",))
+                if guarded is not None:
+                    guarded_score_trusted = is_trusted_settlement(stats, settlement)
+                    stats["guarded_score_status"] = "trusted" if guarded_score_trusted else "review"
                 death_cause = classify_death(
                     [entry for entry in entries if not entry.perception.is_transition],
                     ref_player_x=vcfg.ref_player_x,
@@ -448,20 +540,27 @@ class BotRunner:
                         save_clip=bcfg.save_death_clip,
                         save_csv=bcfg.save_run_logs,
                         events=events,
+                        **({"settlement_dir": settlement_dir} if guarded is not None else {}),
                     )
 
                 dist_s = f"{settlement.distance_m}m" if settlement.distance_m is not None else "?"
                 coin_s = str(settlement.coin_point) if settlement.coin_point is not None else "?"
                 score_s = str(settlement.total_score) if settlement.total_score is not None else "?"
                 dir_s = f" | 复盘={run_dir}" if run_dir is not None else ""
+                score_status = ""
+                if guarded is not None:
+                    score_status = " | 结算证据已保存，成绩可信" if guarded_score_trusted else " | 结算证据已保存，成绩待复核"
+                    if not guarded_score_trusted:
+                        score_s = "?"
                 self._report(
                     f"[本局结算] 距离={dist_s} 金币分={coin_s} 总分={score_s} 死因={death_cause} | "
                     f"帧数={stats['frames']} 跳跃={stats['jumps']} 钩爪={stats['grapples']} "
                     f"受伤={stats['damage_hits']} 空钩={stats['grapple_whiffs']} 进RUSH={stats['rush_entries']} "
                     f"峰值速度={stats['max_vx']:.0f}px/s | 平均抓图={stats['avg_grab_ms']:.1f}ms "
-                    f"识别={stats['avg_infer_ms']:.1f}ms{dir_s}"
+                    f"识别={stats['avg_infer_ms']:.1f}ms{dir_s}{score_status}"
                 )
             except Exception as exc:
+                settlement_save_failed = True
                 logger.exception("后台保存结算日志失败: %s", exc)
                 if self._report_to_ui is not None:
                     self._report_to_ui(f"[保存失败] {exc}")
@@ -469,6 +568,8 @@ class BotRunner:
         def _submit_pending_run() -> None:
             nonlocal completed_runs, lamps
             stats = run.summary()
+            if guarded is not None:
+                stats["guarded_settlement_complete"] = bool(guarded.completed_runs)
             if lamps is not None:
                 lamps.interrupt("settlement")
                 stats["lamp_evidence"] = lamps.summary()
@@ -518,7 +619,9 @@ class BotRunner:
             last_countdown_t = None
             opening_countdown_t = None
             restart_transition = False
-            if batch is not None:
+            if guarded is not None:
+                guarded.abort(reason)
+            elif batch is not None:
                 batch.interrupt(time.perf_counter())
                 if batch.playing and run.active:
                     run.start_observed = False
@@ -534,11 +637,41 @@ class BotRunner:
                     next_start_observed = None
                 _reset_run()
 
+        def _guarded_work_stopped() -> bool:
+            return self._hk.stop_event.is_set() or (
+                guarded is not None and guarded.stop_reason(time.perf_counter()) is not None
+            )
+
+        def _step_with_history(
+            observer: HistoricalHooks, tracked: TrackedState, step: Callable[[], ActionDecision], *,
+            starts_round: bool, cutoff: str | None,
+        ) -> ActionDecision:
+            if starts_round:
+                observer.start_run(cutoff)
+            observer.observe(tracked)
+            if guarded is not None and _guarded_work_stopped():
+                raise GuardedWorkStopped
+            return step()
+
         _configure_planners()
         run = _new_run()
         end_reason = "stopped"
+        monitor = nullcontext()
+        work = None
+        if guarded is not None and self._guarded_focus_ok is not None:
+            work = GuardedWork(
+                self._capture.close_thread,
+                _guarded_work_stopped,
+                guarded.abort,
+            )
+            monitor = guarded.watch_input(
+                time.perf_counter,
+                lambda: not self._hk.stop_event.is_set() and self._hk.is_active and self._hk.pause_count == 0,
+                self._guarded_focus_ok,
+                self._ctrl.release_all,
+            )
         try:
-            with windows_timer_resolution_1ms():
+            with windows_timer_resolution_1ms(), monitor:
                 while not self._hk.stop_event.is_set():
                     tick_t0 = time.perf_counter()
 
@@ -546,9 +679,13 @@ class BotRunner:
                         reason = batch.stop_reason(tick_t0)
                         if reason is not None:
                             end_reason = "batch_stopped"
-                            self._report(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
+                            if guarded is None:
+                                self._report(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
                             break
                     current_pause_count = self._hk.pause_count
+                    if guarded is not None and (current_pause_count != pause_count or not self._hk.is_active):
+                        guarded.abort("收到暂停指令")
+                        break
                     if current_pause_count != pause_count:
                         pause_count = current_pause_count
                         _interrupt_observation("paused")
@@ -574,12 +711,21 @@ class BotRunner:
                             self._report(f"[运行中] 自动操作已启动（按 {toggle_key} 暂停，{stop_key} 急停）。")
 
                     # Throttle window enumeration; fast-check foreground every tick
-                    if cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
+                    if guarded is not None:
+                        cached_win = guarded.window(tick_t0)
+                        self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
+                        if cached_win is None:
+                            self._ctrl.release_all()
+                            if guarded.stop_reason(time.perf_counter()) is not None:
+                                break
+                            self._hk.stop_event.wait(0.05)
+                            continue
+                    elif cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
                         cached_win = self._find_window()
                         last_win_query = tick_t0
                         self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
 
-                    if (
+                    if guarded is None and (
                         cached_win is None
                         or cached_win.minimized
                         or cached_win.client_rect_screen.width <= 0
@@ -598,22 +744,26 @@ class BotRunner:
                         continue
 
                     g0 = time.perf_counter()
-                    canvas = self._capture.grab_playfield_canvas(
-                        cached_win.client_rect_screen,
-                        vcfg.playfield_x1,
-                        vcfg.playfield_x2,
-                        self._cfg.capture.out_w,
-                        self._cfg.capture.out_h,
-                    )
+                    canvas = self._grab_frame(cached_win.client_rect_screen, work)
                     grab_ms = (time.perf_counter() - g0) * 1000.0
                     if canvas is None:
                         settlement_ready_t = None
-                        _interrupt_observation("capture_failed")
+                        if guarded is not None:
+                            guarded.interrupt(time.perf_counter(), "无法捕获游戏画面")
+                            self._ctrl.release_all()
+                            if guarded.stop_reason(time.perf_counter()) is not None:
+                                break
+                        else:
+                            _interrupt_observation("capture_failed")
                         self._hk.stop_event.wait(0.05)
                         continue
 
                     now_t = time.perf_counter()
-                    perc = self._detector.analyze(canvas)
+                    if guarded is not None and work is not None:
+                        perc, guarded_ready, evidence = self._analyze_guarded_frame(canvas, work, guarded, now_t)
+                    else:
+                        perc = self._detector.analyze(canvas)
+                        guarded_ready, evidence = False, None
                     raw_player = perc.player
                     if self._hk.stop_event.is_set():
                         self._ctrl.release_all()
@@ -621,11 +771,22 @@ class BotRunner:
                     current_pause_count = self._hk.pause_count
                     if not self._hk.is_active or current_pause_count != pause_count:
                         pause_count = current_pause_count
+                        if guarded is not None:
+                            guarded.abort("收到暂停指令")
+                            break
                         _interrupt_observation("paused")
+                        continue
+                    if guarded is not None and guarded.window(
+                        time.perf_counter(), cached_win.client_rect_screen,
+                    ) is None:
+                        self._ctrl.release_all()
+                        if guarded.stop_reason(time.perf_counter()) is not None:
+                            break
+                        self._hk.stop_event.wait(0.05)
                         continue
 
                     repeated_countdown = False
-                    if perc.state == GameState.COUNTDOWN:
+                    if guarded is None and perc.state == GameState.COUNTDOWN:
                         # A seen pause/load/terminal transition and a second nearby countdown
                         # frame are required to replace an already observed round.
                         repeated_countdown = (
@@ -641,11 +802,12 @@ class BotRunner:
                             restart_transition = True
                         elif perc.state == GameState.PLAYING and not perc.is_transition:
                             restart_transition = False
-                    perc = terminal_guard.update(now_t, perc)
+                    if guarded is None:
+                        perc = terminal_guard.update(now_t, perc)
                     if batch is None:
                         opening_countdown_t = update_countdown_evidence(opening_countdown_t, now_t, perc)
 
-                    if perc.state == GameState.PAUSED:
+                    if guarded is None and perc.state == GameState.PAUSED:
                         _reset_control()
                         run.break_observation("paused")
                         if lamps is not None:
@@ -664,30 +826,93 @@ class BotRunner:
                         if batch.stop_reason(time.perf_counter()) is not None:
                             self._ctrl.release_all()
                             continue
-                        if not self._window_provider.is_foreground(cached_win.hwnd):
+                        if guarded is None and not self._window_provider.is_foreground(cached_win.hwnd):
                             _interrupt_observation("focus_lost")
                             cached_win = None
                             self._active_hwnd_box[0] = 0
                             continue
-                        batch_ready = (
-                            perc.state == GameState.SETTLEMENT and not perc.is_transition
-                            and is_settlement_ready(canvas, vcfg)
-                        )
+                        if guarded is not None:
+                            batch_ready = guarded_ready
+                        else:
+                            batch_ready = (
+                                perc.state == GameState.SETTLEMENT and not perc.is_transition
+                                and is_settlement_ready(canvas, vcfg)
+                            )
                         was_playing = batch.playing
-                        if not batch.observe(now_t, perc, batch_ready):
-                            self._ctrl.release_all()
-                            if batch.can_click(now_t, batch_ready, bcfg.restart_delay_s):
-                                fresh_win = self._find_window()
+                        was_in_rush_transition = guarded is not None and guarded.in_rush_transition
+                        if guarded is None:
+                            frame_allowed = batch.observe(now_t, perc, batch_ready)
+                        else:
+                            frame_allowed = guarded.observe(
+                                now_t, perc, batch_ready, evidence, space_down="space" in self._ctrl.pressed_keys,
+                                clock=time.perf_counter,
+                            )
+                        if not frame_allowed:
+                            if guarded is not None and history is not None:
+                                # A guarded countdown never reaches the policy. Its wall-clock
+                                # second is usable only after the single-run guard confirms play.
+                                history.interrupt()
+                                if not was_playing and guarded.armed and perc.state == GameState.COUNTDOWN:
+                                    history_countdown = now_t, datetime.now().strftime("%Y%m%d-%H%M%S")
+                                elif not was_playing:
+                                    history_countdown = None
+                            if guarded is not None and guarded.keep_grapple:
+                                if (
+                                    self._hk.stop_event.is_set() or not self._hk.is_active
+                                    or self._hk.pause_count != pause_count
+                                    or guarded.window(time.perf_counter(), cached_win.client_rect_screen) is None
+                                    or not guarded.confirm_grapple_hold(
+                                        time.perf_counter(), space_down="space" in self._ctrl.pressed_keys,
+                                    )
+                                ):
+                                    guarded.abort("挂钩续持前复核失败")
+                                    self._ctrl.release_all()
+                                    break
+                                run.break_observation("grapple_visual_bridge")
+                                self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
+                                continue
+                            frame_released = self._ctrl.release_all()
+                            if guarded is not None:
+                                guarded.record_space_dispatch(now_t, grappling=False, down=False, pressed=False)
+                            if guarded is not None and guarded.has_fallen and not frame_released:
+                                guarded.abort("确认坠落后未能释放所有已按下的输入")
+                                break
+                            if guarded is not None and guarded.in_rush_transition and not was_in_rush_transition:
+                                if not frame_released:
+                                    guarded.abort("RUSH 转场时未能释放所有已按下的输入")
+                                    break
+                                _reset_control()
+                                run.break_observation("rush_transition")
+                                if lamps is not None:
+                                    lamps.interrupt("rush_transition")
+                            if guarded is None:
+                                can_click = batch.can_click(now_t, batch_ready, bcfg.restart_delay_s)
+                            else:
+                                can_click = guarded.can_click(
+                                    now_t, batch_ready, bcfg.restart_delay_s, cached_win.client_rect_screen,
+                                )
+                                if guarded.stop_reason(time.perf_counter()) is not None:
+                                    break
+                            if can_click:
+                                fresh_win = (
+                                    self._find_window() if guarded is None else
+                                    guarded.window(time.perf_counter(), cached_win.client_rect_screen)
+                                )
                                 if (
                                     fresh_win is None
                                     or fresh_win.minimized
                                     or fresh_win.client_rect_screen != cached_win.client_rect_screen
-                                    or not self._window_provider.is_foreground(fresh_win.hwnd)
+                                    or (guarded is None and not self._window_provider.is_foreground(fresh_win.hwnd))
                                 ):
+                                    if guarded is not None:
+                                        guarded.abort("点击前游戏窗口已失焦或变化")
+                                        break
                                     _interrupt_observation("focus_lost")
                                     cached_win = None
                                     self._active_hwnd_box[0] = 0
                                 else:
+                                    if guarded is not None and not self._confirm_guarded_click(fresh_win, guarded, work):
+                                        break
                                     click_t = time.perf_counter()
                                     if (
                                         self._hk.is_active
@@ -699,14 +924,31 @@ class BotRunner:
                                         batch.record_click(click_t, sent)
                                         if sent:
                                             self._report(f"[自动启动] 已点击重新开始，等待第 {batch.completed_runs + 1} 局开局。")
+                                if guarded is not None and guarded.stop_reason(time.perf_counter()) is not None:
+                                    break
                             self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
                             continue
                         if batch.playing and not was_playing:
                             next_start_observed = True
                             if self._report_to_ui is not None:
                                 self._report_to_ui(f"[运行中] 第 {batch.completed_runs + 1}/{batch.max_runs} 局已开局。")
+                        if guarded is not None and perc.state == GameState.SETTLEMENT and run.active:
+                            if history is not None:
+                                history.interrupt()
+                            self._ctrl.release_all()
+                            pending_settlement = True
+                            last_settlement_canvas = canvas.copy()
+                            if guarded.completed_runs:
+                                _submit_pending_run()
+                                break
+                            if guarded.stop_reason(time.perf_counter()) is not None:
+                                break
+                            self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
+                            continue
 
                     last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
+                    if guarded is not None and not last_frame_playing:
+                        self._ctrl.release_all()
                     if run.timing is not None and not last_frame_playing:
                         run.timing.intervals.break_sequence()
 
@@ -744,18 +986,21 @@ class BotRunner:
                     horizon_failed = False
                     planning_scope = "both"
                     try:
+                        step = partial(self._policy.step, ts)
                         if history is not None and planning_status == "ready":
-                            if last_frame_playing and not run.active:
+                            starts_round = last_frame_playing and not run.active
+                            cutoff = None
+                            if starts_round:
                                 observed = opening_countdown_t is not None or next_start_observed is True
                                 known_start = (
                                     observed and perc.player.detected and (perc.hp_ratio or 0.0) >= 0.80
                                     and history_countdown is not None
                                     and now_t - history_countdown[0] <= COUNTDOWN_MAX_GAP_S
                                 )
-                                history.start_run(history_countdown[1] if known_start else None)
+                                cutoff = history_countdown[1] if known_start else None
                                 history_countdown = None
-                            history.observe(ts)
-                        dec: ActionDecision = self._policy.step(ts)
+                            step = partial(_step_with_history, history, ts, step, starts_round=starts_round, cutoff=cutoff)
+                        dec: ActionDecision = step() if work is None else work.call(step, "策略决策")
                         planning_scope = "lamp"
                         if planning_status == "ready":
                             horizon_failed = getattr(self._policy, "lamp_horizon_failed", False)
@@ -764,6 +1009,8 @@ class BotRunner:
                         planning_scope = "rush"
                         if rush_status == "ready" and last_frame_playing and perc.is_rush:
                             rush_plan = self._policy.last_rush_plan
+                    except GuardedWorkStopped:
+                        raise
                     except Exception:
                         if planning_status != "ready" and rush_status != "ready":
                             raise
@@ -820,6 +1067,15 @@ class BotRunner:
                         if lamps is not None:
                             lamps.cliff_interrupted(ts.t, cliff_plan, dec, "stopped")
                         break
+                    elif guarded is not None and (
+                        not self._hk.is_active or self._hk.pause_count != pause_count
+                        or not guarded.can_send_input(time.perf_counter())
+                    ):
+                        self._ctrl.release_all()
+                        if lamps is not None:
+                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "stopped")
+                        guarded.abort("输入前复核失败或收到暂停指令")
+                        break
                     elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
                         self._ctrl.release_all()
                         if lamps is not None:
@@ -860,6 +1116,9 @@ class BotRunner:
                                     frame_interruption = "input_failed"
                             elif not dec.desired_space_down and is_down:
                                 input_sent = self._ctrl.up("space")
+                                if guarded is not None and not input_sent:
+                                    self._ctrl.release_all()
+                                    frame_interruption = "input_failed"
 
                     if frame_interruption is not None:
                         # Keep the observation without logging an action that failed or was cancelled.
@@ -870,6 +1129,11 @@ class BotRunner:
                         run.timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
+                    if guarded is not None:
+                        guarded.record_space_dispatch(
+                            time.perf_counter(), grappling=dec.state == "GRAPPLING", down=actual_down,
+                            pressed=input_sent and actual_down,
+                        )
                     if history is not None and planning_status == "ready" and frame_interruption is None:
                         history.note_dispatch(
                             ts.t, dec, space_pressed=input_sent and actual_down,
@@ -913,13 +1177,15 @@ class BotRunner:
                         )
                         if frame_interruption is not None:
                             _interrupt_observation(frame_interruption)
+                            if guarded is not None:
+                                break
                             self._hk.stop_event.wait(0.05)
                             continue
 
                     elif perc.state == GameState.GAME_OVER_PENDING and run.active:
                         settlement_ready_t = None
                         run.observe_game_over(canvas, ts, dec, grab_ms, actual_down, raw_player=raw_player)
-                    elif perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
+                    elif guarded is None and perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
                         if not pending_settlement:
                             pending_settlement = True
                             pending_settlement_t0 = now_t
@@ -928,13 +1194,13 @@ class BotRunner:
                         if batch_ready or is_settlement_ready(canvas, vcfg):
                             _submit_pending_run()
                     elif (
-                        perc.state == GameState.SETTLEMENT and not perc.is_transition
+                        guarded is None and perc.state == GameState.SETTLEMENT and not perc.is_transition
                         and not run.active and lamps is not None and is_settlement_ready(canvas, vcfg)
                     ):
                         # A pause card can briefly look like the settlement screen.
                         _submit_unsettled_observation("settlement_without_active_run")
 
-                    if pending_settlement and (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
+                    if guarded is None and pending_settlement and (now_t - pending_settlement_t0) >= self._SETTLEMENT_TIMEOUT_S:
                         _submit_pending_run()
 
                     if perc.state != GameState.SETTLEMENT:
@@ -1007,11 +1273,19 @@ class BotRunner:
                     remain = period - elapsed
                     if remain > 0.0:
                         self._hk.stop_event.wait(remain)
+        except GuardedWorkStopped:
+            pass
         except KeyboardInterrupt:
             self._report("\n[中断] 收到 Ctrl+C，正在释放所有按键...")
             return 130
         finally:
-            self._ctrl.release_all()
+            release_ok = self._ctrl.release_all()
+            if guarded is not None:
+                self._active_hwnd_box[0] = 0
+                guarded.abort("收到急停或运行中断")
+                self._report(f"[单局保护停止] {guarded.stop_reason(time.perf_counter())}（已完成 {guarded.completed_runs}/1 局）。")
+                if not release_ok:
+                    self._report("[单局保护失败] Windows 未确认释放所有已按下的输入。")
             if pending_settlement:
                 _submit_pending_run()
             else:
@@ -1019,8 +1293,15 @@ class BotRunner:
                     lamps.interrupt(end_reason)
                 _submit_unsettled_observation("stopped")
             executor.shutdown(wait=True)
-            self._capture.close_thread()
+            if work is None:
+                self._capture.close_thread()
+            else:
+                work.close()
             if self._debug_window:
                 cv2.destroyAllWindows()
 
-        return 0
+        if guarded is None:
+            return 0
+        if not guarded.completed_runs or settlement_save_failed or not release_ok or guarded.monitor_join_failed:
+            return 1
+        return 0 if guarded_score_trusted else 3
