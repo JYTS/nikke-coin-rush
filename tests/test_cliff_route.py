@@ -529,6 +529,107 @@ def _released_terminal_policy(active, rng=None):
     return policy
 
 
+def _falling_frame(tick, *, distance=385.0, y=382.0, vy=1100.0, speed=750.0):
+    back = (2 - tick) * _DT
+    lamp = _lamp(distance + speed * back)
+    lamp = replace(lamp, anchor_x=lamp.bbox.cx, dist_px=lamp.bbox.cx - _REF)
+    ts = _frame(tick, y - vy * back + 1700.0 * back**2, vy - 3400.0 * back, -300.0, (lamp,))
+    return replace(ts, vx_px_s=speed)
+
+
+def _falling_policy(active, rng=None):
+    policy = _released_terminal_policy(active, rng)
+    policy._state = "AIRBORNE"
+    return policy
+
+
+@pytest.mark.parametrize("distance, y, vy", [(385.0, 382.0, 1100.0), (400.0, 370.0, 1000.0)])
+def test_falling_relay_applies_only_in_active_route_mode(distance, y, vy):
+    base_rng, shadow_rng = random.Random(13), random.Random(13)
+    base, shadow = _falling_policy(None, base_rng), _falling_policy(False, shadow_rng)
+    active, release_only = _falling_policy(True), _falling_policy(None)
+    release_only.enable_lamp_planning(_VISION, active=True, strategy="release")
+
+    for i in (0, 1):
+        ts = _falling_frame(i, distance=distance, y=y, vy=vy)
+        assert base.step(ts) == shadow.step(ts) == active.step(ts) == release_only.step(ts)
+
+    ts = _falling_frame(2, distance=distance, y=y, vy=vy)
+    assert base.step(ts) == shadow.step(ts) == release_only.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert base_rng.getstate() == shadow_rng.getstate()
+    assert base.last_cliff_plan is release_only.last_cliff_plan is None
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active._grapple_start_t == ts.t
+    assert active.last_cliff_plan == replace(shadow.last_cliff_plan, applied=True)
+    assert active.last_cliff_plan.reason == "falling_relay_last_window"
+    assert active.last_cliff_plan.target_px == ts.valid_chandeliers[0].dist_px
+
+    paused = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
+    assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+
+
+def test_falling_relay_reports_a_weak_cropped_window_without_pressing_space():
+    shadow, active = _falling_policy(False), _falling_policy(True)
+    for i in range(3):
+        ts = _falling_frame(i, distance=412.0, y=370.0, vy=900.0)
+        assert active.step(ts) == shadow.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    plan = active.last_cliff_plan
+    assert plan == shadow.last_cliff_plan
+    assert plan.reason == "falling_relay_uncertain" and not plan.applied
+    assert plan.target_px == ts.valid_chandeliers[0].dist_px
+
+
+@pytest.mark.parametrize("guard", ["no_release", "cooldown", "visible_bank", "tracker_only", "no_outline_motion",
+                                  "missed_pose", "shield", "laser", "rush", "observer_error"])
+def test_falling_relay_preserves_ordinary_control_when_evidence_is_inadequate(guard, monkeypatch):
+    base, active = _falling_policy(None), _falling_policy(True)
+    frames = [_falling_frame(i) for i in range(3)]
+    prev, ts = frames[1:]
+    p = ts.perception
+    if guard == "no_release":
+        base._grapple_release_t = active._grapple_release_t = -float("inf")
+    elif guard == "visible_bank":
+        frames[2] = replace(ts, perception=replace(p, cliffs=(CliffSegment(_REF - 75, _RIGHT - 8),)))
+    elif guard == "tracker_only":
+        frames[2] = replace(ts, perception=replace(p, chandeliers=()))
+    elif guard == "no_outline_motion":
+        frames[1] = replace(prev, valid_chandeliers=ts.valid_chandeliers,
+                            perception=replace(prev.perception, chandeliers=ts.valid_chandeliers))
+    elif guard == "missed_pose":
+        missed = replace(prev.perception.player, detected=False, bbox=None)
+        frames[1] = replace(prev, perception=replace(prev.perception, player=missed))
+    elif guard == "shield":
+        frames[2] = replace(ts, perception=replace(p, player=replace(p.player, unboxed_shield_center_y=380.0)))
+    elif guard == "laser":
+        laser = Obstacle("laser", BBox(_REF - 20, 530, _REF + 175, 552), -20.0)
+        frames[2] = replace(ts, perception=replace(p, obstacles=(laser,)))
+    elif guard == "rush":
+        frames[2] = replace(ts, perception=replace(p, is_rush=True))
+    elif guard == "observer_error":
+        monkeypatch.setattr(active._falling_relay, "plan", _raise_planner_error)
+
+    for prior in frames[:2]:
+        assert active.step(prior) == base.step(prior)
+    if guard == "cooldown":
+        base._grapple_release_t = active._grapple_release_t = ts.t - 0.025
+    assert active.step(frames[2]) == base.step(frames[2])
+    plan = active.last_cliff_plan
+    assert plan is None or plan.reason != "falling_relay_last_window"
+    if guard == "observer_error":
+        assert plan.reason == "planner_error" and not plan.applied
+
+
+def test_falling_relay_keeps_a_current_ordinary_grapple(monkeypatch):
+    base, active = _falling_policy(None), _falling_policy(True)
+    for i in (0, 1):
+        ts = _falling_frame(i, distance=335.0, y=372.0, vy=800.0)
+        assert active.step(ts) == base.step(ts)
+    monkeypatch.setattr(active._falling_relay, "plan", _raise_planner_error)
+    ts = _falling_frame(2, distance=335.0, y=372.0, vy=800.0)
+    assert base.step(ts) == active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "planner_error"
+
+
 @pytest.mark.parametrize("start, fitted", [(3, True), (6, False)])
 def test_terminal_short_hook_uses_current_lamp_and_standard_input_state(forecast, start, fitted):
     forecast(_terminal_forecast)
