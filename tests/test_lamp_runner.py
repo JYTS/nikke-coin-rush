@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+from functools import partial
 import random
 from types import SimpleNamespace
 
@@ -510,6 +511,7 @@ def test_real_policy_runner_shadow_matches_baseline_and_active_dispatches_confir
         cfg.recording.dir = str(output)
         rng = random.Random(31)
         policy = BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=rng)
+        policy.enable_lamp_planning = partial(policy.enable_lamp_planning, strategy="release")
         index = -1
         clock = 1.0
         stopped = False

@@ -245,7 +245,7 @@ class _RoutePolicy:
         self._cfg = replace(cfg)
         self._policy = BotPolicy(self._cfg, ref_player_x=_VISION.ref_player_x, rng=rng)
         if route == "dynamic":
-            self._policy.enable_lamp_planning(_VISION, library, active=True)
+            self._policy.enable_lamp_planning(_VISION, library, active=True, strategy="release")
         self._attempts = 0
         self._release_t: float | None = None
         self._prev_t: float | None = None

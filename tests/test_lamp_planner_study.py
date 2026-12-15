@@ -41,7 +41,8 @@ def observed_policy(monkeypatch):
         def last_lamp_plan(self):
             return self._observed_plan
 
-        def enable_lamp_planning(self, vision, library=None, *, active=False):
+        def enable_lamp_planning(self, vision, library=None, *, active=False, strategy="route"):
+            assert strategy == "release"
             assert vision == VisionConfig()
             self.enables.append((library, active))
 
