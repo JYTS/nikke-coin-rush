@@ -58,7 +58,9 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None):
 
         @property
         def last_rush_plan(self):
-            if fault == "rush_read" and frame == 3 and self.rush is not None:
+            if self.rush is not None and (
+                (fault == "rush_read" and frame == 3) or (fault == "shadow_read" and frame == 1)
+            ):
                 raise RuntimeError("synthetic RUSH observer failure")
             return self.plan
 
@@ -230,6 +232,17 @@ def test_rush_and_lamp_fail_independently(
         assert any(message.startswith("[RUSH预测提示]") for message in result.reports)
     if fault == "lamp_init":
         assert result.planning["jump_interventions"] == 1
+
+
+@pytest.mark.parametrize(("fault", "status", "reason"), [
+    ("shadow_read", "failed", "observer_error"), ("rush_init", "unavailable", "init_error"),
+])
+def test_shadow_observation_failure_preserves_baseline_input(monkeypatch, tmp_path, fault, status, reason):
+    baseline = _run(monkeypatch, tmp_path / "off", "off", lamp_mode="active")
+    result = _run(monkeypatch, tmp_path / "shadow", "shadow", lamp_mode="active", fault=fault)
+    assert result.sends == baseline.sends and result.lamp == baseline.lamp
+    assert not result.unfinished
+    assert (result.planning["status"], result.planning["failure_reason"]) == (status, reason)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [

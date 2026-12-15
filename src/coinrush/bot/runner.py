@@ -286,10 +286,16 @@ class BotRunner:
                     except Exception:
                         logger.exception("RUSH 预测初始化失败")
                         rush_status, rush_failure = "unavailable", "init_error"
-                        _restore_baseline()
-                        self._report("[RUSH预测提示] 初始化失败，已恢复 RUSH 原策略。")
-                        continue
+                        self._report("[RUSH预测提示] 初始化失败，已使用 RUSH 原策略。")
+                        if rush_mode == "active":
+                            _restore_baseline()
+                            continue
                 return
+
+        def _sync_rush_status() -> None:
+            if run.rush_planning is not None:
+                run.rush_planning.status = rush_status
+                run.rush_planning.failure_reason = rush_failure
 
         def _degrade_planning(scope: str = "both") -> None:
             nonlocal rush_status, rush_failure
@@ -302,9 +308,7 @@ class BotRunner:
                 self._report("[RUSH预测提示] 运行失败，已释放按键并恢复 RUSH 原策略。")
             _restore_baseline()
             _configure_planners()
-            if run.rush_planning is not None:
-                run.rush_planning.status = rush_status
-                run.rush_planning.failure_reason = rush_failure
+            _sync_rush_status()
 
         def _reset_control() -> None:
             self._ctrl.release_all()
@@ -718,15 +722,20 @@ class BotRunner:
                         if planning_status != "ready" and rush_status != "ready":
                             raise
                         logger.exception("策略运行失败（%s）", planning_scope)
-                        failure = planning_scope
-                        if failure == "both":
-                            failure = "lamp" if rush_status != "ready" else (
-                                "rush" if planning_status != "ready" else "both"
-                            )
-                        _degrade_planning(planning_scope)
-                        reason = "planning_failed" if failure == "both" else f"{failure}_planning_failed"
-                        _interrupt_observation(reason)
-                        continue
+                        if planning_scope == "rush" and rush_mode == "shadow":
+                            rush_status, rush_failure = "failed", "observer_error"
+                            _sync_rush_status()
+                            self._report("[RUSH预测提示] 观察读取失败，已停止 RUSH 评估。")
+                        else:
+                            failure = planning_scope
+                            if failure == "both":
+                                failure = "lamp" if rush_status != "ready" else (
+                                    "rush" if planning_status != "ready" else "both"
+                                )
+                            _degrade_planning(planning_scope)
+                            reason = "planning_failed" if failure == "both" else f"{failure}_planning_failed"
+                            _interrupt_observation(reason)
+                            continue
 
                     if horizon_failed:
                         _disable_planning("horizon_error")
