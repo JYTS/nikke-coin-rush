@@ -148,6 +148,34 @@ def test_floor_flicker_or_missing_geometry_suppresses_current_confidence():
     assert result.bank_px is None
 
 
+def test_false_floor_fragment_cannot_finish_an_open_cliff():
+    tracker = LampHorizonTracker(VISION)
+    for i in range(3):
+        result = tracker.update(frame(i * .04, 410 - i * 20, lamps=(730 - i * 20,)))
+    assert result.open_cliff and result.observed_lamps == 1
+
+    ts = frame(.12, 350, 430, lamps=(670,), other_gaps=((440, 1600),))
+    assert tracker.update(ts) == LampHorizon()
+
+    result = tracker.update(frame(.16, 330, lamps=(650,)))
+    assert (result.visible, result.observed_lamps) == ((), 1)
+    ts = frame(.20, 310, lamps=(630,))
+    result = tracker.update(ts)
+    assert result.open_cliff and result.visible == ts.valid_chandeliers
+
+
+@pytest.mark.parametrize("lead, confirmed_at", [(230, 4), (340, 7)])
+def test_single_lookalike_cannot_block_a_later_true_first_lamp(lead, confirmed_at):
+    tracker = LampHorizonTracker(VISION)
+    assert tracker.update(frame(0, 650, lamps=(810,))).observed_lamps == 0
+    for i in range(1, confirmed_at + 1):
+        edge = 650 - i * 20
+        result = tracker.update(frame(i * .04, edge, lamps=(edge + lead,)))
+    assert result.visible
+    assert result.observed_lamps == 1
+    assert result.first_px == lead
+
+
 def test_late_visible_lamp_is_not_reported_as_first_when_the_leading_span_was_hidden():
     tracker = LampHorizonTracker(VISION)
     for i in range(12):

@@ -23,6 +23,7 @@ from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, GameState
 
 _MIN_BANK_WIDTH = 55
+_BANK_POSITION_TOLERANCE = 24
 _LAMP_POSITION_TOLERANCE = 24
 _LAMP_TRACK_TOLERANCE = 55
 _LAMP_HEIGHT_TOLERANCE = 12
@@ -184,14 +185,18 @@ class LampHorizonTracker:
             scene.edge -= travel
             gaps = (gap for gap in p.cliffs if _matches_cliff_edge(gap, scene.edge, self._left))
             gap = min(gaps, key=lambda g: abs(g.x1 - max(scene.edge, self._left)), default=None)
-            crossed = gap is not None and gap.x2 <= self._ref
-            if scene.bank is not None and scene.bank.confirmed(scene.last_seen):
-                crossed |= (scene.edge + scene.bank.offset <= self._ref
-                            and (gap is None or gap.x2 >= self._right))
+            bank = scene.bank
+            crossed = False
+            if bank is not None and bank.confirmed(scene.last_seen):
+                bank_x = scene.edge + bank.offset
+                if gap is not None and gap.x2 <= self._ref:
+                    crossed = abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
+                elif gap is None or gap.x2 >= self._right:
+                    crossed = bank_x <= self._ref
             if (crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S
                     or (ts.t - scene.start) * 1000 > MAX_SCENE_MS):
                 self._end_cliff()
-            elif gap is not None and gap.x2 - gap.x1 >= 55:
+            elif gap is not None and gap.x2 > self._ref and gap.x2 - gap.x1 >= 55:
                 if gap.x1 <= self._left + 3:
                     scene.left_clipped = True
                 elif not scene.left_clipped:
@@ -199,7 +204,7 @@ class LampHorizonTracker:
                 scene.last_seen = ts.t
                 return scene, gap
             else:
-                # A brief floor dropout hides the reading but does not join two gaps.
+                # A floor fragment can split an open cliff in a single frame.
                 scene.hide_floor()
                 return None, None
 
@@ -225,7 +230,7 @@ class LampHorizonTracker:
 
         offset = gap.x2 - scene.edge
         bank = scene.bank
-        if bank is None or abs(bank.offset - offset) > _LAMP_POSITION_TOLERANCE:
+        if bank is None or abs(bank.offset - offset) > _BANK_POSITION_TOLERANCE:
             scene.bank = _BankTrack(offset, ts.t)
             return None
         bank.hits += 1
@@ -234,6 +239,8 @@ class LampHorizonTracker:
     def _observe_lamps(
         self, scene: _Cliff, gap: CliffSegment, ts: TrackedState, previous_t: float | None,
     ) -> tuple[Chandelier, ...]:
+        scene.lamps[:] = [track for track in scene.lamps if track.confirmed_offset is not None
+                          or (track.t == previous_t and ts.t - track.t <= _GROUND_MAX_GAP_S)]
         visible = []
         for lamp in ts.valid_chandeliers:
             box = lamp.bbox
@@ -247,10 +254,14 @@ class LampHorizonTracker:
                 continue
             offset = x - scene.edge
             track = min(scene.lamps, key=lambda item: abs(item.offset - offset), default=None)
-            if track is None or abs(track.offset - offset) >= _MIN_LAMP_SPACING:
-                scene.lamps.append(_LampTrack(offset, box, ts.t, 1, int(not clipped), box.w))
+            if track is None or abs(track.offset - offset) > (
+                _LAMP_TRACK_TOLERANCE if track.confirmed_offset is not None else _LAMP_POSITION_TOLERANCE
+            ):
+                if not any(item.confirmed_offset is not None and abs(item.offset - offset) < _MIN_LAMP_SPACING
+                           for item in scene.lamps):
+                    scene.lamps.append(_LampTrack(offset, box, ts.t, 1, int(not clipped), box.w))
                 continue
-            if track.t == ts.t or abs(track.offset - offset) > _LAMP_TRACK_TOLERANCE:
+            if track.t == ts.t:
                 continue
             track.add(offset, box, ts.t, previous_t, full=not clipped)
             enough_shape = (box.w - track.start_width >= _MIN_CLIPPED_REVEAL if clipped
@@ -259,4 +270,5 @@ class LampHorizonTracker:
                 track.confirmed_offset = offset
             if in_gap and track.confirmed_offset is not None and track.streak >= 2 and lamp.dist_px > 0:
                 visible.append(lamp)
+        scene.lamps[:] = [track for track in scene.lamps if track.confirmed_offset is not None or track.t == ts.t]
         return tuple(sorted(visible, key=lambda lamp: lamp.dist_px))
