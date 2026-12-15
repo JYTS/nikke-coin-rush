@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import math
 import random
-from collections import deque
-from dataclasses import asdict, dataclass, replace
+from collections import Counter, deque
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Sequence
 
 from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_layout import LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy, _ray_intercepts_chandelier
 from coinrush.bot.tracker import PerceptionTracker, TrackedState, predict_ballistic_y
 from coinrush.sim.physics import (
@@ -29,6 +30,7 @@ DEFAULT_SEEDS = (1200, 1201, 1202, 2401, 2402)
 LAUNCH_SPEEDS = (520, 735, 810)
 HEIGHT_STUDY_EXTRA_LAUNCH = 905
 _HEIGHT_ROUTES = ("baseline", "early_release", "double_release")
+_PLANNER_ROUTES = ("baseline", "double_release", "dynamic")
 _RELEASE_TRAVEL_CUTS_PX = (105, 180)
 _RELEASE_HEIGHTS = ((3500, 235), (4400, 225))  # Gravity and body-center apex.
 _CENTER_TO_FEET_PX = 27.5
@@ -62,6 +64,8 @@ CASES = (
     RouteCase("b-laser", 107, (0, 436, 884), 35, 800, 24, 95, SimObstacle("laser", 1370, 1420, 375, 390)),
 )
 LONG_CASE = RouteCase("long-5", 80, (0, 449, 913, 1368, 1825), 41, 865, 24, 105)
+LONG_PREFIX_CASE = replace(LONG_CASE, name="long-3", offsets_px=LONG_CASE.offsets_px[:3])
+_PREFIX_CASES = (LONG_CASE, LONG_PREFIX_CASE)
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,25 @@ class RouteResult:
     first_release_frame: int | None
     reserve_frames: tuple[int, ...]
     clipped_reserve_frames: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _PlanEvent:
+    frame: int
+    action: str
+    route: str
+    reason: str
+    applied: bool
+    target_px: float | None
+    decision_reason: str
+
+
+@dataclass
+class _EpisodeTrace:
+    release_frames: list[int] = field(default_factory=list)
+    plans: list[_PlanEvent] = field(default_factory=list)
+    # Full policy inputs and decisions are retained only for the two prefix worlds.
+    frames: list[tuple[TrackedState, ActionDecision]] | None = None
 
 
 def _open_cliff(ts: TrackedState) -> bool:
@@ -214,16 +237,31 @@ def _reserve_far_lamp(
 class _RoutePolicy:
     """Keep interventions and any mutable config local to one policy instance."""
 
-    def __init__(self, route: str, cfg: BotConfig, rng: random.Random) -> None:
+    def __init__(
+        self, route: str, cfg: BotConfig, rng: random.Random, *,
+        library: tuple[LampSample, ...] | None = None,
+    ) -> None:
         self._route = route
         self._cfg = replace(cfg)
         self._policy = BotPolicy(self._cfg, ref_player_x=_VISION.ref_player_x, rng=rng)
+        if route == "dynamic":
+            self._policy.enable_lamp_planning(_VISION, library, active=True)
         self._attempts = 0
         self._release_t: float | None = None
         self._prev_t: float | None = None
         self._poses: deque[tuple[float, float]] = deque(maxlen=5)
         self.reserved_this_frame = False
         self.clipped_reserve_this_frame = False
+
+    def record(self, trace: _EpisodeTrace, frame: int, ts: TrackedState, decision: ActionDecision) -> None:
+        if trace.frames is not None:
+            trace.frames.append((ts, decision))
+        if decision.reason == "grapple_release":
+            trace.release_frames.append(frame)
+        if self._route == "dynamic" and (plan := self._policy.last_lamp_plan) is not None:
+            trace.plans.append(_PlanEvent(
+                frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
+            ))
 
     def step(self, ts: TrackedState) -> ActionDecision:
         self.reserved_this_frame = False
@@ -277,6 +315,7 @@ def simulate(case: RouteCase, launch_speed: int, seed: int, route: str) -> Route
 
 def _simulate(
     case: RouteCase, launch_speed: int | None, seed: int, route: str, release_curve: SwingReleaseCurve | None = None,
+    *, trace: _EpisodeTrace | None = None, library: tuple[LampSample, ...] | None = None,
 ) -> RouteResult:
     centers = tuple(_CLIFF_START_X + case.first_lead_px + offset for offset in case.offsets_px)
     cliff_end = centers[-1] + _LANDING_GAP
@@ -302,7 +341,11 @@ def _simulate(
     )
     cfg = BotConfig(default_vx_px_s=case.speed_px_s)
     tracker = PerceptionTracker(cfg, _VISION)
-    policy = _RoutePolicy(route, cfg, random.Random(seed + 2_000_000))
+    policy_rng = random.Random(seed + 2_000_000)
+    policy = (
+        _RoutePolicy(route, cfg, policy_rng, library=library)
+        if route == "dynamic" else _RoutePolicy(route, cfg, policy_rng)
+    )
     first_release = None
     reserve_frames: list[int] = []
     clipped_reserve_frames: list[int] = []
@@ -314,7 +357,10 @@ def _simulate(
         # An airborne frame consumes more draws than a grounded frame. Give
         # each index its own seed so this cannot shift later paired frames.
         frame_rng.seed(noise_seeds.getrandbits(64))
-        decision = policy.step(tracker.update(world.t, world.observe()))
+        tracked = tracker.update(world.t, world.observe())
+        decision = policy.step(tracked)
+        if trace is not None:
+            policy.record(trace, frame, tracked, decision)
         if first_release is None and decision.reason == "grapple_release":
             first_release = frame
         if policy.reserved_this_frame:
@@ -401,12 +447,8 @@ def compare(cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Seq
     }
 
 
-def compare_height_study(
-    cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Sequence[int] = LAUNCH_SPEEDS,
-) -> dict:
-    cases = tuple(dict.fromkeys(cases))
-    seeds = tuple(dict.fromkeys(seeds))
-    models = [
+def _study_models(launch_speeds: Sequence[int]) -> list[dict]:
+    return [
         {"name": f"fixed-{speed}", "kind": "fixed", "launch_speed_px_s": speed, "gravity_px_s2": WorldConfig.gravity_px_s2,
          "manual_launch_factor": 0.85}
         for speed in dict.fromkeys(launch_speeds)
@@ -415,13 +457,26 @@ def compare_height_study(
          "apex_center_y_px": apex, "apex_feet_y_px": apex + _CENTER_TO_FEET_PX}
         for gravity, apex in _RELEASE_HEIGHTS
     ]
+
+
+def _study_physics(model: dict) -> tuple[int | None, SwingReleaseCurve | None]:
+    fixed_speed = model.get("launch_speed_px_s")
+    curve = (
+        SwingReleaseCurve(model["gravity_px_s2"], model["apex_feet_y_px"])
+        if fixed_speed is None else None
+    )
+    return fixed_speed, curve
+
+
+def compare_height_study(
+    cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Sequence[int] = LAUNCH_SPEEDS,
+) -> dict:
+    cases = tuple(dict.fromkeys(cases))
+    seeds = tuple(dict.fromkeys(seeds))
+    models = _study_models(launch_speeds)
     groups = []
     for model in models:
-        fixed_speed = model.get("launch_speed_px_s")
-        curve = (
-            SwingReleaseCurve(model["gravity_px_s2"], model["apex_feet_y_px"])
-            if fixed_speed is None else None
-        )
+        fixed_speed, curve = _study_physics(model)
         for case in cases:
             pairs = [
                 (seed, {route: _simulate(case, fixed_speed, seed, route, curve) for route in _HEIGHT_ROUTES})
@@ -475,6 +530,166 @@ def compare_height_study(
     }
 
 
+def _planner_counts(results: list[dict], route: str) -> dict:
+    pairs = [
+        (row["seed"], row["routes"]["baseline"], row["routes"][route])
+        for row in results
+    ]
+    outcomes = [result for _, _, result in pairs]
+    counts = {
+        "landed": sum(row["outcome"] == "landed" for row in outcomes),
+        "uninjured_landed": sum(row["outcome"] == "landed" and row["damage_hits"] == 0 for row in outcomes),
+        "injured": sum(row["damage_hits"] > 0 for row in outcomes),
+        "damage_hits": sum(row["damage_hits"] for row in outcomes),
+        "grapple_whiffs": sum(row["grapple_whiffs"] for row in outcomes),
+        "other_uncaught_attempts": sum(row["other_uncaught_attempts"] for row in outcomes),
+        "rescued_seeds": sorted(
+            seed for seed, base, result in pairs if base["outcome"] != "landed" and result["outcome"] == "landed"
+        ),
+        "new_failure_seeds": sorted(
+            seed for seed, base, result in pairs if base["outcome"] == "landed" and result["outcome"] != "landed"
+        ),
+        "new_injury_seeds": sorted(
+            seed for seed, base, result in pairs if base["damage_hits"] == 0 and result["damage_hits"] > 0
+        ),
+        "uninjured_landing_lost_seeds": sorted(
+            seed for seed, base, result in pairs
+            if base["outcome"] == "landed" and base["damage_hits"] == 0
+            and (result["outcome"] != "landed" or result["damage_hits"] > 0)
+        ),
+    }
+    if route == "dynamic":
+        plans = [plan for row in outcomes for plan in row["lamp_plans"]]
+        counts.update({
+            "applied_releases": sum(len(row["applied_release_frames"]) for row in outcomes),
+            "applied_release_seeds": sorted(seed for seed, _, row in pairs if row["applied_release_frames"]),
+            "proposal_reasons": dict(Counter(plan["reason"] for plan in plans if plan["action"] == "release")),
+            "rejection_reasons": dict(Counter(plan["reason"] for plan in plans if plan["action"] != "release")),
+        })
+    return counts
+
+
+def _prefix_comparison(short: _EpisodeTrace, long: _EpisodeTrace) -> dict:
+    assert short.frames is not None and long.frames is not None
+    first_input = first_decision = first_plan = None
+    observed_changes = []
+    short_plans = {plan.frame: plan for plan in short.plans}
+    long_plans = {plan.frame: plan for plan in long.plans}
+    compared = min(len(short.frames), len(long.frames))
+    for frame, ((short_ts, short_action), (long_ts, long_action)) in enumerate(zip(short.frames, long.frames)):
+        if first_input is None and short_ts != long_ts:
+            first_input = frame
+            observed_changes = [
+                item.name for item in fields(short_ts.perception)
+                if getattr(short_ts.perception, item.name) != getattr(long_ts.perception, item.name)
+            ]
+        if first_decision is None and short_action != long_action:
+            first_decision = frame
+        if first_plan is None and short_plans.get(frame) != long_plans.get(frame):
+            first_plan = frame
+    shared = compared if first_input is None else first_input
+    return {
+        "shared_observation_frames": shared,
+        "compared_frames": compared,
+        "first_input_divergence_frame": first_input,
+        "first_perception_differences": observed_changes,
+        "first_decision_divergence_frame": first_decision,
+        "first_plan_divergence_frame": first_plan,
+        "same_prefix_decisions": all(frame is None or frame >= shared for frame in (first_decision, first_plan)),
+    }
+
+
+def _planner_group(
+    case: RouteCase, model: dict, seeds: Sequence[int], library: tuple[LampSample, ...] | None,
+) -> tuple[dict, dict[int, dict[str, _EpisodeTrace]]]:
+    speed, curve = _study_physics(model)
+    keep_prefix = case in _PREFIX_CASES
+    traces_by_seed = {}
+    results = []
+    for seed in seeds:
+        routes = {}
+        traces = {}
+        for route in _PLANNER_ROUTES:
+            trace = _EpisodeTrace(frames=[] if keep_prefix else None)
+            result = _simulate(case, speed, seed, route, curve, trace=trace, library=library)
+            routes[route] = {
+                name: value for name, value in asdict(result).items()
+                if name not in ("reserve_frames", "clipped_reserve_frames")
+            }
+            routes[route]["release_frames"] = trace.release_frames
+            if route == "dynamic":
+                routes[route]["lamp_plans"] = [asdict(plan) for plan in trace.plans]
+                routes[route]["applied_release_frames"] = [plan.frame for plan in trace.plans if plan.applied]
+            if keep_prefix:
+                traces[route] = trace
+        if keep_prefix:
+            traces_by_seed[seed] = traces
+        results.append({"seed": seed, "routes": routes})
+    return {
+        "case": case.name,
+        "model": model["name"],
+        "pairs": len(results),
+        "routes": {route: _planner_counts(results, route) for route in _PLANNER_ROUTES},
+        "results": results,
+    }, traces_by_seed
+
+
+def compare_planner_study(
+    cases: Sequence[RouteCase], seeds: Sequence[int], launch_speeds: Sequence[int] | None = None, *,
+    library: tuple[LampSample, ...] | None = None,
+) -> dict:
+    cases = tuple(dict.fromkeys(cases))
+    seeds = tuple(dict.fromkeys(seeds))
+    if LONG_CASE in cases and LONG_PREFIX_CASE not in cases:
+        cases = (*cases, LONG_PREFIX_CASE)
+    default_launches = launch_speeds is None
+    if launch_speeds is None:
+        common = LAUNCH_SPEEDS if any(case not in _PREFIX_CASES for case in cases) else ()
+        pressure = (HEIGHT_STUDY_EXTRA_LAUNCH,) if any(case in _PREFIX_CASES for case in cases) else ()
+        launch_speeds = (*common, *pressure)
+    models = _study_models(launch_speeds)
+    groups = []
+    prefixes = []
+    for model in models:
+        speed = model.get("launch_speed_px_s")
+        traces = {}
+        for case in cases:
+            if default_launches and speed is not None and ((case in _PREFIX_CASES) != (speed == HEIGHT_STUDY_EXTRA_LAUNCH)):
+                continue
+            group, prefix_traces = _planner_group(case, model, seeds, library)
+            groups.append(group)
+            if prefix_traces:
+                traces[case] = prefix_traces
+        if LONG_CASE in traces and LONG_PREFIX_CASE in traces:
+            prefixes.extend({
+                "model": model["name"],
+                "short_case": LONG_PREFIX_CASE.name,
+                "long_case": LONG_CASE.name,
+                "seed": seed,
+                "routes": {
+                    route: _prefix_comparison(traces[LONG_PREFIX_CASE][seed][route], traces[LONG_CASE][seed][route])
+                    for route in _PLANNER_ROUTES
+                },
+            } for seed in seeds)
+    return {
+        "schema_version": 1,
+        "experiment": "planner-study",
+        "case_seed_pairs": len(cases) * len(seeds),
+        "cliff_start_x": _CLIFF_START_X,
+        "lamp_width_px": 2 * _LAMP_HALF_WIDTH,
+        "landing_gap_px": _LANDING_GAP,
+        "max_episode_s": _MAX_EPISODE_S,
+        "noise": asdict(_NOISE),
+        "models": models,
+        "cases": [asdict(case) for case in cases],
+        "seeds": seeds,
+        "double_release_travel_cuts_px": _RELEASE_TRAVEL_CUTS_PX,
+        "lamp_library_samples": None if library is None else len(library),
+        "groups": groups,
+        "prefix_comparisons": prefixes,
+    }
+
+
 def _show_height_study(report: dict) -> None:
     print(f'松爪高度实验（{report["case_seed_pairs"]} 个场景／种子组合，各物理假设重复使用）')
     print("各路线报告落地／无伤落地，以及相对同组基线的救回和新增失败种子。")
@@ -497,6 +712,61 @@ def _show_height_study(report: dict) -> None:
                     f'    {route:14} {row["landed"]}/{row["uninjured_landed"]}  '
                     f'救回 {row["rescued_seeds"]}  新增失败 {row["new_failure_seeds"]}'
                 )
+
+
+def show_planner_study(
+    case_name: str | None, seeds: Sequence[int] | None, launch: int | None, as_json: bool, *,
+    library: tuple[LampSample, ...] | None = None,
+) -> int:
+    cases = (*CASES, LONG_CASE)
+    if case_name is not None:
+        cases = tuple(case for case in cases if case.name == case_name)
+    report = compare_planner_study(
+        cases, DEFAULT_SEEDS if seeds is None else seeds, None if launch is None else (launch,), library=library,
+    )
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    print("真实吊灯策略配对（落地／无伤落地，受伤局／受伤次数，空钩／其他未接灯）")
+    for model in report["models"]:
+        name = model["name"]
+        print(name)
+        model_groups = [group for group in report["groups"] if group["model"] == name]
+        common_groups = [group for group in model_groups if group["case"] not in ("long-3", "long-5")]
+        sections = [(group["case"], [group]) for group in model_groups if group not in common_groups]
+        if common_groups:
+            label = common_groups[0]["case"] if len(common_groups) == 1 else "常见场景"
+            sections.insert(0, (label, common_groups))
+        for label, groups in sections:
+            print(f'  {label}（{sum(group["pairs"] for group in groups)} 组）')
+            for route in _PLANNER_ROUTES:
+                rows = [group["routes"][route] for group in groups]
+                landed, clean, injured, damage, whiffs, other = (
+                    sum(row[key] for row in rows) for key in
+                    ("landed", "uninjured_landed", "injured", "damage_hits", "grapple_whiffs", "other_uncaught_attempts")
+                )
+                rescued, lost, new_injury, clean_lost = (
+                    sum(len(row[key]) for row in rows) for key in
+                    ("rescued_seeds", "new_failure_seeds", "new_injury_seeds", "uninjured_landing_lost_seeds")
+                )
+                print(
+                    f"    {route:14} {landed}/{clean}  受伤 {injured}/{damage}  空钩 {whiffs}/{other}  "
+                    f"救回 {rescued}  丢失 {lost}  新增受伤 {new_injury}  无伤落地变差 {clean_lost}"
+                )
+                if route == "dynamic":
+                    proposals: Counter[str] = Counter()
+                    rejections: Counter[str] = Counter()
+                    for row in rows:
+                        proposals.update(row["proposal_reasons"])
+                        rejections.update(row["rejection_reasons"])
+                    applied = sum(row["applied_releases"] for row in rows)
+                    print(f"      实际早松 {applied}  建议 {proposals.most_common(3)}  拒判 {rejections.most_common(3)}")
+        prefixes = [row for row in report["prefix_comparisons"] if row["model"] == name]
+        if prefixes:
+            checks = [route for row in prefixes for route in row["routes"].values()]
+            matched = sum(check["same_prefix_decisions"] for check in checks)
+            print(f"  观察分化前动作及建议一致 {matched}/{len(checks)} 组")
+    return 0
 
 
 def show_comparison(
