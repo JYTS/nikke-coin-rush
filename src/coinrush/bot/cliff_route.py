@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from coinrush.bot.config import BotConfig
+from coinrush.bot.flight_estimate import FlightEstimate, FlightEstimator
 from coinrush.bot.lamp_layout import _LAMP_WIDTH, _has_lamp_shape
 from coinrush.bot.lamp_planner import _ray_chandelier_contact
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
@@ -32,6 +33,15 @@ _PROBE_MAX_S = 0.070
 _ENTRY_MEMORY_S = 0.095
 _ENTRY_SAMPLE_S = 0.008
 _MIN_ENTRY_WINDOW_S = 0.012
+_SHORT_HOOK_MIN_PX = 12.0
+_SHORT_HOOK_MAX_PX = 112.0
+_SHORT_HOOK_CONTACT_S = 0.074
+_SHORT_HOOK_LAG_PAD_S = 0.007
+_SHORT_HOOK_EXTENSION_RESERVE_S = 0.004
+_SHORT_HOOK_FORWARD_HAND_PX = 45.0
+_SHORT_HOOK_INSET_PX = 2.0
+_LANDING_HEIGHT_RESERVE_PX = 12.0
+_MIN_LAMP_BANK_PX = 118.0
 
 
 @dataclass(frozen=True)
@@ -50,6 +60,9 @@ class CliffPlan:
     observed_lamps: int = 0
     template_support: int = 0
     launch_delay_s: float | None = None
+    landing_bank_px: float | None = None
+    landing_margin_px: float | None = None
+    flight_samples: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,6 +94,16 @@ class _RouteFrame:
 
 
 @dataclass(frozen=True)
+class _LandingFrame:
+    ts: TrackedState
+    forecast: CliffForecast
+    flight: FlightEstimate | None
+    measured_descent: tuple[float, float] | None
+    lamps: tuple[Chandelier, ...]
+    frame_s: float
+
+
+@dataclass(frozen=True)
 class _EntryEvidence:
     t: float
     edge: float
@@ -108,9 +131,16 @@ class CliffRoutePlanner:
         self._ref_x = ref_x
         self._jump_vy = jump_vy
         self._recent_lamps: deque[tuple[float, tuple[Chandelier, ...]]] = deque(maxlen=2)
+        self._landing_frames: deque[TrackedState] = deque(maxlen=2)
+        self._flight = FlightEstimator(cfg, ref_x)
         self.reset()
 
     def reset(self) -> None:
+        self._reset_route_geometry()
+        self._landing_frames.clear()
+        self._flight.reset()
+
+    def _reset_route_geometry(self) -> None:
         self._prev_pose: _Pose | None = None
         self._recent_lamps.clear()
         self._entry_probe: tuple[float, float, int] | None = None
@@ -126,7 +156,7 @@ class CliffRoutePlanner:
                 self._missing_ground_t = ts.t
                 self._recent_lamps.clear()
                 return bridge
-            self.reset()
+            self._reset_route_geometry()
             return None
 
         sample_t = self._missing_ground_t
@@ -524,6 +554,199 @@ class CliffRoutePlanner:
         if baseline_lamp is not None and not self._safe_to_wait(frame, baseline_lamp, window):
             return self._plan(frame, "baseline", "unknown", "keep_ordinary_hook"), None
         return self._window_plan(frame, "wait", "hook_window_opens_after_wait", window), None
+
+    def observe_landing(
+        self, ts: TrackedState, forecast: CliffForecast | None, *, holding: bool,
+    ) -> _LandingFrame | None:
+        flight = self._flight.update(ts, holding=holding)
+        p, player = ts.perception, ts.perception.player
+        if (holding or p.state != GameState.PLAYING or p.is_transition or p.is_rush or p.rush_ending or p.obstacles
+                or player.shielded or player.shield_center_y is not None or player.unboxed_shield_center_y is not None
+                or p.has_ground_under_player or ts.grounded or player.on_ground or not math.isfinite(ts.t)):
+            self._landing_frames.clear()
+            return None
+
+        recent = tuple(self._landing_frames)
+        self._landing_frames.append(ts)
+        if (forecast is None or not forecast.speed_trusted or not math.isfinite(forecast.speed_px_s)
+                or forecast.speed_px_s <= 0.0 or forecast.bank_px is None):
+            return None
+        speed, bank = forecast.speed_px_s, forecast.bank_px
+        if not (0.0 < bank < ts.obstacle_right_limit_x - self._ref_x and any(
+            gap.x1 <= self._ref_x < gap.x2 and abs(gap.x2 - self._ref_x - bank) <= 4.0 for gap in p.cliffs
+        )):
+            return None
+        dt = ts.t - recent[-1].t if recent else 0.0
+        if not _MIN_FRAME_S <= dt <= _MAX_FRAME_S:
+            return None
+
+        # The older geometry filter rejects a player box if its center
+        # overlaps a lamp. Near the shore, the fitted body trajectory and
+        # the lamp's separately scrolling right edge can corroborate both.
+        confirmed = {id(lamp) for lamp in forecast.visible}
+        lamps = tuple(
+            lamp for lamp in sorted(ts.valid_chandeliers, key=lambda item: item.dist_px)
+            if 0.0 < lamp.dist_px <= bank - _MIN_LAMP_BANK_PX
+            and lamp.bbox.x2 < ts.obstacle_right_limit_x - 3
+            and lamp.bbox.w >= 96 and _has_lamp_shape(lamp.bbox, full=False)
+            and (id(lamp) in confirmed or self._moving_short_lamp(lamp, ts.t, speed, recent))
+        )
+        measured = self._measured_short_descent(ts, recent) if lamps else None
+        return _LandingFrame(ts, forecast, flight, measured, lamps, dt)
+
+    def _measured_short_descent(
+        self, ts: TrackedState, recent: tuple[TrackedState, ...],
+    ) -> tuple[float, float] | None:
+        # A short ray needs much less history than a trusted floor-crossing
+        # estimate. Check a fresh descent independently of the longer fit.
+        if len(recent) != 2:
+            return None
+        oldest, previous, current = (self._short_body_center(sample) for sample in (*recent, ts))
+        if oldest is None or previous is None or current is None:
+            return None
+        dt, span = ts.t - recent[-1].t, ts.t - recent[0].t
+        if not (_MIN_FRAME_S <= dt <= _MAX_FRAME_S and _MIN_FRAME_S <= span - dt <= _MAX_FRAME_S):
+            return None
+        gravity = self._cfg.gravity_px_s2
+        vy = (current - previous) / dt + 0.5 * gravity * dt
+        if not (155.0 <= vy <= 800.0 and abs(vy - ts.vy_px_s) <= 300.0
+                and abs(oldest - (current - vy * span + 0.5 * gravity * span**2)) <= 9.0):
+            return None
+        return current, vy
+
+    def _short_body_center(self, ts: TrackedState) -> float | None:
+        player = ts.perception.player
+        box, feet = player.bbox, ts.eff_feet_y
+        if (not player.detected or box is None or feet is None or not 16 <= box.w <= 84 or not 23 <= box.h <= 89
+                or abs(box.cx - self._ref_x) > 38.0):
+            return None
+        center_feet = box.cy + _BODY_CENTER_TO_FEET_PX
+        if not abs(center_feet - feet) <= 25.0 or any(
+            lamp.bbox.x1 - 3 <= box.x1 <= box.x2 <= lamp.bbox.x2 + 3
+            and lamp.bbox.y1 - 3 <= box.y1 <= box.y2 <= lamp.bbox.y2 + 3
+            for lamp in (*ts.perception.chandeliers, *ts.valid_chandeliers)
+        ):
+            return None
+        return center_feet
+
+    @staticmethod
+    def _moving_short_lamp(
+        lamp: Chandelier, now: float, speed: float,
+        recent: tuple[TrackedState, ...],
+    ) -> bool:
+        return len(recent) == 2 and all(
+            _MIN_FRAME_S <= now - sample.t <= 2.0 * _MAX_FRAME_S
+            and any(other.bbox.x2 > lamp.bbox.x2
+                    and abs(other.bbox.x2 - lamp.bbox.x2 - speed * (now - sample.t)) <= 7.0
+                    and abs(other.bbox.y1 - lamp.bbox.y1) <= 6 and abs(other.bbox.y2 - lamp.bbox.y2) <= 6
+                    and other.bbox.w >= 96 and _has_lamp_shape(other.bbox, full=False)
+                    for other in sample.valid_chandeliers)
+            for sample in recent
+        )
+
+    def landing_plan(
+        self, frame: _LandingFrame, ready_s: float,
+    ) -> tuple[CliffPlan | None, Chandelier | None]:
+        """Compare the current free-flight arc with visible terminal hook windows."""
+        forecast, flight = frame.forecast, frame.flight
+        bank, speed = forecast.bank_px, forecast.speed_px_s
+        if bank is None or math.isnan(ready_s):
+            return None, None
+        margin = flight.landing_margin_px(bank, speed) if flight is not None else None
+        measured = frame.measured_descent
+        bank_eta = bank / self._fast_speed(speed)
+        if margin is None:
+            # Only use the short descent fit when the visible bank is late
+            # even at the fast end of the measured scroll speed.
+            if measured is None:
+                return None, None
+            y_at_bank, _ = self._fall(*measured, bank_eta)
+            if y_at_bank < frame.ts.floor_y + _LANDING_HEIGHT_RESERVE_PX:
+                return None, None
+
+        def plan(
+            action: str, route: str, reason: str, target: float,
+            start: float | None = None, end: float | None = None,
+        ) -> CliffPlan:
+            return CliffPlan(
+                action, route, reason, target_px=target, speed_px_s=speed, speed_trusted=True,
+                window_start_s=start, window_end_s=end, observed_lamps=forecast.observed_lamps,
+                template_support=forecast.support, landing_bank_px=bank, landing_margin_px=margin,
+                flight_samples=flight.samples if margin is not None else 0,
+            )
+
+        if margin is not None:
+            if margin >= 0.0:
+                return plan("baseline", "shore", "landing_margin_sufficient", bank), None
+            if flight.predict_y(bank_eta) < frame.ts.floor_y + _LANDING_HEIGHT_RESERVE_PX:
+                return plan("baseline", "shore", "landing_margin_uncertain", bank), None
+
+        # Probe the second input frame as an advisory window, including when
+        # the release cooldown prevents any shot on this frame.
+        dt = frame.frame_s
+        delays = tuple(i * dt for i in range(_RECHECK_FRAMES + 1) if i * dt >= ready_s - 1e-9)
+        for delay in delays:
+            lamp = self._short_hook(frame, delay, fitted=margin is not None)
+            if lamp is None:
+                continue
+            if delay == 0.0 and ready_s <= 0.0:
+                return plan("hook", "relay", "landing_short_hook", lamp.dist_px, 0.0, 0.0), lamp
+            return plan("wait", "relay", "landing_short_window_ahead", lamp.dist_px, delay, delay), None
+
+        later = next((target for target in forecast.upcoming_px if _SHORT_HOOK_MAX_PX < target < bank), None)
+        if later is not None:
+            return plan("baseline", "relay", "landing_await_visible_lamp", later), None
+        return plan("baseline", "unknown", "landing_margin_short", bank), None
+
+    def _short_hook(self, frame: _LandingFrame, delay: float, *, fitted: bool) -> Chandelier | None:
+        speed = frame.forecast.speed_px_s
+        flight = frame.flight
+        cfg = self._cfg
+        if fitted and flight is not None and flight.observation_age_s <= frame.frame_s:
+            y, vy = predict_ballistic_y(
+                flight.feet_y, flight.vy_px_s, delay, flight.gravity_px_s2, flight.max_fall_vy_px_s,
+            )
+            lo, hi = _SHORT_HOOK_MIN_PX, _SHORT_HOOK_MAX_PX
+        elif not fitted and frame.measured_descent is not None:
+            y, vy = self._fall(*frame.measured_descent, delay)
+            lo, hi = 21.0, 90.0
+        else:
+            return None
+        if not 267.0 <= y <= 348.0 or not 155.0 <= vy <= 800.0:
+            return None
+
+        lags = (
+            replace(cfg, grapple_input_lag_s=max(0.0, cfg.grapple_input_lag_s - _SHORT_HOOK_LAG_PAD_S)),
+            replace(cfg, grapple_input_lag_s=cfg.grapple_input_lag_s + _SHORT_HOOK_LAG_PAD_S),
+        )
+        fast_speed = self._fast_speed(speed)
+        extension_s = _SHORT_HOOK_EXTENSION_RESERVE_S
+        first_reach_s = delay + lags[-1].grapple_input_lag_s + extension_s
+        # The more forward hand seen with a steep claw leaves less room on
+        # the right of the lamp. Reserve extension time after the late input,
+        # moving the lamp at the fast end of the measured scroll.
+        claw_x = (self._ref_x + max(cfg.grapple_hand_dx_px, _SHORT_HOOK_FORWARD_HAND_PX)
+                  + cfg.grapple_claw_vx_px_s * extension_s)
+        for lamp in frame.lamps:
+            distance = lamp.dist_px - speed * delay
+            width = max(_LAMP_WIDTH, lamp.bbox.w)
+            right = lamp.bbox.x2 - 0.12 * width - _SHORT_HOOK_INSET_PX
+            if not lo <= distance <= hi or right - fast_speed * first_reach_s < claw_x:
+                continue
+            # These are short casts across the still-visible right half of a
+            # lamp. A left crop cannot extend the hitbox towards the claw.
+            if all(
+                (hit := _ray_chandelier_contact(
+                    y + sign * (5.0 + 45.0 * delay), vy + sign * 75.0, scroll, self._ref_x,
+                    _move_lamp(lamp, scroll * delay), config, 420.0,
+                    catch_top_ratio=0.12, inset_px=_SHORT_HOOK_INSET_PX,
+                )) is not None and hit <= _SHORT_HOOK_CONTACT_S
+                for config in lags
+                for scroll in (self._slow_speed(speed), fast_speed)
+                for sign in (-1, 1)
+            ):
+                return lamp
+        return None
 
     def _pose(self, ts: TrackedState, vy: float) -> _Pose | None:
         p = ts.perception

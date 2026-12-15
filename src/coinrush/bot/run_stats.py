@@ -20,7 +20,14 @@ from coinrush.bot.config import (
     LampPlanningMode,
     RushPlanningMode,
 )
-from coinrush.bot.flight_log import CLIFF_ACTIONS, CLIFF_EXAMPLES_PER_KIND, FlightRecorder, RecordedEvent, TraceEntry
+from coinrush.bot.flight_log import (
+    CLIFF_ACTIONS,
+    CLIFF_EXAMPLES_PER_KIND,
+    FlightRecorder,
+    RecordedEvent,
+    TraceEntry,
+    cliff_landing_fields,
+)
 from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision
@@ -349,9 +356,21 @@ class CliffPlanningStats:
         blocked_by: str | None = None, input_action: str | None = None,
     ) -> None:
         examples = self._examples.setdefault((input_action or plan.action, outcome), [])
+        landing = cliff_landing_fields(
+            getattr(plan, "landing_bank_px", None), getattr(plan, "landing_margin_px", None),
+            getattr(plan, "flight_samples", None),
+        )
         if len(examples) >= CLIFF_EXAMPLES_PER_KIND:
             self._omitted += 1
-            return
+            if outcome != "executed" or plan.action != "hook" or landing["landing_bank_px"] is None:
+                return
+            # Prefer a verified terminal intervention over an ordinary hook
+            # example when the executed hook group has already filled up.
+            replace_at = next((i for i in reversed(range(len(examples)))
+                               if examples[i]["landing_bank_px"] is None), None)
+            if replace_at is None:
+                return
+            del examples[replace_at]
         examples.append({
             "action": plan.action,
             "executed": outcome == "executed",
@@ -368,6 +387,7 @@ class CliffPlanningStats:
             "launch_delay_ms": _rounded(getattr(plan, "launch_delay_s", None), 1000),
             "observed_lamps": getattr(plan, "observed_lamps", None),
             "template_support": getattr(plan, "template_support", None),
+            **landing,
         })
 
     def summary(self) -> dict | None:

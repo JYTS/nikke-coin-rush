@@ -669,6 +669,18 @@ _CLIFF_BLOCK_LABELS = {
 }
 
 
+def cliff_landing_fields(bank_px: object, margin_px: object, samples: object) -> dict:
+    """Normalize optional evidence without treating a missing reading as zero."""
+    bank = _nonnegative_number(bank_px) if type(bank_px) in (int, float) else None
+    margin = _finite_number(margin_px) if type(margin_px) in (int, float) else None
+    # Ordinary plans default to zero samples. A zero on a recorded landing
+    # assessment represents the short descent fallback without a fitted arc.
+    count = samples if type(samples) is int and samples >= 0 else None
+    if count == 0 and bank is None and margin is None:
+        count = None
+    return {"landing_bank_px": bank, "landing_margin_px": margin, "flight_samples": count}
+
+
 def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -710,12 +722,18 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
                 "speed_trusted": entry.get("speed_trusted") if type(entry.get("speed_trusted")) is bool else None,
                 "observed_lamps": _opt_int(entry.get("observed_lamps")),
                 "template_support": _opt_int(entry.get("template_support")),
+                **cliff_landing_fields(
+                    entry.get("landing_bank_px"), entry.get("landing_margin_px"), entry.get("flight_samples"),
+                ),
             })
     if brief:
         by_action: dict[tuple[str, bool], dict] = {}
         for entry in examples:
             key = (entry["baseline_input"] or entry["action"], entry["blocked_by"] is not None)
-            if key not in by_action or entry["executed"] or not by_action[key]["executed"]:
+            previous = by_action.get(key)
+            if previous is None or (entry["executed"], entry["landing_bank_px"] is not None) >= (
+                previous["executed"], previous["landing_bank_px"] is not None,
+            ):
                 by_action[key] = entry
         examples = sorted(by_action.values(), key=lambda entry: entry["at_ms"] or 0)
     return {
@@ -875,6 +893,15 @@ def cliff_planning_example_text(example: dict) -> str:
     if start is not None or end is not None:
         window = " ～ ".join(f"{value:g}" if value is not None else "未知" for value in (start, end))
         fields.append(f"相对窗口 {window} ms")
+    landing = cliff_landing_fields(
+        example.get("landing_bank_px"), example.get("landing_margin_px"), example.get("flight_samples"),
+    )
+    if (bank := landing["landing_bank_px"]) is not None:
+        fields.append(f"距岸 {bank:g} px")
+    if (margin := landing["landing_margin_px"]) is not None:
+        fields.append(f"预计余量 {margin:g} px")
+    if (samples := landing["flight_samples"]) is not None:
+        fields.append(f"轨迹样本 {samples} 帧")
     if (at := example["at_ms"]) is not None:
         fields.append(f"局内 {at:g} ms")
     return " · ".join(fields)
