@@ -28,6 +28,7 @@ from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import Chandelier, GameState
 
 ROUTES = ("baseline", "early_release", "reserve_far")
+_POLICY_ROUTES = {"release": "release", "shadow": "route", "active": "route", "rolling": "rolling"}
 DEFAULT_SEEDS = (1200, 1201, 1202, 2401, 2402)
 LAUNCH_SPEEDS = (520, 735, 810)
 HEIGHT_STUDY_EXTRA_LAUNCH = 905
@@ -321,8 +322,8 @@ class _RoutePolicy:
         self._route = route
         self._cfg = replace(cfg)
         self._policy = BotPolicy(self._cfg, ref_player_x=_VISION.ref_player_x, rng=rng)
-        if route in ("dynamic", "release", "shadow", "active"):
-            strategy = "release" if route in ("dynamic", "release") else "route"
+        strategy = "release" if route == "dynamic" else _POLICY_ROUTES.get(route)
+        if strategy is not None:
             self._policy.enable_lamp_planning(_VISION, library, active=route != "shadow", strategy=strategy)
         self._attempts = 0
         self._release_t: float | None = None
@@ -336,14 +337,12 @@ class _RoutePolicy:
             trace.frames.append((ts, decision))
         if decision.reason == "grapple_release":
             trace.release_frames.append(frame)
-        if self._route in ("dynamic", "release", "shadow", "active"):
-            if (plan := self._policy.last_lamp_plan) is not None:
-                trace.plans.append(_PlanEvent(
-                    frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
-                ))
-        if isinstance(trace, _HookTrace) and self._route in ("shadow", "active"):
-            if (cliff_plan := self._policy.last_cliff_plan) is not None:
-                trace.cliff_plans[frame] = {**asdict(cliff_plan), "frame": frame, "decision_reason": decision.reason}
+        if (plan := self._policy.last_lamp_plan) is not None:
+            trace.plans.append(_PlanEvent(
+                frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
+            ))
+        if isinstance(trace, _HookTrace) and (cliff_plan := self._policy.last_cliff_plan) is not None:
+            trace.cliff_plans[frame] = {**asdict(cliff_plan), "frame": frame, "decision_reason": decision.reason}
 
     def step(self, ts: TrackedState) -> ActionDecision:
         self.reserved_this_frame = False
@@ -390,9 +389,10 @@ class _RoutePolicy:
 
 
 def simulate(case: RouteCase, launch_speed: int, seed: int, route: str) -> RouteResult:
-    if route not in ROUTES:
+    if route not in ROUTES and route not in _POLICY_ROUTES:
         raise ValueError(f"unknown route: {route}")
-    return _simulate(case, launch_speed, seed, route)
+    trace = _HookTrace() if route in _POLICY_ROUTES else None
+    return _simulate(case, launch_speed, seed, route, trace=trace)
 
 
 def _simulate(
@@ -440,10 +440,7 @@ def _simulate(
     cfg = BotConfig(default_vx_px_s=case.speed_px_s) if hook_trace is None else BotConfig()
     tracker = PerceptionTracker(cfg, _VISION)
     policy_rng = random.Random(seed + 2_000_000)
-    policy = (
-        _RoutePolicy(route, cfg, policy_rng, library=library)
-        if route in ("dynamic", "release", "shadow", "active") else _RoutePolicy(route, cfg, policy_rng)
-    )
+    policy = _RoutePolicy(route, cfg, policy_rng, library=library)
     if hook_trace is not None:
         hook_trace.initial_rng_state = hash(policy_rng.getstate())
         # Retain the normal jitter distributions. A route that uses additional

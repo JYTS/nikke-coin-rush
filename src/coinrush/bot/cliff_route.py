@@ -558,18 +558,20 @@ class CliffRoutePlanner:
                 return False
         return True
 
-    def observed_pull_up(self, shot_t: float) -> bool:
+    def observed_pull_up_vy(self, shot_t: float) -> float | None:
         if len(self._recent_poses) < 3:
-            return False
+            return None
         oldest, previous, current = tuple(self._recent_poses)[-3:]
-        return (
+        if not (
             oldest.t > shot_t and oldest.center_y - current.center_y >= 6.0
             and all(
                 -1100.0 * (after.t - before.t) - 8.0 <= after.center_y - before.center_y < 0.0
                 and abs(after.x - before.x) <= 10.0 + 240.0 * (after.t - before.t)
                 for before, after in ((oldest, previous), (previous, current))
             )
-        )
+        ):
+            return None
+        return (current.center_y - previous.center_y) / (current.t - previous.t)
 
     def air_plan(
         self, frame: _RouteFrame, baseline_lamp: Chandelier | None, ready_s: float,

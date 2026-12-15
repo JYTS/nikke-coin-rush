@@ -13,7 +13,7 @@ from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.tracker import TrackedState
+from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
@@ -1313,8 +1313,8 @@ def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
         assert policy.last_cliff_action_plan is None
 
 
-@pytest.mark.parametrize("observed_bank", [True, False])
-def test_rolling_release_requires_active_mode_and_a_confirmed_visible_shore(observed_bank):
+@pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
+def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
     speed = 510.0
     cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
     route, shadow, active = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(3)]
@@ -1324,10 +1324,23 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_visible_shore(obse
     for tick in range(11):
         t = tick * _DT
         feet = 414.0 + 310.0 * min(t, 0.1) - 260.0 * max(0.0, t - 0.1)
-        frame = _frame(tick, feet, 310.0 if t < 0.1 else -260.0, -180, (_lamp(205.0 - speed * t, 253),))
-        bank_x = round(_REF + 300.0 - speed * t) if observed_bank else _RIGHT
+        vy = 310.0 if t < 0.1 else -260.0
+        if shore == "weak_rise" and tick >= 7:
+            feet, vy = 424.5 + 3.0 * (10 - tick), -115.0
+        frame = _frame(tick, feet, vy, -180, (_lamp(205.0 - speed * t, 253),))
+        bank_x = _RIGHT if shore == "unseen" else round(_REF + 300.0 - speed * t)
+        cliffs = (CliffSegment(370, bank_x),)
+        obstacles = ()
+        player = frame.perception.player
+        if shore == "narrow":
+            cliffs += (CliffSegment(bank_x + 86, _RIGHT),)
+        if shore == "laser" and tick == 10:
+            bbox = BBox(bank_x + 105, 530, bank_x + 128, 552)
+            obstacles = (Obstacle("laser", bbox, bbox.x1 - _REF),)
+        if shore == "occluded" and tick == 10:
+            player = replace(player, bbox=None, detected=False, feet_y=None)
         frame = replace(frame, vx_px_s=speed, perception=replace(
-            frame.perception, cliffs=(CliffSegment(370, bank_x),),
+            frame.perception, cliffs=cliffs, obstacles=obstacles, player=player,
         ))
         ordinary = route.step(frame)
         assert shadow.step(frame) == ordinary
@@ -1338,7 +1351,7 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_visible_shore(obse
             assert decision == ordinary == ActionDecision(True, "GRAPPLING", "grapple_hold")
 
     assert ordinary == ActionDecision(True, "GRAPPLING", "grapple_hold")
-    if observed_bank:
+    if shore == "clear":
         assert decision == ActionDecision(False, "AIRBORNE", "grapple_release")
         planned = shadow.last_cliff_action_plan
         assert planned is not None and not planned.applied
@@ -1350,6 +1363,34 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_visible_shore(obse
     else:
         assert decision == ordinary
         assert active.last_cliff_action_plan is None
+
+
+@pytest.mark.parametrize(
+    ("fixtures", "bank", "end", "speed", "feet", "vy", "rise_bounds"),
+    [
+        ("no_boost", 172, _RIGHT - _REF, 510.0, 424.5, -115.0, (-190.0, -40.0)),
+        ("fixed_810", 100, 430, 760.0, 275.5, -0.85 * 810.0, (-375.0, -225.0)),
+    ],
+)
+def test_rolling_shore_rejects_early_fall_and_late_landing(fixtures, bank, end, speed, feet, vy, rise_bounds):
+    cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
+    route = CliffRoutePlanner(cfg, _REF, -1080.0)
+    planner = CliffActionPlanner(route)
+    ts = _frame(10, feet, -115.0 if fixtures == "no_boost" else -300.0, -180, ())
+    cliffs = (CliffSegment(370, _REF + bank),)
+    if _REF + end < _RIGHT:
+        cliffs += (CliffSegment(_REF + end, _RIGHT),)
+    ts = replace(ts, vx_px_s=speed, perception=replace(ts.perception, cliffs=cliffs))
+    forecast = _Forecast(speed_px_s=speed, bank_px=bank)
+    frame = _RouteFrame(ts, forecast, _DT, feet, ts.vy_px_s, ())
+
+    edge = bank if fixtures == "no_boost" else end
+    edge_y, _ = predict_ballistic_y(feet, vy, edge / speed, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
+    if fixtures == "no_boost":
+        assert edge_y > ts.floor_y
+    else:
+        assert edge_y < ts.floor_y
+    assert planner._release_landing(frame, feet - 27.5, 0.0, *rise_bounds) is None
 
 
 @pytest.mark.parametrize(("hint_px", "support", "target_px"), [(190.0, 3, 190.0), (260.0, 3, 75.0), (190.0, 2, 75.0)])

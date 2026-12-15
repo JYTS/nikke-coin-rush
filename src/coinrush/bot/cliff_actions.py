@@ -7,8 +7,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
-from coinrush.bot.lamp_planner import _release_pose
-from coinrush.bot.tracker import TrackedState
+from coinrush.bot.lamp_planner import _CENTER_TO_FEET_PX, _release_pose
+from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 
 if TYPE_CHECKING:
     from coinrush.bot.cliff_route import CliffRoutePlanner, _RouteFrame
@@ -20,6 +20,11 @@ _SAMPLE_S = 0.040
 _MAX_SHOT_S = _HORIZON_S - 0.170  # Reserve the full claw simulation after a predicted input.
 _LANDING_CLEARANCE_PX = 18.0
 _MAX_RELEASE_PROJECTION_S = 0.425
+_MANUAL_BOOST_VY_PX_S = -150.0
+_RELEASE_VY_PAD_PX_S = 75.0
+# Manual release bounds from the fixed and height-based swing studies.
+_FIXED_BOOST_PX_S = (0.85 * 520.0, 0.85 * 810.0)
+_HEIGHT_BOOSTS = ((3500.0, 235.0), (4400.0, 225.0))
 _ACTION = Literal["jump", "hook", "release", "land"]
 CliffActionPhase = Literal["approach", "first_hook", "relay"]
 
@@ -166,8 +171,12 @@ class CliffActionPlanner:
             return None
         # A rising current pose by itself also occurs during a missed claw.
         # Confirm coherent recent pull-up before planning a release.
-        if not route.observed_pull_up(shot.t):
+        observed_vy = route.observed_pull_up_vy(shot.t)
+        if observed_vy is None:
             return None
+        rise_samples = (observed_vy, frame.vy, ts.vy_px_s)
+        fastest_rise = min(rise_samples) - _RELEASE_VY_PAD_PX_S
+        slowest_rise = max(rise_samples) + _RELEASE_VY_PAD_PX_S
 
         speed = frame.forecast.speed_px_s
         attached_px = shot.target_px - 0.5 * (shot.scroll + speed) * held_s
@@ -182,7 +191,7 @@ class CliffActionPlanner:
         for delay in delays:
             center_y = max(235.0, ts.perception.player.bbox.cy + max(-550.0, frame.vy) * delay)
             release = CliffAction("release", delay, delay)
-            land = self._release_landing(frame, center_y, delay)
+            land = self._release_landing(frame, center_y, delay, fastest_rise, slowest_rise)
             if land is not None:
                 return CliffActionPlan((release, land))
             earliest = max(cfg.grapple_release_cooldown_s, jump_ready_s - delay, frame.frame_s)
@@ -219,23 +228,62 @@ class CliffActionPlanner:
             return None
         return CliffAction("hook", min(fixed[1], fitted[1]), max(fixed[2], fitted[2]), fixed[0].dist_px)
 
-    def _release_landing(self, frame: _RouteFrame, center_y: float, delay: float) -> CliffAction | None:
-        # Require an early bank crossing within the calibrated release arc,
-        # then verify that both full projections reach the visible shore.
+    def _release_landing(
+        self, frame: _RouteFrame, center_y: float, delay: float, fastest_rise: float, slowest_rise: float,
+    ) -> CliffAction | None:
+        route, ts = self._route, frame.ts
+        cfg = route._cfg
         bank = frame.forecast.bank_px
-        if bank is None or (bank + _LANDING_CLEARANCE_PX) / self._route._slow_speed(
-            frame.forecast.speed_px_s,
-        ) > delay + _MAX_RELEASE_PROJECTION_S:
+        ref_x = route._ref_x
+        if not (
+            bank is not None and 0.0 < bank < ts.obstacle_right_limit_x - ref_x
+            and any(gap.x1 <= ref_x and abs(gap.x2 - ref_x - bank) <= 4.0 for gap in ts.perception.cliffs)
+            and (bank + _LANDING_CLEARANCE_PX) / route._slow_speed(frame.forecast.speed_px_s)
+            <= delay + _MAX_RELEASE_PROJECTION_S
+        ):
             return None
+
         landings = []
-        for height_based in (False, True):
-            for pad in (-6.0, 6.0):
-                land = self._landing(
-                    frame, delay, lambda t: _release_pose(center_y + pad, t, height_based)[0],
-                )
+        # If the latest plausible rise cannot guarantee the manual boost,
+        # both ends of the unboosted arc must fit the visible landing strip.
+        # A delayed release can cross the threshold as the rise slows.
+        boost_cutoff_now = _MANUAL_BOOST_VY_PX_S - cfg.gravity_px_s2 * delay
+        upper_feet = min(frame.y, ts.eff_feet_y) - 6.0
+        lower_feet = max(frame.y, ts.eff_feet_y) + 6.0
+        if slowest_rise >= boost_cutoff_now:
+            for feet, vy in ((upper_feet, max(fastest_rise, boost_cutoff_now)), (lower_feet, slowest_rise)):
+                land = self._landing(frame, delay, lambda t: route._fall(feet, vy, delay + t)[0])
                 if land is None:
                     return None
                 landings.append(land)
+
+        if fastest_rise < boost_cutoff_now:
+            offset = center_y - ts.perception.player.bbox.cy
+            # Bound start height and launch speed independently. With a
+            # height-based launch the slower rise depends on the higher feet.
+            high = min(upper_feet + offset, center_y + _CENTER_TO_FEET_PX - 6.0)
+            low = max(lower_feet + offset, center_y + _CENTER_TO_FEET_PX + 6.0)
+            slow_boost, fast_boost = _FIXED_BOOST_PX_S
+            profiles = [
+                (cfg.gravity_px_s2, slow_boost, fast_boost),
+                (5000.0, 680.0, 680.0),  # Existing short-term empirical model.
+            ]
+            for gravity, apex in _HEIGHT_BOOSTS:
+                apex_feet = apex + _CENTER_TO_FEET_PX
+                profiles.append((
+                    gravity, math.sqrt(2.0 * gravity * max(0.0, high - apex_feet)),
+                    math.sqrt(2.0 * gravity * max(0.0, low - apex_feet)),
+                ))
+            for gravity, weak_boost, strong_boost in profiles:
+                fastest = min(fastest_rise, -strong_boost)
+                slowest = min(slowest_rise + cfg.gravity_px_s2 * delay, _MANUAL_BOOST_VY_PX_S, -weak_boost)
+                for feet, vy in ((high, fastest), (low, slowest)):
+                    land = self._landing(frame, delay, lambda t: predict_ballistic_y(
+                        feet, vy, t, gravity, cfg.max_fall_vy_px_s,
+                    )[0])
+                    if land is None:
+                        return None
+                    landings.append(land)
         return replace(landings[0], earliest_s=min(land.earliest_s for land in landings),
                        latest_s=max(land.latest_s for land in landings))
 
