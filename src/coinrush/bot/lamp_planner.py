@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_layout import _LAMP_WIDTH
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.types import Chandelier, GameState
 
@@ -22,6 +23,8 @@ _HELD_LAMP_TAIL_PX = 100.0
 _POSE_PAD_PX = 6.0
 _SCROLL_PAD_RATIO = 0.035
 _MIN_LAMP_SEPARATION_PX = 105.0
+_TEMPLATE_MEMORY_S = 0.18
+_TEMPLATE_POSITION_PAD_PX = 35.0
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class LampPlan:
     target_px: float | None = None
     wait_s: float | None = None
     expected_px: tuple[float, float] | None = None
+    template_support: int = 0
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,17 @@ class _Pose:
     center_y: float
     center_x: float
     scroll: float
+
+
+@dataclass(frozen=True)
+class _TemplateHint:
+    spacing: tuple[float, float]
+    support: int
+    first_px: float
+    hint_t: float
+    last_t: float
+    edge_x: int
+    lamp_count: int
 
 
 @dataclass(frozen=True)
@@ -81,7 +96,7 @@ def _ray_intercepts_chandelier(
         if x_claw > cx2 - x_pad_r and vx + cfg.grapple_claw_vx_px_s > 0.0:
             # The claw and lamp only move farther apart after passing this edge.
             return False
-        if cx1 + x_pad_l <= x_claw:
+        if cx1 + x_pad_l <= x_claw <= cx2 - x_pad_r:
             y_claw = (y_feet - cfg.grapple_hand_dy_px) - claw_slope * (x_claw - x_hand)
             if y_catch_lo <= y_claw <= y_catch_hi:
                 return True
@@ -124,8 +139,12 @@ class LampPlanner:
         self.reset()
 
     def reset(self) -> None:
-        self._poses.clear()
+        self._clear_hold_samples()
         self._shot: tuple[float, float, float, float] | None = None
+
+    def _clear_hold_samples(self) -> None:
+        self._poses.clear()
+        self._template_hint: _TemplateHint | None = None
 
     def start_hold(self, ts: TrackedState, aimed_lamp: Chandelier | None, aim_vy: float) -> None:
         self.reset()
@@ -149,12 +168,12 @@ class LampPlanner:
             or p.has_ground_under_player or ts.grounded or p.obstacles
             or not (horizon.open_cliff or horizon.bank_px is not None) or self._shot is None
         ):
-            self._poses.clear()
+            self._clear_hold_samples()
             return None
 
         pose = _trusted_pose(ts, self._ref_x)
         if pose is None:
-            self._poses.clear()
+            self._clear_hold_samples()
             return LampPlan("baseline", "unknown", "untrusted_player")
         if self._poses:
             dt = pose.t - self._poses[-1].t
@@ -166,8 +185,9 @@ class LampPlanner:
                 or abs(pose.center_y - previous.center_y) > 8.0 + 1100.0 * dt
                 or abs(pose.center_x - previous.center_x) > 10.0 + 310.0 * dt
             ):
-                self._poses.clear()
+                self._clear_hold_samples()
         self._poses.append(pose)
+        hint = self._observe_template(ts, horizon)
         if hold_s < cfg.grapple_min_hold_s:
             return None
 
@@ -214,7 +234,8 @@ class LampPlanner:
                 spacing = horizon.spacing_px
                 if spacing is not None and attached_px + spacing[0] > 0.0:
                     expected = (attached_px + spacing[0], attached_px + spacing[1])
-                    return LampPlan("baseline", "relay", "await_visible_template_lamp", expected_px=expected)
+                    return LampPlan("baseline", "relay", "await_visible_template_lamp",
+                                    expected_px=expected, template_support=horizon.support)
             return LampPlan("baseline", "unknown", "no_visible_relay")
 
         frame_s = max(0.016, frame_s)
@@ -239,16 +260,71 @@ class LampPlanner:
         for delay, window in zip(delays[1:-1], near_windows[1:-1]):
             if window.reliable:
                 return LampPlan("baseline", "relay", "recheck_after_more_hold", target_px=near.dist_px, wait_s=delay)
-        if near_windows[0].reliable:
-            return LampPlan("release", "relay", "relay_window_better_now", target_px=near.dist_px)
-
-        # A farther route is only a reason to watch another real lamp. The
-        # ordinary airborne policy still owns target selection and claw input.
-        if not any(window.possible for window in near_windows):
+        # A safe farther window on the ordinary timing can preserve more
+        # progress when the ordinary timing has no near shot. Evaluate it
+        # before committing to the near relay. Actual aiming stays unchanged.
+        if not near_windows[-1].possible:
             for far in lamps[1:]:
                 if self._window(ts, far, pose.center_y, observed_vy, baseline_delay, frame_s, jump_ready_s).reliable:
                     return LampPlan("baseline", "skip", "far_window_without_near_window", target_px=far.dist_px)
-        return LampPlan("baseline", "relay", "no_robust_improvement", target_px=near.dist_px)
+
+        if not near_windows[0].reliable:
+            return LampPlan("baseline", "relay", "no_robust_improvement", target_px=near.dist_px)
+        if hint is None:
+            return LampPlan("release", "relay", "relay_window_better_now", target_px=near.dist_px)
+
+        expected = (attached_px + hint.spacing[0], attached_px + hint.spacing[1])
+        real_dist = near.dist_px
+        if near.bbox.x2 >= ts.obstacle_right_limit_x - 3:
+            # A cut box shifts its reported center left. Use the edge to
+            # compare spacing, and leave the actual seen box as the ray target.
+            real_dist = near.bbox.x1 + _LAMP_WIDTH / 2 - self._ref_x
+        if not expected[0] - _TEMPLATE_POSITION_PAD_PX <= real_dist <= expected[1] + _TEMPLATE_POSITION_PAD_PX:
+            return LampPlan("baseline", "relay", "visible_spacing_conflicts_with_template",
+                            target_px=near.dist_px, expected_px=expected, template_support=hint.support)
+        return LampPlan("release", "relay", "relay_window_better_now", target_px=near.dist_px,
+                        expected_px=expected, template_support=hint.support)
+
+    def _observe_template(self, ts: TrackedState, horizon: LampHorizon) -> _TemplateHint | None:
+        count = horizon.observed_lamps
+        first = horizon.first_px
+        if not horizon.open_cliff or first is None or count not in (1, 2):
+            self._template_hint = None
+            return None
+        has_support = count == 1 and horizon.spacing_px is not None and horizon.support >= 3
+        if self._template_hint is None and not has_support:
+            return None
+
+        gap = next(
+            (gap for gap in ts.perception.cliffs
+             if gap.x1 <= self._ref_x < gap.x2 and gap.x2 >= ts.obstacle_right_limit_x),
+            None,
+        )
+        if gap is None:
+            self._template_hint = None
+            return None
+
+        previous = self._template_hint
+        if previous is not None:
+            dt = ts.t - previous.last_t
+            if (
+                not 0.0 < dt <= 0.060 or ts.t - previous.hint_t > _TEMPLATE_MEMORY_S
+                or abs(first - previous.first_px) > _TEMPLATE_POSITION_PAD_PX
+                or not -6.0 <= previous.edge_x - gap.x1 <= ts.vx_px_s * dt + 20.0
+                or count < previous.lamp_count
+            ):
+                previous = self._template_hint = None
+
+        if has_support and horizon.spacing_px is not None:
+            self._template_hint = _TemplateHint(
+                horizon.spacing_px, horizon.support, first, ts.t, ts.t, gap.x1, count,
+            )
+            return None
+        if previous is None:
+            return None
+
+        self._template_hint = replace(previous, last_t=ts.t, edge_x=gap.x1, lamp_count=count)
+        return self._template_hint if count == 2 else None
 
     def _shore_clear(self, ts: TrackedState, horizon: LampHorizon, y: float) -> bool:
         bank = horizon.bank_px

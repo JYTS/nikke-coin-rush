@@ -8,7 +8,7 @@ from types import ModuleType
 import pytest
 
 from coinrush.bot.config import BotConfig
-from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.policy import ActionDecision, BotPolicy, _ray_intercepts_chandelier
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
@@ -38,6 +38,8 @@ class _FakeHorizonTracker:
         self.resets = 0
         self.bank: float | None = None
         self.spacing: tuple[float, float] | None = None
+        self.first_px: float | None = None
+        self.count = 1
 
     def reset(self) -> None:
         self.resets += 1
@@ -47,8 +49,8 @@ class _FakeHorizonTracker:
         visible = tuple(lamp for lamp in ts.valid_chandeliers if lamp.dist_px >= 55)
         return _Horizon(
             visible, self.bank is None, self.bank,
-            80.0 if self.spacing is not None else None, self.spacing,
-            3 if self.spacing is not None else 0, 1,
+            self.first_px if self.spacing is None else 80.0, self.spacing,
+            3 if self.spacing is not None else 0, self.count,
         )
 
 
@@ -310,3 +312,66 @@ def test_optional_planning_errors_preserve_release_and_cooldown(
     assert active.last_lamp_plan is None
     paused = replace(close_target, perception=replace(close_target.perception, state=GameState.PAUSED))
     assert active.step(paused) == baseline.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+
+
+def test_reliable_far_window_competes_with_near_early_release(fake_horizon: None) -> None:
+    near_only, with_far = [BotPolicy(BotConfig(enable_human_jitter=False)) for _ in range(2)]
+    for policy in (near_only, with_far):
+        policy.enable_lamp_planning(_VISION)
+        _grapple(policy, 350, 160)
+        policy._lamp_planning_active = True
+
+    frame = _hold_frame(12, 350, 160)
+    assert near_only.step(frame).reason == "grapple_release"
+
+    lamps = frame.valid_chandeliers + (_lamp(430),)
+    both = replace(frame, valid_chandeliers=lamps, perception=replace(frame.perception, chandeliers=lamps))
+    assert with_far.step(both).reason == "grapple_hold"
+    plan = with_far.last_lamp_plan
+    assert plan is not None
+    assert (plan.action, plan.route, plan.target_px, plan.applied) == ("baseline", "skip", 430.0, False)
+
+
+@pytest.mark.parametrize(("spacing", "reason", "action"), [
+    ((435.0, 475.0), "relay_window_better_now", "release"),
+    ((520.0, 555.0), "visible_spacing_conflicts_with_template", "baseline"),
+])
+def test_first_lamp_template_cross_checks_newly_confirmed_second(
+    fake_horizon: None, spacing: tuple[float, float], reason: str, action: str,
+) -> None:
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION)
+    tracker = policy._lamp_horizon
+    tracker.spacing = spacing
+    _grapple(policy, 355, 415)
+    tracker.spacing, tracker.first_px, tracker.count = None, 80.0, 2
+    policy._lamp_planning_active = True
+
+    decision = policy.step(_hold_frame(12, 355, 415))
+    plan = policy.last_lamp_plan
+    assert plan is not None
+    assert (plan.action, plan.reason, plan.template_support) == (action, reason, 3)
+    assert plan.expected_px == pytest.approx((spacing[0] - 45.0, spacing[1] - 45.0))
+    assert plan.applied == (action == "release")
+    assert decision.reason == ("grapple_release" if plan.applied else "grapple_hold")
+
+
+def test_template_handoff_rejects_a_cliff_edge_discontinuity(fake_horizon: None) -> None:
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION)
+    tracker = policy._lamp_horizon
+    tracker.spacing = (520.0, 555.0)
+    _grapple(policy, 355, 415)
+    tracker.spacing, tracker.first_px, tracker.count = None, 80.0, 2
+    frame = _hold_frame(12, 355, 415)
+    changed = replace(frame.perception, cliffs=(CliffSegment(390, 908),))
+    assert policy.step(replace(frame, perception=changed)).reason == "grapple_hold"
+    plan = policy.last_lamp_plan
+    assert plan is not None and plan.action == "release"
+    assert plan.template_support == 0 and plan.expected_px is None
+
+
+def test_shared_ray_preserves_right_bound_at_zero_relative_speed() -> None:
+    lamp = Chandelier(BBox(350, 231, 390, 333), 370, 333, -75.0)
+    cfg = BotConfig()
+    assert not _ray_intercepts_chandelier(330, 0, -cfg.grapple_claw_vx_px_s, _REF, lamp, cfg, 560.0)
