@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from coinrush.bot.cliff_route import _MIN_FRAME_S
 from coinrush.bot.lamp_planner import _CENTER_TO_FEET_PX, _release_pose
 from coinrush.bot.laser_handoff import _STEEP_CLAW, _contact_time
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
@@ -30,6 +31,7 @@ _HEIGHT_BOOSTS = ((3500.0, 235.0), (4400.0, 225.0))
 _TERMINAL_LAG_OFFSETS_S = (-0.010, 0.0, 0.010, 0.020)
 _TERMINAL_CONTACT_LIMIT_S = 0.085
 _TERMINAL_LAMP_INSET_PX = 2.0
+_TERMINAL_FRAME_PROBE_S = 0.004
 _ACTION = Literal["jump", "hook", "release", "land"]
 _TerminalRelayReason = Literal["rolling_terminal_relay", "rolling_terminal_last_chance"]
 CliffActionPhase = Literal["approach", "first_hook", "relay"]
@@ -191,7 +193,8 @@ class CliffActionPlanner:
             if support == 4:
                 reason = "rolling_terminal_relay"
             elif support >= 2 and all(
-                self._terminal_window_closes(frame, near) for near in frame.lamps if near.dist_px <= 112.0
+                self._terminal_window_closes(frame, flight, near, fast_speed, support)
+                for near in frame.lamps if near.dist_px <= 112.0
             ):
                 reason = "rolling_terminal_last_chance"
             else:
@@ -201,7 +204,7 @@ class CliffActionPlanner:
         return None
 
     def _terminal_support(
-        self, frame: _LandingFrame, flight: FlightEstimate, lamp: Chandelier, fast_speed: float,
+        self, frame: _LandingFrame, flight: FlightEstimate, lamp: Chandelier, fast_speed: float, wait_s: float = 0.0,
     ) -> tuple[int, ...]:
         """Count pose and scroll trajectories spanning every delay for each claw shape."""
         route = self._route
@@ -209,13 +212,16 @@ class CliffActionPlanner:
         slow_speed = route._slow_speed(frame.forecast.speed_px_s)
         ordinary = (cfg.grapple_hand_dx_px, cfg.grapple_hand_dy_px, 1.0)
         delays = tuple(max(0.0, cfg.grapple_input_lag_s + offset) for offset in _TERMINAL_LAG_OFFSETS_S)
-        height_pad = 4.0 if flight.observation_age_s == 0.0 else 6.0
+        height_pad = 4.0 if wait_s or flight.observation_age_s == 0.0 else 6.0
+        y, vy = predict_ballistic_y(
+            flight.feet_y, flight.vy_px_s, wait_s, flight.gravity_px_s2, flight.max_fall_vy_px_s,
+        )
 
         def covers_delays(hand: tuple[float, float, float], scroll: float, sign: int) -> bool:
             return all(
                 (contact := _contact_time(
-                    cfg, lamp.bbox, route._ref_x, flight.feet_y + sign * height_pad,
-                    flight.vy_px_s + sign * 60.0, scroll, hand, lag, _TERMINAL_LAMP_INSET_PX,
+                    cfg, lamp.bbox, route._ref_x + scroll * wait_s, y + sign * height_pad,
+                    vy + sign * 60.0, scroll, hand, lag, _TERMINAL_LAMP_INSET_PX,
                 )) is not None and contact <= _TERMINAL_CONTACT_LIMIT_S
                 for lag in delays
             )
@@ -225,17 +231,34 @@ class CliffActionPlanner:
             for hand in (ordinary, _STEEP_CLAW)
         )
 
-    def _terminal_window_closes(self, frame: _LandingFrame, lamp: Chandelier) -> bool:
+    def _terminal_window_closes(
+        self, frame: _LandingFrame, flight: FlightEstimate, lamp: Chandelier, fast_speed: float, support: int,
+    ) -> bool:
         route = self._route
         cfg = route._cfg
         slow_scroll = route._slow_speed(frame.forecast.speed_px_s)
-        next_frame_s = 0.75 * frame.frame_s
         late_input_s = max(0.0, cfg.grapple_input_lag_s + _TERMINAL_LAG_OFFSETS_S[-1])
         forward_hand_x = route._ref_x + max(cfg.grapple_hand_dx_px, _STEEP_CLAW[0])
         visible_right_x = lamp.bbox.x2 - 0.12 * lamp.bbox.w - _TERMINAL_LAMP_INSET_PX
-        # Even with a faster frame and slower scroll, this claw would start
-        # beyond the lamp at the late input bound, regardless of body pose.
-        return forward_hand_x + slow_scroll * (next_frame_s + late_input_s) > visible_right_x
+        closes_s = (visible_right_x - forward_hand_x) / slow_scroll - late_input_s
+        frame_s = 0.75 * frame.frame_s
+        if closes_s >= frame_s:
+            return False
+        # Allow a shorter capture after a stall, using the same early
+        # allowance against the configured loop period as the last frame.
+        earliest_frame_s = max(_MIN_FRAME_S, min(frame_s, 0.75 / cfg.target_fps))
+        if closes_s < earliest_frame_s:
+            return True
+        # A slow capture can be followed by a frame at the usual cadence.
+        # Before the geometric deadline, look for a better window as soon
+        # as the route can accept a new observation.
+        span_s = closes_s - earliest_frame_s
+        probes = max(1, math.ceil(span_s / _TERMINAL_FRAME_PROBE_S))
+        return all(
+            min(self._terminal_support(frame, flight, lamp, fast_speed, earliest_frame_s + i * span_s / probes))
+            <= support
+            for i in range(probes + 1)
+        )
 
     def hold_plan(
         self, frame: _RouteFrame, baseline_wait_s: float, jump_ready_s: float,

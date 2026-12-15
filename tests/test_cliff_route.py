@@ -9,7 +9,7 @@ import pytest
 
 from coinrush.bot import falling_relay
 from coinrush.bot.cliff_actions import CliffActionHint, CliffActionPlanner
-from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame, _move_lamp
 from coinrush.bot.config import BotConfig
 from coinrush.bot.flight_estimate import FlightEstimate
 from coinrush.bot.lamp_layout import LampFeature, LampSample
@@ -1316,7 +1316,7 @@ def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
 
 @pytest.mark.parametrize("guard", [
     None, "cooldown", "stale", "prediction", "later_lamp", "ordinary_window", "shore",
-    "late_steep_claw", "better_next_frame", "last_chance",
+    "late_steep_claw", "better_next_frame", "last_chance", "shorter_than_cadence",
 ])
 def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_later_windows(guard):
     speed, bank = 786.0, 253.0
@@ -1330,6 +1330,10 @@ def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_lat
     elif guard == "better_next_frame":
         lamp, y, vy = _lamp(48.0), 288.0, 559.0
         speed, bank, dt, gravity = 866.0, 268.0, 0.023, 4400.0
+    elif guard == "shorter_than_cadence":
+        lamp = Chandelier(BBox(415, 252, 561, 325), 488.0, 325, 43.0)
+        y, vy = 290.9369, 581.3526
+        speed, bank, dt, gravity = 849.4712, 263.0, 0.02849, 4400.0
     ts = _frame(10, y, vy, -180.0, (lamp,))
     ts = replace(ts, vx_px_s=speed)
     prediction = _Forecast(speed_px_s=speed, bank_px=bank, open_cliff=False, visible=(lamp,))
@@ -1354,17 +1358,46 @@ def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_lat
     if guard == "late_steep_claw":
         assert planner._terminal_support(frame, flight, lamp, fast_speed) == (4, 0)
     if guard == "better_next_frame":
-        assert 2 <= min(planner._terminal_support(frame, flight, lamp, fast_speed)) < 4
-        assert not planner._terminal_window_closes(frame, lamp)
+        support = min(planner._terminal_support(frame, flight, lamp, fast_speed))
+        assert 2 <= support < 4
+        assert not planner._terminal_window_closes(frame, flight, lamp, fast_speed, support)
+    if guard == "shorter_than_cadence":
+        assert min(planner._terminal_support(frame, flight, lamp, fast_speed)) == 2
+        assert planner._terminal_support(frame, flight, lamp, fast_speed, 0.008) == (4, 4)
     recommendation = planner.terminal_relay(frame, landing, ready_s)
-    if guard not in (None, "last_chance"):
+    if guard not in (None, "last_chance", "shorter_than_cadence"):
         assert recommendation is None
     else:
         plan, target, reason = recommendation
         assert target is lamp
         hook, = plan.actions
         assert hook.kind == "hook" and hook.earliest_s == hook.latest_s == 0.0
-        assert reason == ("rolling_terminal_last_chance" if guard == "last_chance" else "rolling_terminal_relay")
+        assert reason == ("rolling_terminal_relay" if guard is None else "rolling_terminal_last_chance")
+
+
+def test_rolling_terminal_relay_preserves_the_better_frame_after_a_capture_gap():
+    speed = 510.0
+    lamp = Chandelier(BBox(407, 230, 543, 308), 475.0, 308, 30.0)
+    ts = replace(_frame(10, 265.0, 350.0, -180.0, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, bank_px=260.0, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(265.0, 350.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, forecast, flight, None, (lamp,), 0.048)
+    fast_speed = planner._route._fast_speed(speed)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed) == (2, 2)
+    assert planner.terminal_relay(frame, landing, 0.0) is None
+
+    elapsed = 0.020
+    next_lamp = _move_lamp(lamp, speed * elapsed)
+    y, vy = 272.6894, 418.94
+    next_ts = replace(_frame(11, y, vy, -180.0, (next_lamp,)), t=ts.t + elapsed, vx_px_s=speed)
+    next_forecast = replace(forecast, bank_px=249.8, visible=(next_lamp,))
+    next_flight = replace(flight, feet_y=y, vy_px_s=vy)
+    next_frame = _LandingFrame(next_ts, next_forecast, next_flight, None, (next_lamp,), elapsed)
+    assert planner._terminal_support(next_frame, next_flight, next_lamp, fast_speed) == (4, 4)
+    _, target, reason = planner.terminal_relay(next_frame, landing, 0.0)
+    assert target is next_lamp and reason == "rolling_terminal_relay"
 
 
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
