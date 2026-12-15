@@ -30,6 +30,7 @@ _CLIFF_EDGE_TOLERANCE = 38.0
 _CLIFF_ENTRY_LEAD = 150
 _GROUND_CONFIRM_S = 0.10
 _GROUND_MAX_GAP_S = 0.085
+_HANDOFF_BANK_MAX_AGE_S = _GROUND_CONFIRM_S + _GROUND_MAX_GAP_S
 _LAMP_WIDTH = 146.0
 _MIN_CLIPPED_WIDTH = 55
 _MIN_FULL_LAMP_WIDTH = 120
@@ -88,10 +89,33 @@ def _number(value: object) -> float:
 class _BankTrack:
     offset: float
     since: float
+    first_x: int
     hits: int = 1
 
     def confirmed(self, t: float) -> bool:
         return self.hits >= 3 and t - self.since >= _GROUND_CONFIRM_S
+
+    def corroborated(self, t: float, bank_x: int) -> bool:
+        # Matching the bank through a measured scroll also verifies its
+        # position before the longer landing debounce has elapsed.
+        return self.hits >= 3 and (
+            self.confirmed(t) or self.first_x - bank_x >= _BANK_POSITION_TOLERANCE
+        )
+
+
+@dataclass(frozen=True)
+class _BankEvidence:
+    cliff_start: float
+    edge: float
+    bank_x: float
+    t: float
+
+
+@dataclass
+class _VisibleEntry:
+    first_x: int
+    last_x: int
+    hits: int = 1
 
 
 @dataclass
@@ -102,6 +126,7 @@ class _CliffTrack:
     saw_entry: bool
     left_clipped: bool
     bank: _BankTrack | None = None
+    entry: _VisibleEntry | None = None
 
 
 @dataclass(frozen=True)
@@ -110,6 +135,8 @@ class _CliffView:
     edge: float
     gap: CliffSegment
     saw_entry: bool
+    left_clipped: bool
+    entry_confirmed: bool
     bank_px: float | None
 
 
@@ -120,13 +147,29 @@ class _CliffTimeline:
         self._left = vision.playfield_x1 + 4
         self._right = vision.playfield_x2 - 4
         self._ref = vision.ref_player_x
-        self._cliff: _CliffTrack | None = None
+        self.reset()
 
     def reset(self) -> None:
-        self._cliff = None
+        self._cliff: _CliffTrack | None = None
+        self._bank_evidence: _BankEvidence | None = None
+        self._travel = 0.0
+
+    def verified_bank(self, cliff_start: float | None, edge: float) -> float | None:
+        evidence = self._bank_evidence
+        if (evidence is None or evidence.cliff_start != cliff_start
+                or abs(evidence.edge - self._travel - edge) > _CLIFF_EDGE_TOLERANCE):
+            return None
+        return evidence.bank_x - self._travel
+
+    def _forget_bank(self, scene: _CliffTrack) -> None:
+        if self._bank_evidence is not None and self._bank_evidence.cliff_start == scene.start:
+            self._bank_evidence = None
 
     def update(self, ts: TrackedState, travel: float, dt: float) -> _CliffView | None:
         p = ts.perception
+        self._travel += travel
+        if self._bank_evidence is not None and ts.t - self._bank_evidence.t > _HANDOFF_BANK_MAX_AGE_S:
+            self._bank_evidence = None
         scene = self._cliff
         if scene is not None:
             scene.edge -= travel
@@ -134,21 +177,23 @@ class _CliffTimeline:
                 (item for item in p.cliffs if _matches_cliff_edge(item, scene.edge, self._left)),
                 key=lambda item: abs(item.x1 - max(scene.edge, self._left)), default=None,
             )
-            bank = scene.bank
+            bank_x = self.verified_bank(scene.start, scene.edge)
             crossed = False
-            if bank is not None and bank.confirmed(scene.last_seen):
-                bank_x = scene.edge + bank.offset
+            if bank_x is not None:
                 if gap is not None and gap.x2 <= self._ref:
-                    crossed = abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
+                    crossed = p.has_ground_under_player and abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
                 elif gap is None or gap.x2 >= self._right:
                     crossed = bank_x <= self._ref
-            if (crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S
-                    or (ts.t - scene.start) * 1000 > MAX_SCENE_MS):
-                self.reset()
-                scene = None
-            elif (gap is None or gap.x2 - gap.x1 < 55
-                  or not _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player)):
+            usable = (gap is not None and gap.x2 - gap.x1 >= 55
+                      and _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player))
+            timed_out = (ts.t - scene.start) * 1000 > MAX_SCENE_MS
+            if timed_out or (gap is not None and not usable and not crossed):
+                self._forget_bank(scene)
+            if crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S or timed_out:
+                self._cliff = scene = None
+            elif not usable:
                 scene.bank = None
+                scene.entry = None
                 return None
             else:
                 if gap.x1 <= self._left + 3:
@@ -168,7 +213,21 @@ class _CliffTimeline:
             )
         if dt > _GROUND_MAX_GAP_S:
             scene.bank = None
-        return _CliffView(scene.start, scene.edge, gap, scene.saw_entry, self._observe_bank(scene, gap, ts))
+            scene.entry = None
+        return _CliffView(scene.start, scene.edge, gap, scene.saw_entry, scene.left_clipped,
+                          self._observe_entry(scene, gap), self._observe_bank(scene, gap, ts))
+
+    def _observe_entry(self, scene: _CliffTrack, gap: CliffSegment) -> bool:
+        if not scene.saw_entry or scene.left_clipped or gap.x1 < self._ref + 50:
+            scene.entry = None
+            return False
+        entry = scene.entry
+        if entry is None or gap.x1 >= entry.last_x:
+            scene.entry = _VisibleEntry(gap.x1, gap.x1)
+            return False
+        entry.last_x = gap.x1
+        entry.hits += 1
+        return entry.hits >= 3 and entry.first_x - gap.x1 >= _CLIFF_EDGE_TOLERANCE
 
     def _observe_bank(self, scene: _CliffTrack, gap: CliffSegment, ts: TrackedState) -> float | None:
         p = ts.perception
@@ -177,14 +236,26 @@ class _CliffTimeline:
                 or any(ob.bbox.x1 < gap.x2 + _MIN_BANK_WIDTH and ob.bbox.x2 > gap.x2
                        for ob in p.obstacles)):
             scene.bank = None
+            self._forget_bank(scene)
             return None
 
+        evidence = self._bank_evidence
+        if evidence is not None and evidence.cliff_start == scene.start:
+            known_x = self.verified_bank(scene.start, scene.edge)
+            if known_x is None or abs(known_x - gap.x2) > _BANK_POSITION_TOLERANCE:
+                self._forget_bank(scene)
+                scene.bank = None
         offset = gap.x2 - scene.edge
         bank = scene.bank
         if bank is None or abs(bank.offset - offset) > _BANK_POSITION_TOLERANCE:
-            scene.bank = _BankTrack(offset, ts.t)
+            if bank is not None:
+                self._forget_bank(scene)
+            scene.bank = _BankTrack(offset, ts.t, gap.x2)
             return None
         bank.hits += 1
+        if bank.corroborated(ts.t, gap.x2):
+            self._bank_evidence = _BankEvidence(scene.start, scene.edge + self._travel,
+                                               gap.x2 + self._travel, ts.t)
         return float(gap.x2 - self._ref) if bank.confirmed(ts.t) else None
 
 
@@ -532,6 +603,7 @@ class _Scene:
     cutoff_t: float | None = None
     matches: _LayoutMatches | None = None
     layout_start: float | None = None
+    archive_only: bool = False
     scanning_cliff: bool = False
     open_right_x: int | None = None
     last_open_anchor_t: float | None = None
@@ -607,9 +679,12 @@ class LampObserver:
                 interrupted_by = "separate_cliff" if handoff else None
                 if interrupted_by is None and not crossed:
                     interrupted_by = self._cliff_interruption(scene, ts, dt)
+                archive_only = interrupted_by is None and not crossed and self._separate_for_history(scene, ts)
+                if archive_only:
+                    interrupted_by = "separate_cliff"
                 if interrupted_by is not None:
                     self._finish("crossed" if crossed else "interrupted", None if crossed else interrupted_by)
-                    scene = self._scene = self._start(ts)
+                    scene = self._scene = self._start(ts, archive_only=archive_only)
                     if scene is None:
                         return
                     crossed = self._terrain(scene, ts)
@@ -658,16 +733,16 @@ class LampObserver:
 
     @property
     def layout_available(self) -> bool:
-        return self._scene is not None and self._layout_current(self._scene)
+        return self._scene is not None and not self._scene.archive_only and self._layout_current(self._scene)
 
     def _separate_visible_cliff(self, scene: _Scene, ts: TrackedState) -> bool:
         view = self.cliff_view
-        if (scene.kind != "cliff" or view is None or self._layout_current(scene)
-                or not view.saw_entry or view.gap.x1 <= self._vision.ref_player_x or scene.bank is None):
+        if (scene.kind != "cliff" or view is None or self._layout_current(scene) or view.left_clipped):
             return False
         edge = scene.origin - scene.travel
-        if (_matches_cliff_edge(view.gap, edge, self._left)
-                or view.gap.x1 - (edge + scene.bank) < _MIN_BANK_WIDTH):
+        bank_x = self._cliffs.verified_bank(scene.layout_start, edge)
+        if (bank_x is None or _matches_cliff_edge(view.gap, edge, self._left)
+                or view.gap.x1 - bank_x < _MIN_BANK_WIDTH):
             return False
         # Require a previously verified bank between the two entries, and
         # never replace a cliff that is still visible and ahead of the player.
@@ -677,9 +752,22 @@ class LampObserver:
             for gap in ts.perception.cliffs
         )
 
+    def _separate_for_history(self, scene: _Scene, ts: TrackedState) -> bool:
+        view = self.cliff_view
+        edge = scene.origin - scene.travel
+        # Without a fresh bank, only a sustained, independently visible
+        # entrance after persistent ground can reassign the current input.
+        return (
+            view is not None and not self._layout_current(scene) and view.entry_confirmed
+            and scene.origin_known and edge < self._left - _CLIFF_EDGE_TOLERANCE
+            and scene.ground_since is not None
+            and round(ts.t - scene.ground_since, 9) >= _GROUND_CONFIRM_S
+        )
+
     def _reopen_unfrozen_layout(self, scene: _Scene) -> bool:
         view = self.cliff_view
-        if (scene.kind != "cliff" or scene.cutoff_t is not None or view is None or self._layout_current(scene)
+        if (scene.kind != "cliff" or scene.archive_only or scene.cutoff_t is not None
+                or view is None or self._layout_current(scene)
                 or not view.saw_entry or view.gap.x1 < self._vision.ref_player_x + _CLIFF_ENTRY_LEAD
                 or not _matches_cliff_edge(view.gap, scene.origin - scene.travel, self._left)):
             return False
@@ -730,7 +818,7 @@ class LampObserver:
                                if self._release_flight is not None else None),
         }
 
-    def _start(self, ts: TrackedState) -> _Scene | None:
+    def _start(self, ts: TrackedState, *, archive_only: bool = False) -> _Scene | None:
         p = ts.perception
         ref = self._vision.ref_player_x
         view = self.cliff_view
@@ -745,9 +833,9 @@ class LampObserver:
                 return _Scene("laser", ts.t, laser.x1, laser.x1 > self._left + 3)
         if gap is not None:
             return _Scene("cliff", ts.t, gap.x1, gap.x1 > self._left + 3,
-                          entry_visible=(view is not None and view.saw_entry
+                          entry_visible=(not archive_only and view is not None and view.saw_entry
                                          and gap.x1 >= ref + _CLIFF_ENTRY_LEAD),
-                          layout_start=view.start if view is not None else None)
+                          layout_start=view.start if view is not None else None, archive_only=archive_only)
         return None
 
     def _cliff_interruption(self, scene: _Scene, ts: TrackedState, dt: float) -> str | None:
