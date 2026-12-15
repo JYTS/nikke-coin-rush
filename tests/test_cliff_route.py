@@ -1529,6 +1529,33 @@ def test_historical_wait_checks_the_identity_of_the_ordinary_lamp(ordinary_dista
     assert CliffActionPlanner(route, history).historical_hook_wait(frame, ordinary, 0.1) is None
 
 
+def test_historical_wait_rejects_a_failed_sample_between_successes(monkeypatch):
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    speed, feet, vy, dt = 650.0, 355.0, -20.0, 0.016
+    lamp = _lamp(165, 235)
+    ts = replace(_frame(8, feet, vy, -73, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(lamp,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (lamp,))
+    hint = CliffActionHint(lamp.dist_px, 0.0, 0.04, 3, shot_times_s=(dt,) * 3, target_lamp=lamp)
+    planner = CliffActionPlanner(route, lambda *_: hint)
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is not None
+
+    original = route._verified_contact
+
+    def contact(frame, y, vy, delay, *, speed):
+        if delay == dt:
+            return None
+        return original(frame, y, vy, delay, speed=speed)
+
+    monkeypatch.setattr(route, "_verified_contact", contact)
+    left, right = 2 * 0.050 / 7, 3 * 0.050 / 7
+    # The generic window still groups the two successful grid samples.
+    window, = route._windows(frame, feet, vy, 0.0, (left, dt, right), sample_s=0.050 / 7)
+    assert window.start == left and window.end == right
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is None
+
+
 @pytest.mark.parametrize(
     ("fixtures", "bank", "end", "speed", "feet", "vy", "rise_bounds"),
     [

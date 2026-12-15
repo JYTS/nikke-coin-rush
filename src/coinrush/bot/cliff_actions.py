@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
+from coinrush.bot.cliff_route import _Window
 from coinrush.bot.lamp_planner import _CENTER_TO_FEET_PX, _release_pose
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 
@@ -234,15 +235,13 @@ class CliffActionPlanner:
         step = reserve / samples
         grid = (i * step for i in range(samples))
         delays = tuple(sorted({*grid, dt, reserve}))
-        windows = route._windows(frame, frame.y, frame.vy, 0.0, delays, sample_s=step)
-        if not windows:
+        for delay in delays:
+            y, vy = route._fall(frame.y, frame.vy, delay)
+            if route._verified_contact(frame, y, vy, delay, speed=None) is not lamp:
+                return None
+        if not route._safe_to_wait(frame, lamp, _Window(lamp, reserve, reserve)):
             return None
-        window = windows[0]
-        if window.lamp is not lamp or window.start != 0.0 or window.end < reserve:
-            return None
-        if not route._safe_to_wait(frame, lamp, replace(window, start=reserve)):
-            return None
-        return route._window_plan(frame, "wait", "historical_hook_wait", replace(window, start=dt))
+        return route._window_plan(frame, "wait", "historical_hook_wait", _Window(lamp, dt, reserve))
 
     def _relay(
         self, frame: _RouteFrame, center_y: float, delay: float, earliest: float, step: float,
