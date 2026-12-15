@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 
-from coinrush.bot.config import BotConfig, LAMP_EXAMPLES_PER_ACTION, LAMP_EXAMPLE_TEXT_LIMIT, LampPlanningMode
+from coinrush.bot.config import (
+    BotConfig,
+    LAMP_EXAMPLES_PER_ACTION,
+    LAMP_EXAMPLE_TEXT_LIMIT,
+    LampPlanningMode,
+    RushPlanningMode,
+)
 from coinrush.bot.flight_log import FlightRecorder, RecordedEvent, TraceEntry
 from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.pickup_stats import PickupStats
@@ -325,10 +331,105 @@ class LampRunStats:
         }
 
 
+class RushPlanObservation(Protocol):
+    @property
+    def action(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def applied(self) -> bool: ...
+
+
+RushPlanningStatus = Literal["off", "ready", "unavailable", "failed"]
+_RUSH_JUMP_SAMPLE_LIMIT = 8
+
+
+class RushPlanningStats:
+    """Observe dispatched RUSH jumps and count continuous waits once."""
+
+    def __init__(self, mode: RushPlanningMode, status: RushPlanningStatus, reason: str | None) -> None:
+        self.mode = mode
+        self.status = status
+        self.failure_reason = reason
+        self.observed = False
+        self._recommendation: str | None = None
+        self._waiting = self._intervened_in_wait = False
+        self._recommended_jumps = self._recommended_waits = 0
+        self._jump_inputs = self._waits = 0
+        self._jump_interventions = self._wait_interventions = 0
+        self._planner_error_frames = 0
+        self._jump_samples: list[dict] = []
+
+    def interrupt(self) -> None:
+        self._recommendation = None
+        self._waiting = self._intervened_in_wait = False
+
+    def observe(
+        self, elapsed: float, plan: RushPlanObservation | None, decision: ActionDecision, *,
+        space_down: bool, space_pressed: bool, input_interrupted: bool,
+    ) -> None:
+        self.observed = True
+        action = plan.action if plan is not None else None
+        applied = self.mode == "active" and plan is not None and plan.applied
+        if plan is not None and plan.reason == "planner_error":
+            self._planner_error_frames += 1
+        if action != self._recommendation:
+            self._recommended_jumps += int(action == "jump")
+            self._recommended_waits += int(action == "wait")
+            self._recommendation = action
+        if input_interrupted:
+            self.interrupt()
+            return
+
+        if space_pressed and decision.state == "JUMP_TAP":
+            intervened = applied and action == "jump"
+            self._jump_inputs += 1
+            self._jump_interventions += int(intervened)
+            if len(self._jump_samples) < _RUSH_JUMP_SAMPLE_LIMIT:
+                self._jump_samples.append({
+                    "at_ms": round(elapsed * 1000, 1),
+                    "reason": decision.reason,
+                    "recommended": action,
+                    "intervened": intervened,
+                })
+
+        waiting = action in ("jump", "wait") and not decision.desired_space_down and not space_down
+        if not waiting:
+            self._intervened_in_wait = False
+        else:
+            self._waits += int(not self._waiting)
+            if applied and action == "wait" and not self._intervened_in_wait:
+                self._wait_interventions += 1
+                self._intervened_in_wait = True
+        self._waiting = waiting
+
+    def summary(self) -> dict:
+        return {
+            "schema_version": 1,
+            "mode": self.mode,
+            "status": self.status,
+            "failure_reason": self.failure_reason,
+            "recommended_jumps": self._recommended_jumps,
+            "recommended_waits": self._recommended_waits,
+            "jump_inputs": self._jump_inputs,
+            "waits": self._waits,
+            "jump_interventions": self._jump_interventions,
+            "wait_interventions": self._wait_interventions,
+            "planner_error_frames": self._planner_error_frames,
+            "jump_samples": list(self._jump_samples),
+            "omitted_jump_samples": self._jump_inputs - len(self._jump_samples),
+        }
+
+
 class RunStats:
     """Own one round's observations until the runner submits or discards it."""
 
-    def __init__(self, bot: BotConfig, vision: VisionConfig) -> None:
+    def __init__(
+        self, bot: BotConfig, vision: VisionConfig, *, rush_planning: RushPlanningStats | None = None,
+    ) -> None:
+        self.rush_planning = rush_planning
         self._playfield = slice(vision.playfield_x1, vision.playfield_x2)
         save_enabled = bot.save_run_logs or bot.save_death_clip
         self.timing = RunTiming(bot.target_fps) if save_enabled else None
@@ -387,6 +488,8 @@ class RunStats:
             self.timing.intervals.break_sequence()
         if self.pickups is not None:
             self.pickups.interrupt(reason)
+        if self.rush_planning is not None:
+            self.rush_planning.interrupt()
 
     def observe_playing(
         self,
@@ -399,6 +502,7 @@ class RunStats:
         space_pressed: bool,
         input_interrupted: bool,
         raw_player: PlayerState | None = None,
+        rush_plan: RushPlanObservation | None = None,
     ) -> None:
         t = tracked.t
         perc = tracked.perception
@@ -421,6 +525,14 @@ class RunStats:
         self._observe_damage(t, elapsed, perc)
         self._observe_action(t, elapsed, tracked, decision)
         self._observe_rush(t, elapsed, perc)
+        if self.rush_planning is not None:
+            if perc.is_rush and not perc.is_transition:
+                self.rush_planning.observe(
+                    elapsed, rush_plan, decision, space_down=space_down, space_pressed=space_pressed,
+                    input_interrupted=input_interrupted,
+                )
+            else:
+                self.rush_planning.interrupt()
         self._advance_event_clips()
 
     def observe_game_over(
@@ -618,4 +730,6 @@ class RunStats:
         }
         if self.timing is not None:
             stats["frame_timing"] = self.timing.summary()
+        if self.rush_planning is not None:
+            stats["rush_planning"] = self.rush_planning.summary()
         return stats

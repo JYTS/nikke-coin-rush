@@ -114,6 +114,8 @@ save_death_clip = true
 save_lamp_evidence = true
 # off 原策略 / shadow 仅评估 / active 动态接灯（实验）
 lamp_planning = "shadow"
+# off 关闭 / shadow 仅评估 / active RUSH预测实验
+rush_planning = "shadow"
 clip_seconds = 3.5
 auto_restart = false
 max_runs = 0
