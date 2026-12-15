@@ -423,3 +423,22 @@ def test_identical_frames_do_not_extend_a_locked_phase() -> None:
     assert tracker.update(_tracked(0.23, coins)) is None
     assert tracker.update(_tracked(0.25, coins)) is None
     assert tracker.update(_tracked(0.27, coins)) is None
+
+
+@pytest.mark.parametrize("speed", [1280, 1400])
+def test_fast_double_render_steps_are_kept_in_the_speed_fit(speed: int) -> None:
+    tracker = RushPhaseTracker()
+    output_after_lock = []
+    for frame in range(96):
+        t = frame / 24
+        shown_at = math.floor((t + 1e-9) * 30) / 30
+        x = 811 - speed * shown_at
+        result = tracker.update(_tracked(t, _word(x, noise=frame + 1)))
+        if t >= 1.0:
+            assert result is not None
+            assert result.age_s == 0.0
+            expected = (x - 445) % _PERIOD
+            error = (result.target_px - expected + _PERIOD / 2) % _PERIOD - _PERIOD / 2
+            assert abs(error) < 3
+            output_after_lock.append(result.speed_px_s)
+    assert max(abs(estimate - speed) for estimate in output_after_lock) < 35

@@ -264,6 +264,18 @@ class RushPhaseTracker:
         self._speed = _regularized_speed(measured, span)
         return True
 
+    def _matches_render_step(self, displacement: float, prediction_error: float) -> bool:
+        if len(self._samples) < 2:
+            return False
+        step = self._samples[-2][1] - self._samples[-1][1]
+        # A capture may skip one rendered position. Admit a double step when
+        # both the observed jump and its prediction error fit that cadence.
+        return (
+            8.0 <= step <= 60.0
+            and abs(displacement - 2 * step) <= 6.0
+            and prediction_error <= step + 6.0
+        )
+
     def _observe(self, t: float, center: float) -> bool:
         if not self._samples:
             self._samples.append((t, center))
@@ -275,9 +287,12 @@ class RushPhaseTracker:
         expected_x = last_x - (self._motion_speed or _SPEED_PRIOR) * dt
         center += round((expected_x - center) / _PERIOD) * _PERIOD
         displacement = last_x - center
-        if not _MIN_SPEED * dt - 6 <= displacement <= _MAX_SPEED * dt + 14:
-            return False
-        if self._motion_speed is not None and abs(center - expected_x) > 18 + 220 * dt:
+        prediction_error = abs(center - expected_x)
+        physically_plausible = _MIN_SPEED * dt - 6 <= displacement <= _MAX_SPEED * dt + 14
+        agrees_with_motion = self._motion_speed is None or prediction_error <= 18 + 220 * dt
+        if not (physically_plausible and agrees_with_motion) and not self._matches_render_step(
+            displacement, prediction_error,
+        ):
             return False
 
         while len(self._samples) > 1 and t - self._samples[0][0] > _SPEED_WINDOW_S:
