@@ -63,6 +63,7 @@ class BotPolicy:
         self._lamp_horizon: LampHorizonTracker | None = None
         self._lamp_planner: LampPlanner | None = None
         self._lamp_planning_active = False
+        self._lamp_horizon_failed = False
         self._last_lamp_plan: LampPlan | None = None
         self.reset()
 
@@ -79,7 +80,13 @@ class BotPolicy:
         self._lamp_horizon = LampHorizonTracker(vision, library)
         self._lamp_planner = LampPlanner(self._cfg, self._ref_x)
         self._lamp_planning_active = active
+        self._lamp_horizon_failed = False
         self._last_lamp_plan = None
+
+    @property
+    def lamp_horizon_failed(self) -> bool:
+        """Whether a failed update disabled lamp planning since the last enable."""
+        return self._lamp_horizon_failed
 
     @property
     def last_lamp_plan(self) -> LampPlan | None:
@@ -400,9 +407,11 @@ class BotPolicy:
             try:
                 horizon = self._lamp_horizon.update(ts)
             except Exception:
-                # Keep safety and key transitions on the normal policy path.
-                if self._lamp_planner is not None:
-                    self._lamp_planner.reset()
+                # A failed update can leave incomplete geometry. Keep the ordinary
+                # action state and cooldowns, and discard the optional analysis.
+                self._lamp_horizon_failed = True
+                self._lamp_horizon = None
+                self._lamp_planner = None
         cfg = self._cfg
         p = ts.perception
         prev_t = self._prev_ts_t

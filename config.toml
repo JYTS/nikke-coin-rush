@@ -112,6 +112,8 @@ pickup_clear_ahead_px = 240.0
 save_run_logs = true
 save_death_clip = true
 save_lamp_evidence = true
+# off 原策略 / shadow 仅评估 / active 动态接灯（实验）
+lamp_planning = "shadow"
 clip_seconds = 3.5
 auto_restart = false
 max_runs = 0

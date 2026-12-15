@@ -7,12 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
 import logging
+import math
 from time import perf_counter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 
-from coinrush.bot.config import BotConfig
+from coinrush.bot.config import BotConfig, LAMP_EXAMPLES_PER_ACTION, LAMP_EXAMPLE_TEXT_LIMIT, LampPlanningMode
 from coinrush.bot.flight_log import FlightRecorder, RecordedEvent, TraceEntry
 from coinrush.bot.frame_timing import RunTiming
 from coinrush.bot.pickup_stats import PickupStats
@@ -122,11 +123,133 @@ class _DamageCandidate:
         })
 
 
+class LampPlanObservation(Protocol):
+    @property
+    def action(self) -> str: ...
+
+    @property
+    def route(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def applied(self) -> bool: ...
+
+    @property
+    def target_px(self) -> float | None: ...
+
+
+LampPlanningStatus = Literal["off", "ready", "unavailable", "failed"]
+
+
+class LampPlanningStats:
+    """Count the first proposal per grapple and the early releases actually sent."""
+
+    def __init__(
+        self, mode: LampPlanningMode, status: LampPlanningStatus, *, failure_reason: str | None = None,
+    ) -> None:
+        self.mode = mode
+        self.status = status
+        self._failure_reason = failure_reason
+        self._round_t: float | None = None
+        self._hold_t: float | None = None
+        self._seen_actions: set[str] = set()
+        self._release_example: dict | None = None
+        self._examples: dict[str, list[dict]] = {"baseline": [], "release": []}
+        self._omitted = 0
+        self._suggested = 0
+        self._sent = 0
+        self._error_frames = 0
+
+    def fail(self, reason: str) -> None:
+        self.status = "failed"
+        self._failure_reason = reason
+
+    def interrupt(self) -> None:
+        self._hold_t = None
+        self._seen_actions.clear()
+        self._release_example = None
+
+    def observe(
+        self, t: float, plan: LampPlanObservation | None, reason: str, *,
+        space_down: bool, space_released: bool,
+    ) -> None:
+        if self.status != "ready":
+            return
+        if plan is not None and plan.reason == "planner_error":
+            self._error_frames += 1
+        if self._round_t is None:
+            self._round_t = t
+        if space_down and reason == "grapple_chandelier":
+            self.interrupt()
+            self._hold_t = t
+        sent = (
+            self.mode == "active" and plan is not None and plan.action == "release"
+            and plan.applied and reason == "grapple_release" and space_released
+        )
+        if self._hold_t is None and space_down and reason == "grapple_hold":
+            self._hold_t = t
+        if self._hold_t is None and not sent:
+            return
+
+        if plan is not None and plan.action in self._examples:
+            action = plan.action
+            at_ms = round((t - self._round_t) * 1000, 1)
+            hold_ms = round((t - self._hold_t) * 1000, 1) if self._hold_t is not None else None
+            if action not in self._seen_actions:
+                self._seen_actions.add(action)
+                if action == "release":
+                    self._suggested += 1
+                examples = self._examples[action]
+                if len(examples) < LAMP_EXAMPLES_PER_ACTION:
+                    target = plan.target_px
+                    example = {
+                        "action": action,
+                        "reason": plan.reason[:LAMP_EXAMPLE_TEXT_LIMIT],
+                        "route": plan.route[:LAMP_EXAMPLE_TEXT_LIMIT],
+                        "target_px": round(target, 1) if target is not None and math.isfinite(target) else None,
+                        "at_ms": at_ms,
+                        "hold_ms": hold_ms,
+                    }
+                    examples.append(example)
+                    if action == "release":
+                        self._release_example = example
+                else:
+                    self._omitted += 1
+            if sent:
+                self._sent += 1
+                if self._release_example is not None:
+                    self._release_example.update(sent_at_ms=at_ms, sent_hold_ms=hold_ms)
+        if reason not in ("grapple_chandelier", "grapple_hold"):
+            self.interrupt()
+
+    def summary(self) -> dict:
+        return {
+            "schema_version": 1,
+            "mode": self.mode,
+            "status": self.status,
+            "failure_reason": self._failure_reason,
+            "suggested_releases": self._suggested if self.status != "unavailable" else None,
+            "sent_releases": self._sent if self.status != "unavailable" else None,
+            "error_frames": self._error_frames if self.status != "unavailable" else None,
+            "examples": sorted(
+                [row.copy() for entries in self._examples.values() for row in entries], key=lambda row: row["at_ms"],
+            ),
+            "omitted_examples": self._omitted,
+        }
+
+
 class LampRunStats:
     """Keep lamp observations for a round even if the control session is interrupted."""
 
-    def __init__(self, factory: Callable[[], LampObserver], library_status: str) -> None:
+    def __init__(
+        self, factory: Callable[[], LampObserver] | None, library_status: str,
+        planning: LampPlanningStats, on_failure: Callable[[], None],
+    ) -> None:
         self._library_status = library_status
+        self.planning = planning
+        self._on_failure = on_failure
         self._observer: LampObserver | None = None
         self._segment_open = False
         self._failed = False
@@ -134,7 +257,7 @@ class LampRunStats:
         self._total_ms = 0.0
         self._max_ms = 0.0
         try:
-            self._observer = factory()
+            self._observer = factory() if factory is not None else None
         except Exception:
             self._disable()
 
@@ -143,8 +266,10 @@ class LampRunStats:
         self._observer = None
         self._segment_open = False
         self._failed = True
+        self._on_failure()
 
     def interrupt(self, reason: str) -> None:
+        self.planning.interrupt()
         if self._observer is None or not self._segment_open:
             return
         self._segment_open = False
@@ -155,17 +280,18 @@ class LampRunStats:
 
     def observe(
         self, tracked: TrackedState, reason: str, space_pressed: bool, *,
-        input_interrupted: bool, space_released: bool = False,
+        input_interrupted: bool, space_released: bool, space_down: bool, plan: LampPlanObservation | None,
     ) -> None:
-        observer = self._observer
-        if observer is None:
-            return
         perc = tracked.perception
         if input_interrupted:
             self.interrupt(reason)
             return
         if perc.is_transition or perc.is_rush:
             self.interrupt("transition" if perc.is_transition else "rush_entered")
+            return
+        self.planning.observe(tracked.t, plan, reason, space_down=space_down, space_released=space_released)
+        observer = self._observer
+        if observer is None:
             return
         self._segment_open = True
         started = perf_counter()
@@ -188,6 +314,7 @@ class LampRunStats:
                 self._disable()
         return {
             **evidence,
+            "planning": self.planning.summary(),
             "library_status": self._library_status,
             "observer_failed": self._failed,
             "observation_timing": {

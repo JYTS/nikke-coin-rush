@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 
 from coinrush import __version__
+from coinrush.bot.config import LAMP_EXAMPLES_PER_ACTION, LAMP_EXAMPLE_TEXT_LIMIT, LAMP_PLANNING_LABELS
 from coinrush.bot.frame_timing import FrameIntervals
 from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.policy import ActionDecision, _overlaps_rel
@@ -609,8 +610,12 @@ def _lamp_evidence(stats: dict, *, include_flight: bool = False) -> dict | None:
         not isinstance(entry, dict) or entry.get("kind") not in ("cliff", "laser") for entry in encounters
     ):
         return None
-    if include_flight and "release_flight" in evidence:
-        return {**evidence, "release_flight": read_release_flight(evidence["release_flight"])}
+    if include_flight:
+        evidence = evidence.copy()
+        if "release_flight" in evidence:
+            evidence["release_flight"] = read_release_flight(evidence["release_flight"])
+        if "planning" in evidence:
+            evidence["planning"] = _lamp_planning(evidence, brief=False)
     return evidence
 
 
@@ -643,6 +648,79 @@ def _lamp_counts(evidence: dict | None) -> dict[str, int] | None:
         **lamp_encounter_counts(evidence["encounters"]),
         "omitted_encounters": lamp_omitted_encounters(evidence),
     }
+
+
+def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
+    planning = evidence.get("planning") if evidence is not None else None
+    if not isinstance(planning, dict):
+        return None
+    version = planning.get("schema_version")
+    if type(version) is not int or version != 1:
+        return None
+    mode, status = planning.get("mode"), planning.get("status")
+    if not isinstance(mode, str) or mode not in LAMP_PLANNING_LABELS:
+        return None
+    if status not in ("off", "ready", "unavailable", "failed"):
+        return None
+    failure_reason = planning.get("failure_reason")
+    examples = []
+    raw = planning.get("examples")
+    if isinstance(raw, list):
+        for entry in raw[:2 * LAMP_EXAMPLES_PER_ACTION]:
+            if not isinstance(entry, dict) or entry.get("action") not in ("baseline", "release"):
+                continue
+            if not all(isinstance(entry.get(key), str) for key in ("route", "reason")):
+                continue
+            examples.append({
+                "action": entry["action"],
+                "route": entry["route"][:LAMP_EXAMPLE_TEXT_LIMIT],
+                "reason": entry["reason"][:LAMP_EXAMPLE_TEXT_LIMIT],
+                **{key: _nonnegative_number(entry.get(key)) for key in (
+                    "at_ms", "hold_ms", "target_px", "sent_at_ms", "sent_hold_ms",
+                )},
+            })
+    if brief:
+        examples = list({entry["action"]: entry for entry in examples}.values())
+    return {
+        "schema_version": 1,
+        "mode": mode,
+        "status": status,
+        "failure_reason": failure_reason if failure_reason in ("horizon_error", "policy_error") else None,
+        "suggested_releases": _opt_int(planning.get("suggested_releases")),
+        "sent_releases": _opt_int(planning.get("sent_releases")),
+        "error_frames": _opt_int(planning.get("error_frames")),
+        "examples": examples,
+        "omitted_examples": _opt_int(planning.get("omitted_examples")),
+    }
+
+
+def lamp_planning_text(planning: dict | None) -> str:
+    if planning is None:
+        return "接灯记录未知"
+    mode = LAMP_PLANNING_LABELS[planning["mode"]]
+    status = {"unavailable": "（规划未启用）", "failed": "（降级前观测）"}.get(planning["status"], "")
+    if planning.get("failure_reason") == "horizon_error":
+        status = "（视野更新失败，已恢复原策略）"
+    suggested, sent = ("未知" if planning[key] is None else f"{planning[key]} 次"
+                       for key in ("suggested_releases", "sent_releases"))
+    summary = f"接灯 {mode}{status} | 建议提前松手 {suggested} | 成功发送 {sent}"
+    if failures := planning.get("error_frames"):
+        summary += f" | 评估失败 {failures} 帧"
+    return summary
+
+
+def lamp_planning_example_text(example: dict) -> str:
+    fields = [
+        "建议提前松手" if example["action"] == "release" else "沿用原策略",
+        example["route"], example["reason"],
+    ]
+    for key, label, unit in (
+        ("target_px", "目标", "px"), ("at_ms", "局内", "ms"), ("hold_ms", "持爪", "ms"),
+        ("sent_at_ms", "已发送于", "ms"), ("sent_hold_ms", "发送时持爪", "ms"),
+    ):
+        if example[key] is not None:
+            fields.append(f"{label} {example[key]:g} {unit}")
+    return " · ".join(fields)
 
 
 def _review_row(
@@ -754,7 +832,8 @@ def _review_row(
         "frame_timing": frame_timing,
         **({"pickup_evidence": _pickup_evidence(meta, stats)} if include_pickups else {}),
         **({"lamp_evidence": lamps} if include_lamps else {}),
-        **({"lamp_counts": _lamp_counts(lamps)} if include_lamp_counts else {}),
+        **({"lamp_counts": _lamp_counts(lamps), "lamp_planning": _lamp_planning(lamps, brief=True)}
+           if include_lamp_counts else {}),
     }
 
 
@@ -790,7 +869,7 @@ def summarize_runs(
             rows = [(row, None) for row in csv.DictReader(fp)]
     indexed_dirs = {Path(row["run_dir"]) for row, _ in rows if row.get("run_dir")}
     clip_only_rows = []
-    clip_lamp_counts = {}
+    clip_lamp_summaries = {}
     for meta_path in (out_root / "runs").glob("run-*/meta.json"):
         directory = meta_path.parent.relative_to(out_root)
         if directory not in indexed_dirs:
@@ -801,7 +880,10 @@ def summarize_runs(
                 if not include_lamps and isinstance(stats, dict):
                     # The index can hold many clip-only runs before windowing.
                     if include_lamp_counts:
-                        clip_lamp_counts[str(directory)] = _lamp_counts(_lamp_evidence(stats))
+                        lamps = _lamp_evidence(stats)
+                        clip_lamp_summaries[str(directory)] = (
+                            _lamp_counts(lamps), _lamp_planning(lamps, brief=True),
+                        )
                     stats.pop("lamp_evidence", None)
                 clip_only_rows.append(({"timestamp": timestamp, "run_dir": str(directory)}, meta))
     if clip_only_rows:
@@ -854,7 +936,7 @@ def summarize_runs(
             include_lamp_counts=include_lamp_counts and not cached_lamp_counts,
         )
         if cached_lamp_counts:
-            record["lamp_counts"] = clip_lamp_counts.get(row["run_dir"])
+            record["lamp_counts"], record["lamp_planning"] = clip_lamp_summaries.get(row["run_dir"], (None, None))
         records.append(record)
     if include_lamps:
         extras["lamp_release_flight"] = release_flight_metrics(
