@@ -442,7 +442,10 @@ def _simulate(
     cfg = BotConfig(default_vx_px_s=case.speed_px_s) if hook_trace is None else BotConfig()
     tracker = PerceptionTracker(cfg, _VISION)
     policy_rng = random.Random(seed + 2_000_000)
-    policy = _RoutePolicy(route, cfg, policy_rng, library=library)
+    policy = (
+        _RoutePolicy(route, cfg, policy_rng, library=library)
+        if route == "dynamic" or route in _POLICY_ROUTES else _RoutePolicy(route, cfg, policy_rng)
+    )
     if hook_trace is not None:
         hook_trace.initial_rng_state = hash(policy_rng.getstate())
         # Retain the normal jitter distributions. A route that uses additional
