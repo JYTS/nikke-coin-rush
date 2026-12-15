@@ -127,6 +127,7 @@ class RouteCandidate:
     landing_in_s: float
     relay: bool
     reconstructed: bool = False
+    checkpoint_speed_px_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -316,7 +317,7 @@ class SuccessRouteIndex:
                     for a in route.actions if point.at_s <= a.at_s and _before_landing(a, landing)
                 ), round(landing - point.at_s, 4),
                 point.query.phase == "relay" or sum(a.kind == "hook" and a.at_s < landing for a in route.actions) >= 2,
-                route.evidence.reconstructed,
+                route.evidence.reconstructed, point.query.speed_px_s,
             ))
         if failures:
             status, reason = "uncertain", "nearby_failure"

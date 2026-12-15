@@ -7,6 +7,7 @@ from typing import Literal
 
 
 LampPlanningMode = Literal["off", "shadow", "active"]
+LampStrategy = Literal["route", "rolling"]
 LAMP_PLANNING_LABELS: dict[LampPlanningMode, str] = {
     "off": "原策略",
     "shadow": "仅评估",
@@ -34,6 +35,10 @@ def lamp_planning_mode(value: object) -> LampPlanningMode:
 def rush_planning_mode(value: object) -> RushPlanningMode:
     """Require an exact opt-in to RUSH prediction control."""
     return lamp_planning_mode(value)
+
+
+def lamp_strategy(value: object) -> LampStrategy:
+    return "rolling" if value == "rolling" else "route"
 
 
 @dataclass
@@ -98,3 +103,4 @@ class BotConfig:
     save_lamp_evidence: bool = True
     lamp_planning: LampPlanningMode = "shadow"
     rush_planning: RushPlanningMode = "shadow"
+    lamp_strategy: LampStrategy = "route"
