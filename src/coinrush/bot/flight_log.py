@@ -662,6 +662,7 @@ def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
         return None
     if status not in ("off", "ready", "unavailable", "failed"):
         return None
+    failure_reason = planning.get("failure_reason")
     examples = []
     raw = planning.get("examples")
     if isinstance(raw, list):
@@ -684,8 +685,10 @@ def _lamp_planning(evidence: dict | None, *, brief: bool) -> dict | None:
         "schema_version": 1,
         "mode": mode,
         "status": status,
+        "failure_reason": failure_reason if failure_reason in ("horizon_error", "policy_error") else None,
         "suggested_releases": _opt_int(planning.get("suggested_releases")),
         "sent_releases": _opt_int(planning.get("sent_releases")),
+        "error_frames": _opt_int(planning.get("error_frames")),
         "examples": examples,
         "omitted_examples": _opt_int(planning.get("omitted_examples")),
     }
@@ -696,9 +699,14 @@ def lamp_planning_text(planning: dict | None) -> str:
         return "接灯记录未知"
     mode = LAMP_PLANNING_LABELS[planning["mode"]]
     status = {"unavailable": "（规划未启用）", "failed": "（降级前观测）"}.get(planning["status"], "")
+    if planning.get("failure_reason") == "horizon_error":
+        status = "（视野更新失败，已恢复原策略）"
     suggested, sent = ("未知" if planning[key] is None else f"{planning[key]} 次"
                        for key in ("suggested_releases", "sent_releases"))
-    return f"接灯 {mode}{status} | 建议提前松手 {suggested} | 成功发送 {sent}"
+    summary = f"接灯 {mode}{status} | 建议提前松手 {suggested} | 成功发送 {sent}"
+    if failures := planning.get("error_frames"):
+        summary += f" | 评估失败 {failures} 帧"
+    return summary
 
 
 def lamp_planning_example_text(example: dict) -> str:

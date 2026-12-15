@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
+import random
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,7 +10,8 @@ import pytest
 
 from coinrush.bot import lamp_layout, runner as runner_module
 from coinrush.bot.flight_log import summarize_runs
-from coinrush.bot.policy import ActionDecision
+from coinrush.bot.lamp_horizon import LampHorizonTracker
+from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import LampPlanningStats
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import TrackedState
@@ -18,6 +20,7 @@ from coinrush.humanizer import Humanizer
 from coinrush.input import KeyController
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, PlayerState
 from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, FakeWindowProvider, _win
+from tests.test_lamp_planner import _frame as _policy_frame, _hold_frame, _lamp
 
 
 _LAMP_OBSERVER = lamp_layout.LampObserver
@@ -290,7 +293,7 @@ class _Plan:
 
 def _run_planning(
     monkeypatch, root, mode, *, save=True, evidence=True, lose_focus=False, fail_planning=False,
-    library_status="loaded",
+    library_status="loaded", planner_error=False,
 ):
     cfg = AppConfig()
     cfg.recording.dir = str(root)
@@ -335,6 +338,9 @@ def _run_planning(
                 return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
             if self.enabled and frame == 1:
                 self.last_lamp_plan = _Plan("baseline", "insufficient_evidence")
+            if self.enabled and planner_error and frame in (2, 3):
+                self.last_lamp_plan = _Plan("baseline", "planner_error")
+                return ActionDecision(True, "GRAPPLING", "grapple_hold")
             if self.enabled and frame in (2, 3, 6, 9) and (not self.active or frame != 3):
                 self.last_lamp_plan = _Plan("release", "visible_next_lamp", self.active)
                 if self.active:
@@ -465,6 +471,19 @@ def test_planning_failure_releases_space_and_finishes_with_visible_degradation(m
     assert (planning["status"], planning["sent_releases"]) == ("failed", 0)
 
 
+def test_policy_declared_errors_are_visible_after_a_normal_rejection_and_without_saving(monkeypatch, tmp_path):
+    result = _run_planning(monkeypatch, tmp_path / "saved", "shadow", planner_error=True)
+    assert sum("接灯评估出现异常" in line for line in result.reported) == 1
+    row, = summarize_runs(tmp_path / "saved", include_lamps=True)["records"]
+    planning = row["lamp_evidence"]["planning"]
+    assert planning["error_frames"] == 2 and planning["suggested_releases"] == 1
+    assert planning["examples"][0]["reason"] == "insufficient_evidence"
+
+    unsaved = _run_planning(monkeypatch, tmp_path / "unsaved", "active", save=False, planner_error=True)
+    assert sum("接灯评估出现异常" in line for line in unsaved.reported) == 1
+    assert not (tmp_path / "unsaved").exists()
+
+
 @pytest.mark.parametrize("library_status,message", [("missing", "缺失"), ("unreadable", "无法读取")])
 def test_active_can_use_visible_evidence_without_a_library(monkeypatch, tmp_path, library_status, message):
     result = _run_planning(monkeypatch, tmp_path, "active", library_status=library_status)
@@ -474,6 +493,100 @@ def test_active_can_use_visible_evidence_without_a_library(monkeypatch, tmp_path
     assert any("吊灯模板库" in line and message in line for line in result.reported)
     row, = summarize_runs(tmp_path, include_lamps=True)["records"]
     assert row["lamp_evidence"]["library_status"] == library_status
+
+
+def test_real_policy_runner_shadow_matches_baseline_and_active_dispatches_confirmed_relay(monkeypatch, tmp_path):
+    frames = [_policy_frame(0.0, 449.0, (_lamp(210.0),), vy=300.0)]
+    frames.extend(_hold_frame(tick, 350, 160) for tick in range(1, 15))
+    frames.append(replace(frames[-1], t=0.375, perception=replace(frames[-1].perception, state=GameState.SETTLEMENT)))
+    canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
+    monkeypatch.setattr(lamp_layout, "DEFAULT_LIBRARY_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(runner_module, "is_settlement_ready", lambda *_: True)
+
+    def run(mode, *, folder=None):
+        cfg = AppConfig()
+        cfg.bot = replace(cfg.bot, target_fps=40, lamp_planning=mode, save_death_clip=False)
+        output = tmp_path / (folder or mode)
+        cfg.recording.dir = str(output)
+        rng = random.Random(31)
+        policy = BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=rng)
+        index = -1
+        clock = 1.0
+        stopped = False
+        events = []
+        reports = []
+
+        def grab(*_args):
+            nonlocal index, clock
+            index += 1
+            clock = 1.0 + frames[index].t
+            return canvas
+
+        def wait(delay):
+            nonlocal clock, stopped
+            clock += delay
+            stopped = index == len(frames) - 1
+
+        def send(scancode, up):
+            events.append((index, scancode, up))
+            return True
+
+        monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
+        submit = KeyController(
+            backend=SimpleNamespace(send=send), is_foreground=lambda: True,
+            humanizer=Humanizer(HumanizerConfig(enabled=False)), register_atexit=False,
+        )
+        runner = BotRunner(
+            capture_source=SimpleNamespace(grab_playfield_canvas=grab, close_thread=lambda: None),
+            window_provider=FakeWindowProvider([_win()], lambda _: True),
+            key_controller=submit,
+            detector=SimpleNamespace(analyze=lambda _: frames[index].perception),
+            tracker=SimpleNamespace(update=lambda t, p: replace(frames[index], t=t, perception=p), reset=lambda: None),
+            policy=policy,
+            hotkeys=SimpleNamespace(
+                is_active=True, pause_count=0, stop_event=SimpleNamespace(is_set=lambda: stopped, wait=wait),
+            ),
+            cfg=cfg,
+            active_hwnd_box=[0],
+            ocr_backend=FakeOcrBackend(),
+            report=reports.append,
+        )
+        assert runner.run() == 0 and not submit.pressed_keys
+        row, = summarize_runs(output, include_lamps=True)["records"]
+        return events, rng.getstate(), row["lamp_evidence"]["planning"], reports
+
+    baseline_keys, baseline_random, baseline, _ = run("off")
+    shadow_keys, shadow_random, shadow, _ = run("shadow")
+    active_keys, _, active, _ = run("active")
+    assert baseline_keys == shadow_keys == [(0, 0x39, False), (15, 0x39, True)]
+    assert baseline_random == shadow_random
+    assert active_keys == [(0, 0x39, False), (12, 0x39, True)]
+    assert baseline["suggested_releases"] == baseline["sent_releases"] == 0
+    assert shadow["suggested_releases"] == 1 and shadow["sent_releases"] == 0
+    assert active["suggested_releases"] == active["sent_releases"] == 1
+    relay, = [example for example in active["examples"] if example["action"] == "release"]
+    assert (relay["route"], relay["reason"], relay["target_px"], relay["sent_hold_ms"]) == (
+        "relay", "relay_window_better_now", 160.0, 300.0,
+    )
+
+    update = LampHorizonTracker.update
+    failures = []
+
+    def update_with_failure(tracker, tracked):
+        if tracked.t >= 1.27:
+            failures.append(tracked.t)
+            raise RuntimeError("synthetic horizon failure")
+        return update(tracker, tracked)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(LampHorizonTracker, "update", update_with_failure)
+        failed_keys, failed_random, failed, reports = run("active", folder="active-failed")
+
+    assert len(failures) == 1
+    assert failed_keys == baseline_keys and failed_random == baseline_random
+    assert failed["suggested_releases"] == failed["sent_releases"] == 0
+    assert failed["status"] == "failed" and failed["failure_reason"] == "horizon_error"
+    assert sum("接灯视野更新失败" in line for line in reports) == 1
 
 
 def test_planning_sample_limit_does_not_cap_per_grapple_totals():

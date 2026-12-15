@@ -117,6 +117,7 @@ def test_settlement_queues_plain_refresh_and_discards_stale_recheck():
         return fresh
 
     ui = Console.__new__(Console)
+    ui.lamp_live_notes = []
     ui.run_job = run_job
     ui.history_job = history_job
     ui.history_refresh_pending = False
@@ -424,6 +425,7 @@ def _exercise_hidden_console(tmp_path, scale):
         _until(root, lambda: ui.run_job is None)
         assert picker.instate(["readonly", "!disabled"]) and picker.get() == "20"
         assert lamp_picker.instate(["readonly", "!disabled"])
+        assert "上次接灯 动态接灯（实验）" in ui.lamp_live.cget("text")
         lamp_picker.current(0)
         stopped.clear()
         ui.start_button.invoke()

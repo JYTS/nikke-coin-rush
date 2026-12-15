@@ -146,9 +146,12 @@ LampPlanningStatus = Literal["off", "ready", "unavailable", "failed"]
 class LampPlanningStats:
     """Count the first proposal per grapple and the early releases actually sent."""
 
-    def __init__(self, mode: LampPlanningMode, status: LampPlanningStatus) -> None:
+    def __init__(
+        self, mode: LampPlanningMode, status: LampPlanningStatus, *, failure_reason: str | None = None,
+    ) -> None:
         self.mode = mode
         self.status = status
+        self._failure_reason = failure_reason
         self._round_t: float | None = None
         self._hold_t: float | None = None
         self._seen_actions: set[str] = set()
@@ -157,6 +160,11 @@ class LampPlanningStats:
         self._omitted = 0
         self._suggested = 0
         self._sent = 0
+        self._error_frames = 0
+
+    def fail(self, reason: str) -> None:
+        self.status = "failed"
+        self._failure_reason = reason
 
     def interrupt(self) -> None:
         self._hold_t = None
@@ -169,6 +177,8 @@ class LampPlanningStats:
     ) -> None:
         if self.status != "ready":
             return
+        if plan is not None and plan.reason == "planner_error":
+            self._error_frames += 1
         if self._round_t is None:
             self._round_t = t
         if space_down and reason == "grapple_chandelier":
@@ -219,8 +229,10 @@ class LampPlanningStats:
             "schema_version": 1,
             "mode": self.mode,
             "status": self.status,
+            "failure_reason": self._failure_reason,
             "suggested_releases": self._suggested if self.status != "unavailable" else None,
             "sent_releases": self._sent if self.status != "unavailable" else None,
+            "error_frames": self._error_frames if self.status != "unavailable" else None,
             "examples": sorted(
                 [row.copy() for entries in self._examples.values() for row in entries], key=lambda row: row["at_ms"],
             ),

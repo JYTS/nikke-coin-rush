@@ -170,6 +170,7 @@ class BotRunner:
             self._policy = BotPolicy(bcfg, ref_player_x=vcfg.ref_player_x)
 
         planning_status: LampPlanningStatus = "off" if planning_mode == "off" else "unavailable"
+        planning_failure = None
         if planning_mode == "active" or (planning_mode == "shadow" and save_lamps):
             try:
                 enable_planning = getattr(self._policy, "enable_lamp_planning", None)
@@ -186,6 +187,7 @@ class BotRunner:
             self._report("[接灯提示] 吊灯证据保存已关闭，本次使用原策略。")
 
         lamp_observer_failed = False
+        reported_planner_error = False
 
         def _report_lamp_observer_failure() -> None:
             nonlocal lamp_observer_failed
@@ -230,11 +232,15 @@ class BotRunner:
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
 
-        def _degrade_planning() -> None:
-            nonlocal planning_status
+        def _disable_planning(reason: str) -> None:
+            nonlocal planning_status, planning_failure
             planning_status = "unavailable"
+            planning_failure = reason
             if lamps is not None:
-                lamps.planning.status = "failed"
+                lamps.planning.fail(reason)
+
+        def _degrade_planning() -> None:
+            _disable_planning("policy_error")
             self._ctrl.release_all()
             _restore_baseline()
             self._report("[接灯提示] 接灯规划运行失败，已释放按键并恢复原策略。")
@@ -281,7 +287,7 @@ class BotRunner:
                 planning = evidence["planning"]
                 if (
                     evidence["encounters"] or flight.get("events") or flight.get("omitted_events")
-                    or planning["examples"] or planning["status"] == "failed"
+                    or planning["examples"] or planning["error_frames"] or planning["status"] == "failed"
                 ):
                     stats["lamp_evidence"] = evidence
                 lamps = None
@@ -627,10 +633,13 @@ class BotRunner:
                     input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
                     plan = None
+                    horizon_failed = False
                     try:
                         dec: ActionDecision = self._policy.step(ts)
-                        if last_frame_playing and planning_status == "ready":
-                            plan = self._policy.last_lamp_plan
+                        if planning_status == "ready":
+                            horizon_failed = getattr(self._policy, "lamp_horizon_failed", False)
+                            if last_frame_playing and not horizon_failed:
+                                plan = self._policy.last_lamp_plan
                     except Exception:
                         if planning_status != "ready":
                             raise
@@ -638,6 +647,13 @@ class BotRunner:
                         _degrade_planning()
                         _interrupt_observation("lamp_planning_failed")
                         continue
+
+                    if horizon_failed:
+                        _disable_planning("horizon_error")
+                        self._report("[接灯提示] 接灯视野更新失败，已恢复原策略。")
+                    if not reported_planner_error and plan is not None and plan.reason == "planner_error":
+                        reported_planner_error = True
+                        self._report("[接灯提示] 接灯评估出现异常，该帧沿用原策略。")
 
                     frame_interruption = None
                     if not last_frame_playing:
@@ -703,7 +719,8 @@ class BotRunner:
                         space_pressed = input_sent and actual_down
                         if lamps is None and save_lamps:
                             lamps = LampRunStats(
-                                lamp_factory, lamp_library_status, LampPlanningStats(planning_mode, planning_status),
+                                lamp_factory, lamp_library_status,
+                                LampPlanningStats(planning_mode, planning_status, failure_reason=planning_failure),
                                 _report_lamp_observer_failure,
                             )
                         if lamps is not None:

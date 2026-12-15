@@ -744,6 +744,9 @@ class Console:
             self.run_job = self.controls = self.request = self.session_window = None
             self.session_result = self.session_result or "本次跑局已停止。"
             self.session_note.configure(text=self.session_result, foreground=TEXT)
+            if self.lamp_live_notes:
+                self.lamp_live_notes[0] = f"上次{self.lamp_live_notes[0]}"
+                self.lamp_live.configure(text="\n".join(self.lamp_live_notes))
             if not self.closing:
                 if self.history_job is None:
                     self.refresh()
