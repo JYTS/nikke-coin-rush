@@ -99,7 +99,8 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
             if index == 7 and fault in ("focus", "stop", "pause", "release"):
                 action = "wait"
             applied = self.active and not (fault == "original_hook" and index == 6)
-            return _Plan(action, applied) if action is not None else None
+            route = "laser_relay" if action == "hook" else "relay"
+            return _Plan(action, applied, route=route) if action is not None else None
 
     if fault == "legacy":
         monkeypatch.delattr(Policy, "last_cliff_plan")
@@ -169,7 +170,7 @@ def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys
         assert cliff["baseline_inputs"] == {"jump": int(mode == "shadow"), "hook": 0}
         assert not any(cliff["blocked"].values())
     expected = next(row for row in cliff["examples"] if row["action"] == "hook" and row["executed"])
-    assert expected["route"] == "relay" and expected["target_px"] == 729.2
+    assert expected["route"] == "laser_relay" and expected["target_px"] == 729.2
     assert expected["speed_px_s"] == 626 and expected["speed_trusted"] is True
     assert expected["window_start_ms"] == expected["window_end_ms"] == -25
     assert expected["launch_delay_ms"] == 20 and expected["observed_lamps"] == 2 and expected["template_support"] == 0
@@ -181,7 +182,7 @@ def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys
     assert main(args) == 0
     text = capsys.readouterr().out
     assert "起跳发送 1 次 · 出钩发送 1 次 · 主动等待 1 段" in text
-    assert "已发送出钩 · relay" in text and "相对窗口 -25 ～ -25 ms" in text
+    assert "已发送出钩 · 连续激光接灯" in text and "相对窗口 -25 ～ -25 ms" in text
     assert main(["run-report", "--recordings-dir", str(tmp_path / "shadow"), "--lamps"]) == 0
     text = capsys.readouterr().out
     assert "原策略发送起跳 · relay" in text and "已发送起跳" not in text
@@ -194,8 +195,8 @@ def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys
     ui.details = SimpleNamespace(configure=lambda **values: lines.append(values["text"]))
     ui.tree = SimpleNamespace(selection=lambda: ("0",))
     ui._show_details()
-    assert "断崖建议（帧 / 段）" in lines[0]
-    assert "已发送出钩 · relay" in lines[0] and "建议出钩 · relay" not in lines[0]
+    assert "接灯路线建议（帧 / 段）" in lines[0]
+    assert "已发送出钩 · 连续激光接灯" in lines[0] and "建议出钩 · 连续激光接灯" not in lines[0]
 
 
 def test_optional_route_read_failure_keeps_required_key_release(monkeypatch, tmp_path):
@@ -253,7 +254,7 @@ def test_route_is_unknown_when_the_policy_provides_no_route_evidence(monkeypatch
     _run(monkeypatch, tmp_path, "shadow", fault=fault)
     assert "cliff" not in _planning(tmp_path)
     assert main(["run-report", "--lamps", "--recordings-dir", str(tmp_path)]) == 0
-    assert "断崖路线记录未知" in capsys.readouterr().out
+    assert "接灯路线记录未知" in capsys.readouterr().out
 
 
 def test_active_without_save_keeps_dispatch(monkeypatch, tmp_path):

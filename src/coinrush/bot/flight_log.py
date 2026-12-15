@@ -811,21 +811,21 @@ def cliff_planning_text(planning: dict | None) -> str:
         return "断崖路线未评估（原策略）"
     cliff = (planning or {}).get("cliff")
     if cliff is None:
-        return "断崖路线记录未知"
+        return "接灯路线记录未知"
 
     def count(action: str, key: str) -> str:
         value = cliff["actions"][action][key]
         return str(value) if value is not None else "未知"
 
     if cliff["actions"] is None:
-        summary = "断崖路线记录未知"
+        summary = "接灯路线记录未知"
     else:
         suggested = " · ".join(
             f"{_CLIFF_ACTION_LABELS[action]} {count(action, 'suggested_frames')} / {count(action, 'suggested_episodes')}"
             for action in CLIFF_ACTIONS
         )
         summary = (
-            f"断崖建议（帧 / 段） {suggested} | 实际干预 起跳发送 {count('jump', 'executed')} 次 · "
+            f"接灯路线建议（帧 / 段） {suggested} | 实际干预 起跳发送 {count('jump', 'executed')} 次 · "
             f"出钩发送 {count('hook', 'executed')} 次 · 主动等待 {count('wait', 'executed')} 段"
         )
         if baseline := cliff.get("baseline_inputs"):
@@ -864,7 +864,8 @@ def cliff_planning_example_text(example: dict) -> str:
         label = f"{_CLIFF_ACTION_LABELS[action]}被拦截（{_CLIFF_BLOCK_LABELS[block]}）"
     elif baseline := example.get("baseline_input"):
         label = f"原策略发送{_CLIFF_ACTION_LABELS[baseline]}"
-    fields = [label, example["route"], example["reason"]]
+    route = "连续激光接灯" if example["route"] == "laser_relay" else example["route"]
+    fields = [label, route, example["reason"]]
     if (target := example["target_px"]) is not None:
         fields.append(f"目标距离 {target:g} px")
     if (speed := example["speed_px_s"]) is not None:

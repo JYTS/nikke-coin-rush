@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
+from coinrush.bot.laser_handoff import LaserHandoff
 from coinrush.bot.rush_planner import RushPlan, RushPlanner, RushStrategy
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.scoring import total_score
@@ -70,6 +71,7 @@ class BotPolicy:
         self._last_lamp_plan: LampPlan | None = None
         self._cliff_forecaster: CliffForecaster | None = None
         self._cliff_route: CliffRoutePlanner | None = None
+        self._laser_handoff: LaserHandoff | None = None
         self._last_cliff_plan: CliffPlan | None = None
         self._rush_planner: RushPlanner | None = None
         self._rush_planning_active = False
@@ -84,7 +86,7 @@ class BotPolicy:
         active: bool = False,
         strategy: str = "route",
     ) -> None:
-        """Evaluate cliff routes, or select the existing release-only comparison."""
+        """Evaluate cliff and laser routes, or select the release-only comparison."""
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
         if strategy not in ("route", "release"):
@@ -100,6 +102,8 @@ class BotPolicy:
         self._cliff_forecaster = forecaster
         self._cliff_route = (CliffRoutePlanner(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                              if forecaster is not None else None)
+        self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
+                               if strategy == "route" else None)
         self._lamp_planning_active = active
         self._lamp_horizon_failed = False
         self._last_lamp_plan = None
@@ -140,6 +144,7 @@ class BotPolicy:
         self._last_lamp_plan = None
         self._last_cliff_plan = None
         self._reset_cliff_route()
+        self._reset_laser_handoff()
         if self._rush_planner is not None:
             self._rush_planner.reset()
         self._last_rush_plan = None
@@ -176,6 +181,34 @@ class BotPolicy:
             report_error = True
         if report_error:
             self._last_cliff_plan = CliffPlan("baseline", "unknown", "planner_error")
+
+    def _disable_laser_handoff(self) -> None:
+        self._laser_handoff = None
+        if self._last_cliff_plan is None or not self._last_cliff_plan.applied:
+            self._last_cliff_plan = CliffPlan("baseline", "laser_relay", "planner_error")
+
+    def _reset_laser_handoff(self) -> bool:
+        if self._laser_handoff is None:
+            return False
+        try:
+            self._laser_handoff.reset()
+        except Exception:
+            self._disable_laser_handoff()
+            return False
+        return True
+
+    def _observe_laser_handoff(
+        self, ts: TrackedState, *, holding: bool,
+    ) -> tuple[CliffPlan, Chandelier] | None:
+        if self._laser_handoff is not None:
+            try:
+                if holding:
+                    self._laser_handoff.observe_hold(ts)
+                else:
+                    return self._laser_handoff.observe(ts)
+            except Exception:
+                self._disable_laser_handoff()
+        return None
 
     def _observe_cliff_route(
         self, ts: TrackedState, horizon: LampHorizon | None, eff_vy: float,
@@ -588,6 +621,8 @@ class BotPolicy:
 
         # 2. Active chandelier grapple hold
         if self._state == "GRAPPLING":
+            if horizon is not None:
+                self._observe_laser_handoff(ts, holding=True)
             hold_elapsed = ts.t - self._grapple_start_t
             target_hold_s = _clamp(
                 cfg.grapple_travel_px / ts.vx_px_s + self._latched_hold_jitter_s,
@@ -769,6 +804,11 @@ class BotPolicy:
             and not ts.grounded
             and over_laser
             and self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
+        )
+
+        laser_window = (
+            self._observe_laser_handoff(ts, holding=False)
+            if horizon is not None and following_grapple else None
         )
 
         # 4. Airborne grapple check
@@ -1023,6 +1063,12 @@ class BotPolicy:
                             if target is not None and not has_target_ch:
                                 aimed_lamp, has_target_ch = target, True
                                 added_hook = True
+                added_laser_hook = False
+                if laser_handoff and laser_window is not None and not has_target_ch and self._last_cliff_plan is None:
+                    self._last_cliff_plan, target = laser_window
+                    if self._lamp_planning_active and self._reset_laser_handoff():
+                        aimed_lamp, has_target_ch = target, True
+                        added_laser_hook = added_hook = True
                 if has_target_ch:
                     worth = (
                         p.is_rush
@@ -1053,6 +1099,13 @@ class BotPolicy:
                             else None
                         )
                         self._latched_hold_jitter_s = self._sample_hold_jitter()
+                        if horizon is not None and self._laser_handoff is not None and not added_laser_hook:
+                            try:
+                                self._laser_handoff.record_hook(
+                                    ts, aimed_lamp, jump_t=self._last_jump_start_t, after_grapple=following_grapple,
+                                )
+                            except Exception:
+                                self._disable_laser_handoff()
                         if self._lamp_planner is not None:
                             self._lamp_planner.start_hold(ts, aimed_lamp, eff_vy)
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")

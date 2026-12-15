@@ -1,6 +1,6 @@
 # 长激光上方的连续接灯复核
 
-这两段实机受击仍未修复。保留现有接灯保护，新增合成回归和可执行的时序对照。只有在减少受击且不引入新空钩或坠崖时，才有依据启用新的交接策略。
+这两段实机受击用于定位连续激光上方的第二钩时机。动态接灯已通过合成闭环回归，这两段实机的触发与避伤效果仍待验证。
 
 ## 实机片段
 
@@ -32,6 +32,27 @@
 
 闭环对照沿用仿真默认的 1.0 爪线斜率。独立几何验证再使用从实机画面估读的约 1.19 斜率和手部起点，并为接触后的继续下落预留约 12 px。以 `212228` 的第 38 帧为例，仿真爪形在 12、22 ms 有安全接触窗口，实机近似爪形则在 32、42 ms 才有。`201042` 的第 36 帧在实机近似爪形中只在 42 ms 有窗口。有效延迟和物理脱离姿态无法由现有取样精确辨识，当前可见信息也不能在起跳前区分下一盏的实际位置。
 
+## 第二钩窗口
+
+路线规划从已观测的起跳和首钩开始跟踪。首钩按下后 105–205 ms 内，需要至少两个清晰体心观测，首尾至少相隔 30 ms。用首灯框、滚速和体心轨迹校验两种爪形、四档输入延迟。拟合误差超过 1.5 px 或拉起证据不足时沿用原策略。保留平均误差距最佳值不超过 1.6 px 的候选。第二钩沿用首钩筛出的爪形假设。
+
+激光轮廓从首钩起连续跟踪。松手后要看到同一条激光仍覆盖角色，前方第二灯的完整框至少连续出现两帧。用三个连续体心观测核对下落速度，并检查灯框横移和滚速是否一致。遮挡、异常体心、护盾、踩地、激光间隙、断崖或 RUSH 都使评估回退。可信窗口要求所有保留的爪形和延迟在当前帧都能接触内缩 3 px 的灯框，接灯时在光束上方至少保留 12 px 的刹车余量。二钩延迟缩短时，爪尖可能在到达灯框前就已越过可接高度。当前窗口额外复核比拟合延迟短 12 ms 的情况，并留 2 ms 的拟合余量，延迟下限取 4 ms。然后按最近一次采集间隔前推两帧，只有两次推演中所有拟合候选均失去安全窗口，才建议立即出钩。采集间隔突然缩短时，可能提前判断窗口关闭。
+
+仅评估模式记录“连续激光接灯”建议。动态接灯只在原策略当帧没有出钩且既有冷却和离地判断允许时补钩。首跳、首钩和松爪沿用现有决策，局报按实际发送结果记录干预。首钩时间缺失时，或体心剧烈抖动使轨迹拟合不可信时，策略会回退。上面两段实机片段分别出现体心跳变和首跳采样缺失，因此可能触发回退，实机避伤效果仍待验证。
+
+| 闭环合成场景 | 组数 | 受击次数（原策略 → 动态） | 空钩次数（原策略 → 动态） |
+| --- | ---: | ---: | ---: |
+| 标准参数，浅爪 | 576 | 164 → 132 | 12 → 12 |
+| 标准参数，陡爪 | 576 | 245 → 245 | 138 → 138 |
+| 独立灯距、速度、帧率和延迟，浅爪 | 540 | 165 → 141 | 0 → 0 |
+| 独立灯距、速度、帧率和延迟，陡爪 | 540 | 217 → 216 | 100 → 100 |
+| 独立参数加卷身、丢帧和误检尖峰，浅爪，种子 0 / 91 | 各 540 | 223 → 220 / 191 → 177 | 0 → 0 / 2 → 2 |
+| 独立参数加卷身、丢帧和误检尖峰，陡爪，种子 0 / 91 | 各 540 | 171 → 170 / 214 → 211 | 48 → 48 / 87 → 87 |
+| 独立参数加观测噪声，仅第二钩提前 12 ms，浅爪 | 540 | 186 → 183 | 47 → 47 |
+| 独立参数加观测噪声，仅第二钩提前 12 ms，陡爪 | 540 | 351 → 348 | 224 → 224 |
+
+逐组对照均未新增受击、空钩或坠崖，首灯脱离轨迹和首次松爪时间一致。另用单灯、分段激光、可见断崖和临窗误检分别验证回退，并用同一随机流对比原策略和仅评估模式的逐帧决策。
+
 ## 复现
 
 从当前工作树运行，`$python` 指向可用的仓库虚拟环境的 `python.exe`。命令只用合成场景，不需要录屏、游戏窗口或输入设备。
@@ -39,5 +60,15 @@
 ```powershell
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 & $python -B tests/test_laser_handoff_timing.py
+& $python -B tests/test_laser_handoff_timing.py --relay
+& $python -B tests/test_laser_handoff_timing.py --relay --steep
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --steep
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --noise-seed 0
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --steep --noise-seed 0
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --noise-seed 91
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --steep --noise-seed 91
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --noise-seed 91 --second-hook-earlier-ms 12
+& $python -B tests/test_laser_handoff_timing.py --relay --holdout --steep --noise-seed 91 --second-hook-earlier-ms 12
 & $python -B -m pytest -q -p no:cacheprovider --basetemp (Join-Path $env:TEMP 'lct-check') tests/test_laser_handoff_timing.py
 ```

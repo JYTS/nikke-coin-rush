@@ -349,7 +349,7 @@ class Console:
             options, "接灯", LAMP_PLANNING_LABELS, lamp_planning_mode(self.cfg.bot.lamp_planning),
         )
         self._wrapped(
-            options, text="默认仅评估。动态接灯可调整断崖起跳和出钩时机。停止后可切回原策略。",
+            options, text="默认仅评估。动态接灯可调整断崖起跳和接灯出钩时机。停止后可切回原策略。",
             pady=(0, self.px(8)),
         )
         self.rush_picker = self._planning_picker(
