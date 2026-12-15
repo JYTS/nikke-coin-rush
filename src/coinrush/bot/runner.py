@@ -31,6 +31,7 @@ from coinrush.bot.flight_log import (
     save_run_artifacts,
     save_run_observation,
 )
+from coinrush.bot.guarded_run import GuardedSingleRun
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
@@ -99,6 +100,7 @@ class BotRunner:
         ocr_backend: OcrBackend | None = None,
         *,
         auto_start_target: WindowInfo | None = None,
+        guarded_run: GuardedSingleRun | None = None,
         session_target: WindowInfo | None = None,
         manual_limit: int | None = None,
         report: Callable[[str], None] | None = None,
@@ -116,6 +118,7 @@ class BotRunner:
         self._debug_window = debug_window
         self._ocr_backend: OcrBackend = ocr_backend if ocr_backend is not None else WinRtOcrBackend()
         self._auto_start_target = auto_start_target
+        self._guarded_run = guarded_run
         self._session_target = session_target or auto_start_target
         self._manual_limit = manual_limit
         self._report = report if report is not None else print
@@ -132,7 +135,7 @@ class BotRunner:
 
     def _click_restart(self, window: WindowInfo, rng: random.Random) -> bool:
         rect = window.client_rect_screen
-        jitter = self._bot_cfg.enable_human_jitter
+        jitter = self._guarded_run is None and self._bot_cfg.enable_human_jitter
         dx = rng.uniform(-18.0, 18.0) if jitter else 0.0
         dy = rng.uniform(-6.0, 6.0) if jitter else 0.0
         cx, cy = norm_to_client(
@@ -143,9 +146,8 @@ class BotRunner:
             self._cfg.capture.out_w,
             self._cfg.capture.out_h,
         )
-        return self._ctrl.click_screen(
-            rect.left + int(round(cx)), rect.top + int(round(cy)), hold_s=0.055,
-        )
+        x, y = rect.left + int(round(cx)), rect.top + int(round(cy))
+        return self._ctrl.click_screen(x, y, hold_s=0.055)
 
     def run(self) -> int:
         """Run the main control loop, optionally with a bounded auto-start batch."""
@@ -217,7 +219,8 @@ class BotRunner:
 
         toggle_key = self._cfg.hotkeys.toggle.upper()
         stop_key = self._cfg.hotkeys.stop.upper()
-        batch = (
+        guarded = self._guarded_run
+        batch = guarded or (
             AutoStartBatch(bcfg.max_runs, time.perf_counter())
             if self._auto_start_target is not None
             else None
@@ -251,6 +254,7 @@ class BotRunner:
         pending_settlement = False
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
+        settlement_save_failed = False
 
         def _disable_planning(reason: str) -> None:
             nonlocal planning_status, planning_failure
@@ -398,6 +402,7 @@ class BotRunner:
             pickups: PickupStats | None,
             reserved: bool,
         ) -> None:
+            nonlocal settlement_save_failed
             try:
                 if pickups is not None:
                     try:
@@ -440,6 +445,7 @@ class BotRunner:
                     f"识别={stats['avg_infer_ms']:.1f}ms{dir_s}"
                 )
             except Exception as exc:
+                settlement_save_failed = True
                 logger.exception("后台保存结算日志失败: %s", exc)
                 if self._report_to_ui is not None:
                     self._report_to_ui(f"[保存失败] {exc}")
@@ -496,7 +502,9 @@ class BotRunner:
             last_countdown_t = None
             opening_countdown_t = None
             restart_transition = False
-            if batch is not None:
+            if guarded is not None:
+                guarded.abort(reason)
+            elif batch is not None:
                 batch.interrupt(time.perf_counter())
                 if batch.playing and run.active:
                     run.start_observed = False
@@ -524,9 +532,13 @@ class BotRunner:
                         reason = batch.stop_reason(tick_t0)
                         if reason is not None:
                             end_reason = "batch_stopped"
-                            self._report(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
+                            if guarded is None:
+                                self._report(f"[自动启动停止] {reason}（已完成 {batch.completed_runs}/{batch.max_runs} 局）。")
                             break
                     current_pause_count = self._hk.pause_count
+                    if guarded is not None and (current_pause_count != pause_count or not self._hk.is_active):
+                        guarded.abort("收到暂停指令")
+                        break
                     if current_pause_count != pause_count:
                         pause_count = current_pause_count
                         _interrupt_observation("paused")
@@ -552,12 +564,21 @@ class BotRunner:
                             self._report(f"[运行中] 自动操作已启动（按 {toggle_key} 暂停，{stop_key} 急停）。")
 
                     # Throttle window enumeration; fast-check foreground every tick
-                    if cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
+                    if guarded is not None:
+                        cached_win = guarded.window(tick_t0)
+                        self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
+                        if cached_win is None:
+                            self._ctrl.release_all()
+                            if guarded.stop_reason(time.perf_counter()) is not None:
+                                break
+                            self._hk.stop_event.wait(0.05)
+                            continue
+                    elif cached_win is None or (tick_t0 - last_win_query) >= self._WINDOW_REFRESH_S:
                         cached_win = self._find_window()
                         last_win_query = tick_t0
                         self._active_hwnd_box[0] = cached_win.hwnd if cached_win is not None else 0
 
-                    if (
+                    if guarded is None and (
                         cached_win is None
                         or cached_win.minimized
                         or cached_win.client_rect_screen.width <= 0
@@ -586,7 +607,13 @@ class BotRunner:
                     grab_ms = (time.perf_counter() - g0) * 1000.0
                     if canvas is None:
                         settlement_ready_t = None
-                        _interrupt_observation("capture_failed")
+                        if guarded is not None:
+                            guarded.interrupt(time.perf_counter(), "无法捕获游戏画面")
+                            self._ctrl.release_all()
+                            if guarded.armed:
+                                break
+                        else:
+                            _interrupt_observation("capture_failed")
                         self._hk.stop_event.wait(0.05)
                         continue
 
@@ -599,11 +626,22 @@ class BotRunner:
                     current_pause_count = self._hk.pause_count
                     if not self._hk.is_active or current_pause_count != pause_count:
                         pause_count = current_pause_count
+                        if guarded is not None:
+                            guarded.abort("收到暂停指令")
+                            break
                         _interrupt_observation("paused")
+                        continue
+                    if guarded is not None and guarded.window(
+                        time.perf_counter(), cached_win.client_rect_screen,
+                    ) is None:
+                        self._ctrl.release_all()
+                        if guarded.stop_reason(time.perf_counter()) is not None:
+                            break
+                        self._hk.stop_event.wait(0.05)
                         continue
 
                     repeated_countdown = False
-                    if perc.state == GameState.COUNTDOWN:
+                    if guarded is None and perc.state == GameState.COUNTDOWN:
                         # A seen pause/load/terminal transition and a second nearby countdown
                         # frame are required to replace an already observed round.
                         repeated_countdown = (
@@ -619,11 +657,12 @@ class BotRunner:
                             restart_transition = True
                         elif perc.state == GameState.PLAYING and not perc.is_transition:
                             restart_transition = False
-                    perc = terminal_guard.update(now_t, perc)
+                    if guarded is None:
+                        perc = terminal_guard.update(now_t, perc)
                     if batch is None:
                         opening_countdown_t = update_countdown_evidence(opening_countdown_t, now_t, perc)
 
-                    if perc.state == GameState.PAUSED:
+                    if guarded is None and perc.state == GameState.PAUSED:
                         _reset_control()
                         run.break_observation("paused")
                         if lamps is not None:
@@ -642,7 +681,7 @@ class BotRunner:
                         if batch.stop_reason(time.perf_counter()) is not None:
                             self._ctrl.release_all()
                             continue
-                        if not self._window_provider.is_foreground(cached_win.hwnd):
+                        if guarded is None and not self._window_provider.is_foreground(cached_win.hwnd):
                             _interrupt_observation("focus_lost")
                             cached_win = None
                             self._active_hwnd_box[0] = 0
@@ -654,14 +693,28 @@ class BotRunner:
                         was_playing = batch.playing
                         if not batch.observe(now_t, perc, batch_ready):
                             self._ctrl.release_all()
-                            if batch.can_click(now_t, batch_ready, bcfg.restart_delay_s):
-                                fresh_win = self._find_window()
+                            if guarded is None:
+                                can_click = batch.can_click(now_t, batch_ready, bcfg.restart_delay_s)
+                            else:
+                                can_click = guarded.can_click(
+                                    now_t, batch_ready, bcfg.restart_delay_s, cached_win.client_rect_screen,
+                                )
+                                if guarded.stop_reason(time.perf_counter()) is not None:
+                                    break
+                            if can_click:
+                                fresh_win = (
+                                    self._find_window() if guarded is None else
+                                    guarded.window(time.perf_counter(), cached_win.client_rect_screen)
+                                )
                                 if (
                                     fresh_win is None
                                     or fresh_win.minimized
                                     or fresh_win.client_rect_screen != cached_win.client_rect_screen
-                                    or not self._window_provider.is_foreground(fresh_win.hwnd)
+                                    or (guarded is None and not self._window_provider.is_foreground(fresh_win.hwnd))
                                 ):
+                                    if guarded is not None:
+                                        guarded.abort("点击前游戏窗口已失焦或变化")
+                                        break
                                     _interrupt_observation("focus_lost")
                                     cached_win = None
                                     self._active_hwnd_box[0] = 0
@@ -677,6 +730,8 @@ class BotRunner:
                                         batch.record_click(click_t, sent)
                                         if sent:
                                             self._report(f"[自动启动] 已点击重新开始，等待第 {batch.completed_runs + 1} 局开局。")
+                                if guarded is not None and guarded.stop_reason(time.perf_counter()) is not None:
+                                    break
                             self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
                             continue
                         if batch.playing and not was_playing:
@@ -685,6 +740,8 @@ class BotRunner:
                                 self._report_to_ui(f"[运行中] 第 {batch.completed_runs + 1}/{batch.max_runs} 局已开局。")
 
                     last_frame_playing = perc.state == GameState.PLAYING and not perc.is_transition
+                    if guarded is not None and not last_frame_playing:
+                        self._ctrl.release_all()
                     if run.timing is not None and not last_frame_playing:
                         run.timing.intervals.break_sequence()
 
@@ -782,6 +839,13 @@ class BotRunner:
                         if lamps is not None:
                             lamps.cliff_interrupted(ts.t, cliff_plan, dec, "stopped")
                         break
+                    elif guarded is not None and (
+                        not self._hk.is_active or self._hk.pause_count != pause_count
+                        or not guarded.can_send_input(time.perf_counter())
+                    ):
+                        self._ctrl.release_all()
+                        guarded.abort("输入前复核失败或收到暂停指令")
+                        break
                     elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
                         self._ctrl.release_all()
                         if lamps is not None:
@@ -822,6 +886,9 @@ class BotRunner:
                                     frame_interruption = "input_failed"
                             elif not dec.desired_space_down and is_down:
                                 input_sent = self._ctrl.up("space")
+                                if guarded is not None and not input_sent:
+                                    self._ctrl.release_all()
+                                    frame_interruption = "input_failed"
 
                     if frame_interruption is not None:
                         # Keep the observation without logging an action that failed or was cancelled.
@@ -870,6 +937,8 @@ class BotRunner:
                         )
                         if frame_interruption is not None:
                             _interrupt_observation(frame_interruption)
+                            if guarded is not None:
+                                break
                             self._hk.stop_event.wait(0.05)
                             continue
 
@@ -884,6 +953,8 @@ class BotRunner:
                             last_settlement_canvas = canvas.copy()
                         if batch_ready or is_settlement_ready(canvas, vcfg):
                             _submit_pending_run()
+                            if guarded is not None:
+                                break
                     elif (
                         perc.state == GameState.SETTLEMENT and not perc.is_transition
                         and not run.active and lamps is not None and is_settlement_ready(canvas, vcfg)
@@ -969,6 +1040,10 @@ class BotRunner:
             return 130
         finally:
             self._ctrl.release_all()
+            if guarded is not None:
+                self._active_hwnd_box[0] = 0
+                guarded.abort("收到急停或运行中断")
+                self._report(f"[单局保护停止] {guarded.stop_reason(time.perf_counter())}（已完成 {guarded.completed_runs}/1 局）。")
             if pending_settlement:
                 _submit_pending_run()
             else:
@@ -980,4 +1055,4 @@ class BotRunner:
             if self._debug_window:
                 cv2.destroyAllWindows()
 
-        return 0
+        return 0 if guarded is None or (guarded.completed_runs and not settlement_save_failed) else 1

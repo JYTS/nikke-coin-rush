@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from coinrush.config import WindowConfig
@@ -229,6 +229,163 @@ class Win32WindowBackend:
                 self._kernel32.CloseHandle(htoken)
         finally:
             self._kernel32.CloseHandle(hproc)
+
+
+class GuardedTargetError(RuntimeError):
+    """The pinned target or its permissions can no longer be verified."""
+
+
+class GuardedWindowProbe:
+    """Check the pinned process, console desktop and window using read-only Win32 queries."""
+
+    _TOKEN_INTEGRITY_LEVEL = 25
+    _UOI_NAME = 2
+    _DESKTOP_READOBJECTS = 0x0001
+    _GA_ROOT = 2
+
+    def __init__(self, backend: Win32WindowBackend, target: WindowInfo) -> None:
+        self._backend = backend
+        self._target = target
+        self._user32 = u = backend._user32
+        self._kernel32 = k = backend._kernel32
+        self._advapi32 = a = backend._advapi32
+        filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
+        signatures = (
+            (k.GetProcessTimes, [wintypes.HANDLE, filetime_ptr, filetime_ptr, filetime_ptr, filetime_ptr], wintypes.BOOL),
+            (k.ProcessIdToSessionId, [wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+            (k.WTSGetActiveConsoleSessionId, [], wintypes.DWORD),
+            (a.GetSidSubAuthorityCount, [ctypes.c_void_p], ctypes.POINTER(ctypes.c_ubyte)),
+            (a.GetSidSubAuthority, [ctypes.c_void_p, wintypes.DWORD], ctypes.POINTER(wintypes.DWORD)),
+            (u.GetProcessWindowStation, [], wintypes.HANDLE),
+            (u.OpenInputDesktop, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+            (u.CloseDesktop, [wintypes.HANDLE], wintypes.BOOL),
+            (u.GetUserObjectInformationW, [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ], wintypes.BOOL),
+            (u.WindowFromPoint, [wintypes.POINT], wintypes.HWND),
+            (u.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            (u.GetCursorPos, [ctypes.POINTER(wintypes.POINT)], wintypes.BOOL),
+        )
+        for func, argtypes, restype in signatures:
+            func.argtypes = argtypes
+            func.restype = restype
+
+        self._owner = self._window_owner()
+        self._process = self._process_identity(target.pid)
+        current_process = self._process_identity(os.getpid())
+        session = self._session_id(os.getpid())
+        if (
+            not self._owner[1] or self._owner[0] != target.pid or self._process is None
+            or backend._query_exe_basename(target.pid).casefold() != target.exe.casefold()
+            or not target.exe
+        ):
+            raise GuardedTargetError("无法确认游戏窗口的进程身份")
+        if current_process is None or self._process[1] != current_process[1]:
+            raise GuardedTargetError("无法确认脚本与游戏具有相同的 Windows 完整性级别")
+        if (
+            session in (None, 0) or self._session_id(target.pid) != session
+            or self._object_name(u.GetProcessWindowStation()) != "winsta0"
+        ):
+            raise GuardedTargetError("脚本与游戏须位于同一个本地交互会话")
+        self._session = session
+
+    def _window_owner(self) -> tuple[int, int]:
+        pid = wintypes.DWORD()
+        thread_id = self._user32.GetWindowThreadProcessId(self._target.hwnd, ctypes.byref(pid))
+        return pid.value, int(thread_id)
+
+    def _session_id(self, pid: int) -> int | None:
+        session = wintypes.DWORD()
+        if self._kernel32.ProcessIdToSessionId(pid, ctypes.byref(session)):
+            return session.value
+        return None
+
+    def _object_name(self, handle: int | None) -> str | None:
+        name = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD()
+        if handle and self._user32.GetUserObjectInformationW(
+            handle, self._UOI_NAME, name, ctypes.sizeof(name), ctypes.byref(needed),
+        ):
+            return name.value.casefold()
+        return None
+
+    def _interactive(self) -> bool:
+        if self._kernel32.WTSGetActiveConsoleSessionId() != self._session:
+            return False
+        desktop = self._user32.OpenInputDesktop(0, False, self._DESKTOP_READOBJECTS)
+        if not desktop:
+            return False
+        try:
+            return self._object_name(desktop) == "default"
+        finally:
+            self._user32.CloseDesktop(desktop)
+
+    def _integrity(self, process: int) -> int | None:
+        token = wintypes.HANDLE()
+        if not self._advapi32.OpenProcessToken(process, _TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            needed = wintypes.DWORD()
+            read = self._advapi32.GetTokenInformation
+            read(token, self._TOKEN_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
+            if not needed.value:
+                return None
+            data = ctypes.create_string_buffer(needed.value)
+            if not read(token, self._TOKEN_INTEGRITY_LEVEL, data, len(data), ctypes.byref(needed)):
+                return None
+            # TOKEN_MANDATORY_LABEL starts with the SID pointer from SID_AND_ATTRIBUTES.
+            sid = ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0]
+            if sid:
+                count = self._advapi32.GetSidSubAuthorityCount(sid)[0]
+                if count:
+                    return self._advapi32.GetSidSubAuthority(sid, count - 1)[0]
+            return None
+        finally:
+            self._kernel32.CloseHandle(token)
+
+    def _process_identity(self, pid: int) -> tuple[int, int] | None:
+        process = self._kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not process:
+            return None
+        try:
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not self._kernel32.GetProcessTimes(
+                process, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+            ):
+                return None
+            integrity = self._integrity(process)
+            if integrity is None:
+                return None
+            return (created.dwHighDateTime << 32) | created.dwLowDateTime, integrity
+        finally:
+            self._kernel32.CloseHandle(process)
+
+    def view(self) -> WindowInfo | None:
+        target = self._target
+        if self._window_owner() != self._owner or self._process_identity(target.pid) != self._process:
+            raise GuardedTargetError("目标游戏窗口、进程身份或权限发生变化")
+        hwnd = target.hwnd
+        if (
+            not self._interactive() or self._backend.foreground_hwnd() != hwnd
+            or not self._user32.IsWindowVisible(hwnd) or self._user32.IsIconic(hwnd)
+        ):
+            return None
+        rect = self._backend._get_client_rect_screen(hwnd)
+        if rect.area <= 0 or self._backend.foreground_hwnd() != hwnd or self._window_owner() != self._owner:
+            return None
+        return replace(target, client_rect_screen=rect)
+
+    def owns_click_point(self, x: int, y: int) -> bool:
+        hwnd = self._user32.WindowFromPoint(wintypes.POINT(x, y))
+        return bool(hwnd and self._user32.GetAncestor(hwnd, self._GA_ROOT) == self._target.hwnd)
+
+    def cursor_at_click_point(self, x: int, y: int) -> bool:
+        point = wintypes.POINT()
+        return bool(
+            self._user32.GetCursorPos(ctypes.byref(point))
+            and abs(point.x - x) <= 2 and abs(point.y - y) <= 2
+            and self.owns_click_point(point.x, point.y)
+        )
 
 
 def is_user_admin() -> bool:

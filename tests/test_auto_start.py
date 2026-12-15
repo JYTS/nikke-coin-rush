@@ -10,8 +10,9 @@ from pynput import keyboard
 
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
-from coinrush.bot import runner as runner_module
+from coinrush.bot import flight_log, runner as runner_module
 from coinrush.bot.auto_start import AutoStartBatch
+from coinrush.bot.guarded_run import GuardedRestartMouse, GuardedSingleRun
 from coinrush.bot.runner import BotRunner
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
@@ -19,6 +20,7 @@ from coinrush.humanizer import Humanizer
 from coinrush.input import KeyController
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.types import GameState
+from coinrush.window import GuardedTargetError
 from tests.test_bot_runner import FakeKeyBackend, FakeOcrBackend, _jump_frame, _settle_frame, _settle_unready_frame, _win
 from tests.test_vision import _blank_frame, _draw_hud
 
@@ -33,6 +35,9 @@ class Step:
     foreground: bool = True
     keys: tuple = ()
     hwnd: int = 0x100
+    interactive: bool = True
+    identity_known: bool = True
+    resized: bool = False
 
 
 def _pause_frame():
@@ -55,6 +60,7 @@ class ScriptedGame:
         self.closed = False
         self.captured = []
         self.key_frames = []
+        self.force_background = False
         countdown = _blank_frame()
         _draw_hud(countdown, hp_frac=1.0)
         cv2.rectangle(countdown, (510, 240), (770, 420), (20, 200, 240), -1)
@@ -100,7 +106,17 @@ class ScriptedGame:
         return _win(self.step.hwnd)
 
     def is_foreground(self, hwnd):
-        return self.step.foreground and self.step.hwnd == hwnd
+        return not self.force_background and self.step.foreground and self.step.hwnd == hwnd
+
+    def guarded_view(self):
+        if not self.step.identity_known or self.step.hwnd != 0x100:
+            raise GuardedTargetError("目标游戏窗口、进程身份或权限发生变化")
+        if not self.step.interactive or not self.is_foreground(0x100):
+            return None
+        window = self.find_window()
+        if self.step.resized:
+            window = replace(window, client_rect_screen=replace(window.client_rect_screen, right=1279))
+        return window
 
     def grab_playfield_canvas(self, *_args):
         assert self.is_foreground(self.step.hwnd) and self.hk.is_active
@@ -112,11 +128,12 @@ class ScriptedGame:
 
 
 class FakeMouse:
-    def __init__(self, game, click_ok):
+    def __init__(self, game, click_ok, fail_first_release):
         self.game = game
         self.click_ok = click_ok
         self.moves = []
         self.events = []
+        self.fail_first_release = fail_first_release
 
     def move(self, x, y):
         self.moves.append((self.game.index, x, y))
@@ -124,6 +141,9 @@ class FakeMouse:
 
     def left_button(self, up):
         self.events.append((self.game.index, up))
+        if up and self.fail_first_release:
+            self.fail_first_release = False
+            return False
         return up or self.click_ok
 
 
@@ -131,12 +151,14 @@ class FakeMouse:
 def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def run(
         steps, *, max_runs=1, start_t=0.0, click_ok=True, save_logs=False, automatic=True,
-        on_decision=None, fail_key_down_at=None,
+        on_decision=None, fail_key_down_at=None, guarded_seconds=None, expected_code=0,
+        restart_delay_s=0.2, cursor_on_target=True, real_save=False, verify_before_click=None,
+        fail_first_mouse_release=False,
     ):
         cfg = AppConfig()
         cfg.recording.dir = str(tmp_path)
         cfg.bot = BotConfig(
-            max_runs=max_runs, auto_restart=automatic, restart_delay_s=0.2,
+            max_runs=max_runs, auto_restart=automatic, restart_delay_s=restart_delay_s,
             enable_human_jitter=False, save_run_logs=save_logs, save_death_clip=False,
         )
         hk = HotkeyListener(initially_active=True)
@@ -144,8 +166,17 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: game.t))
         monkeypatch.setattr(hk.stop_event, "wait", game.wait)
         saved = []
-        monkeypatch.setattr(runner_module, "save_run_artifacts", lambda **kw: saved.append(kw["run_stats"]))
-        mouse = FakeMouse(game, click_ok)
+        save_run_artifacts = runner_module.save_run_artifacts
+
+        def save(**kwargs):
+            saved.append(kwargs["run_stats"])
+            if real_save:
+                return save_run_artifacts(**kwargs)
+            return None
+
+        monkeypatch.setattr(runner_module, "save_run_artifacts", save)
+        monkeypatch.setattr(flight_log, "_code_version", lambda: {})
+        mouse = FakeMouse(game, click_ok, fail_first_mouse_release)
         keys = FakeKeyBackend()
         send_key = keys.send
 
@@ -159,13 +190,27 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             step = policy.step
             monkeypatch.setattr(policy, "step", lambda tracked: on_decision(game, step(tracked)))
         hwnd = [0x100]
+        guarded = (
+            None if guarded_seconds is None else GuardedSingleRun(
+                guarded_seconds, game.t, game.guarded_view, verify_before_click=verify_before_click,
+            )
+        )
+
+        def can_send_input():
+            if not (hk.is_active and not hk.stop_event.is_set() and game.is_foreground(hwnd[0])):
+                return False
+            return guarded is None or (not hk.pause_count and guarded.can_send_input(game.t))
+
         ctrl = KeyController(
             backend=keys,
-            is_foreground=lambda: game.is_foreground(hwnd[0]) and hk.is_active and not hk.stop_event.is_set(),
+            is_foreground=can_send_input,
             humanizer=Humanizer(HumanizerConfig(enabled=False)),
             sleep_fn=lambda _s: None,
             register_atexit=False,
-            mouse_backend=mouse,
+            mouse_backend=mouse if guarded is None else GuardedRestartMouse(
+                mouse, can_send_input, lambda *_point: True, lambda *_point: cursor_on_target,
+                guarded.abort,
+            ),
         )
         runner = BotRunner(
             capture_source=game,
@@ -178,9 +223,10 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             cfg=cfg,
             active_hwnd_box=hwnd,
             ocr_backend=FakeOcrBackend(),
-            auto_start_target=_win() if automatic else None,
+            auto_start_target=_win() if automatic and guarded is None else None,
+            guarded_run=guarded,
         )
-        assert runner.run() == 0
+        assert runner.run() == expected_code
         assert game.closed
         assert not ctrl.pressed_keys
         return game, mouse, keys, saved
@@ -206,6 +252,164 @@ def test_auto_start_counts_only_new_play_from_own_click(run_batch, max_runs):
     assert keys.events == [(0x39, up) for _ in click_steps for up in (False, True)]
     assert 2 not in game.captured
     assert [stats["start_observed"] for stats in saved] == [True] * max_runs
+
+
+def _guarded_opening():
+    return [Step(advance=0.125)] * 3 + [
+        Step("countdown", advance=0.125), Step("fresh", advance=0.125),
+    ]
+
+
+def test_guarded_save(run_batch, tmp_path, capsys):
+    steps = [
+        Step(advance=0.125, interactive=False), Step(advance=0.125, foreground=False),
+        Step("unready", advance=0.125),
+        *_guarded_opening(), Step("game_over", advance=0.125),
+        Step("unready", advance=0.125), Step(advance=0.125),
+    ]
+    game, mouse, keys, saved = run_batch(
+        steps, guarded_seconds=15, save_logs=True, max_runs=20, real_save=True,
+    )
+    assert game.captured == list(range(2, 11))
+    assert mouse.moves == [(5, 715, 633)]
+    assert mouse.events == [(5, False), (5, True)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert game.key_frames == [(7, False), (8, True)]
+    assert [stats["start_observed"] for stats in saved] == [True]
+    assert (tmp_path / "runs.csv").is_file()
+    assert len(list((tmp_path / "run-details").glob("*.json"))) == 1
+    assert "本局已结算（已完成 1/1 局）" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("interrupt", [
+    Step(advance=0.125, foreground=False), Step(advance=0.125, interactive=False),
+    Step(advance=0.125, identity_known=False), Step(advance=0.125, resized=True),
+    Step("unready", advance=0.125), Step(advance=0.125, keys=(_F8, _F8)),
+    Step(advance=0.125, keys=(_F9,)),
+])
+def test_guarded_single_run_cancels_after_readiness_even_before_click(run_batch, interrupt):
+    steps = [Step(advance=0.125)] * 3 + [interrupt, Step(advance=0.125)]
+    game, mouse, keys, saved = run_batch(
+        steps, guarded_seconds=15, restart_delay_s=0.5, expected_code=1,
+    )
+    assert game.index == 3
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+@pytest.mark.parametrize("interrupt", [
+    Step("fresh", advance=0.125, foreground=False), Step("fresh", advance=0.125, interactive=False),
+    Step("fresh", advance=0.125, hwnd=0x200), Step("fresh", advance=0.125, resized=True),
+    Step("fresh", advance=0.5), Step("unknown", advance=0.125),
+    Step("missing", advance=0.125), Step("countdown", advance=0.125),
+    Step("paused", advance=0.125), Step("flash", advance=0.125),
+    Step("fresh", advance=0.125, keys=(_F9,)), Step("fresh", advance=0.125, keys=(_F8, _F8)),
+])
+def test_guarded_single_run_releases_held_key_and_never_recovers(run_batch, interrupt):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), interrupt, Step(advance=0.125)],
+        guarded_seconds=15, expected_code=1, save_logs=True,
+    )
+    assert game.index == 5
+    assert mouse.events == [(2, False), (2, True)]
+    assert keys.events == [(0x39, False), (0x39, True)]
+    assert game.key_frames == [(4, False), (5, True)]
+    assert not saved
+
+
+@pytest.mark.parametrize("next_screen", ["fresh", "unknown"])
+def test_guarded_single_run_does_not_take_over_unconfirmed_opening(run_batch, next_screen):
+    steps = [Step(advance=0.125)] * 3 + [Step(next_screen, advance=0.125), Step()]
+    game, mouse, keys, saved = run_batch(steps, guarded_seconds=15, expected_code=1)
+    assert game.index == 3
+    assert mouse.events == [(2, False), (2, True)]
+    assert not (keys.events or saved)
+
+
+def test_guarded_single_run_does_not_resume_after_terminal_evidence(run_batch):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("game_over", advance=0.125), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1,
+    )
+    assert game.index == 6
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
+
+
+def test_guarded_single_run_rechecks_after_policy(run_batch):
+    def lose_focus(game, decision):
+        if game.index == 5:
+            game.force_background = True
+        return decision
+
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, on_decision=lose_focus,
+    )
+    assert game.index == 5
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert not saved
+
+
+def test_guarded_single_run_refuses_misdirected_click_without_retry(run_batch):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step()], guarded_seconds=15, expected_code=1, cursor_on_target=False,
+    )
+    assert game.index == 2
+    assert mouse.moves == [(2, 715, 633)]
+    assert not (mouse.events or keys.events or saved)
+
+
+def test_guarded_single_run_releases_mouse_again_on_failure_and_stops(run_batch):
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, fail_first_mouse_release=True,
+    )
+    assert game.index == 2
+    assert mouse.events == [(2, False), (2, True), (2, True)]
+    assert not (keys.events or saved)
+
+
+def test_guarded_single_run_rechecks_build_and_config_before_click(run_batch):
+    def version_changed():
+        raise ValueError("当前源码、入口或布局库与已核验版本不同")
+
+    game, mouse, keys, saved = run_batch(
+        _guarded_opening(), guarded_seconds=15, expected_code=1, verify_before_click=version_changed,
+    )
+    assert game.index == 2
+    assert not (mouse.moves or mouse.events or keys.events or saved)
+
+
+@pytest.mark.parametrize("wait_s", [15, 300])
+def test_guarded_single_run_has_finite_preparation(run_batch, wait_s):
+    game, mouse, keys, saved = run_batch(
+        [Step(foreground=False), Step(advance=wait_s - 0.125, interactive=False), Step(advance=0.125)],
+        guarded_seconds=wait_s, expected_code=1,
+    )
+    assert game.index == 2
+    assert not (game.captured or mouse.events or keys.events or saved)
+
+
+def test_guarded_single_run_times_out_after_one_click(run_batch, capsys):
+    steps = [Step(advance=0.125)] * 3 + [Step(advance=0.25)] * 32
+    game, mouse, keys, saved = run_batch(steps, guarded_seconds=15, expected_code=1)
+    assert game.index == len(steps) - 1
+    assert mouse.events == [(2, False), (2, True)]
+    assert not (keys.events or saved)
+    assert "未在 8 秒内确认本次开局" in capsys.readouterr().out
+
+
+def test_guarded_single_run_releases_key_at_round_deadline(run_batch, capsys):
+    game, mouse, keys, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=300.0), Step()],
+        guarded_seconds=15, expected_code=1,
+    )
+    assert game.index == 5
+    assert mouse.events == [(2, False), (2, True)]
+    assert game.key_frames == [(4, False), (5, True)]
+    assert not saved
+    assert "已达到本局 5 分钟上限" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("max_runs", [0, -1, 21, 2.0, True])
