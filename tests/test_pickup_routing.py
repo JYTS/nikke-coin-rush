@@ -244,8 +244,8 @@ def test_coin_hop_can_wait_for_a_low_pickup_without_losing_ground_coins(
     kind: str, delay: bool, arch_bias: bool,
 ) -> None:
     class ImmediateCoinHop(BotPolicy):
-        def _wait_for_flat_pickup(self, *args: object) -> bool:
-            return False
+        def _plan_flat_pickup(self, *args: object) -> None:
+            return None
 
     items = _flat_arc_items(kind, pickup_in_center=True)
     settings = {"fps": 36, "speed": 520, "delay": delay, "arch_bias": arch_bias}
@@ -283,3 +283,49 @@ def test_coin_hop_does_not_wait_through_an_obstacle_detection_gap() -> None:
     visible = replace(flat, obstacles=(table,))
     assert policy.step(_ts(1.0 - 1 / 36, visible, vx=520.0)).reason == "hold_none"
     assert policy.step(_ts(1.0, flat, vx=520.0)).reason == "jump_safe_coins"
+
+
+@pytest.mark.parametrize("hazard", (False, True))
+def test_flat_pickup_waits_for_the_evaluated_frame_unless_an_obstacle_takes_priority(hazard: bool) -> None:
+    policy = BotPolicy(BotConfig(target_fps=50, default_vx_px_s=500, enable_human_jitter=False))
+    items = (
+        Collectible("blueprint", BBox(530, 462, 547, 489)),
+        Collectible("gold_coin", BBox(602, 400, 625, 413)),
+        Collectible("gold_coin", BBox(545, 412, 559, 426)),
+    )
+    world_items = tuple(
+        SimCollectible(i, item.kind, item.bbox.x1 - 445, item.bbox.x2 - 445, item.bbox.y1, item.bbox.y2)
+        for i, item in enumerate(items)
+    )
+    world = ScoringWorld(
+        ScenarioTrack("wait_for_both_coins", (), (), (), world_items, 1500),
+        seed=4,
+        world_cfg=WorldConfig(sim_fps=50, start_vx_px_s=500, max_vx_px_s=500, max_episode_s=1),
+        vision_cfg=VisionConfig(floor_surface_y=550),
+    )
+    laser = Obstacle("laser", BBox(555, 538, 650, 550), 110.0)
+    decisions = []
+    for frame in range(3):
+        moved = tuple(
+            replace(item, bbox=replace(item.bbox, x1=item.bbox.x1 - 10 * frame, x2=item.bbox.x2 - 10 * frame))
+            for item in items
+        )
+        p = _perc(
+            feet_y=550, collectibles=moved,
+            obstacles=(laser,) if hazard and frame == 1 else (),
+        )
+        state = replace(_ts(1.0 + 0.02 * frame, p, vx=500), floor_y=550)
+        decisions.append(policy.step(state))
+        world.step(0.02, decisions[-1].desired_space_down)
+
+    if hazard:
+        assert [d.reason for d in decisions] == ["hold_none", "jump_obstacle", "tap_hold"]
+        assert policy._flat_pickup_wait is None
+    else:
+        # At frame 1 the blueprint is already reachable, but a tap would
+        # miss one of the two coins that frame 2 can collect.
+        assert [d.reason for d in decisions] == ["hold_none", "hold_none", "jump_pickup"]
+        assert decisions[-1].pickup_target == moved[0]
+        while not world.done:
+            world.step(0.02, False)
+        assert (world.blueprint_count, world.gold_coins, world.jumps, world.damage_hits) == (1, 2, 1, 0)
