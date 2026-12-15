@@ -1113,7 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument(
         "--case", choices=[case.name for case in lamp_hook_study.HOOK_CASES],
-        help="仅运行指定场景，fast-* 和 long-3 用于 --hook-study",
+        help="仅运行指定场景，fast-*、unknown-* 和 long-3 用于 --hook-study",
     )
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
     lr_p.add_argument(

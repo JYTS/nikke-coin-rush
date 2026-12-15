@@ -414,7 +414,8 @@ def _simulate(
         noise_cfg=_NOISE,
         noise_rng=frame_rng,
     )
-    cfg = BotConfig(default_vx_px_s=case.speed_px_s)
+    # Only legacy studies seed the tracker and policy with world ground truth.
+    cfg = BotConfig(default_vx_px_s=case.speed_px_s) if hook_trace is None else BotConfig()
     tracker = PerceptionTracker(cfg, _VISION)
     policy_rng = random.Random(seed + 2_000_000)
     policy = (

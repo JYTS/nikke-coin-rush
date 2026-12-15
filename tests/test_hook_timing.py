@@ -158,6 +158,7 @@ def test_cli_runs_all_four_modes_and_keeps_prefixes(fake_policy, tmp_path, capsy
     assert main(args) == 0
     assert capsys.readouterr().out == first
     assert report["invariants_passed"]
+    assert report["tracker_initial_vx_px_s"] == 560.0
     assert report["lamp_library_samples"] == 0 and report["seeds"] == [1200]
     long, short = report["cases"]
     assert short == {**long, "name": "fast-3-30", "offsets_px": long["offsets_px"][:3]}
@@ -194,6 +195,35 @@ def test_cli_runs_all_four_modes_and_keeps_prefixes(fake_policy, tmp_path, capsy
             assert group["routes"]["active"]["intervention_reasons"] == {"fixture_wait": 1}
             compared_interventions += 1
     assert compared_interventions > 0
+
+
+def test_hook_study_starts_with_live_scroll_prior_and_legacy_keeps_known_speed():
+    case = next(case for case in study.HOOK_CASES if case.name == "unknown-4")
+    hook = lab._HookTrace(frames=[])
+    legacy = lab._EpisodeTrace(frames=[])
+    lab._simulate(case, 905, 1200, "baseline", trace=hook)
+    lab._simulate(case, 905, 1200, "baseline", trace=legacy)
+
+    assert hook.frames[0][0].vx_px_s == 560.0
+    assert legacy.frames[0][0].vx_px_s == case.speed_px_s == 785
+    assert any(ts.vx_px_s > 560.0 for ts, _ in hook.frames[1:])
+
+
+def test_unknown_shore_cli_keeps_the_four_and_three_lamp_prefix(capsys):
+    args = ["lamp-routes", "--hook-study", "--case", "unknown-4", "--seed", "1200", "--json"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    long, short = report["cases"]
+    assert long == {
+        "name": "unknown-4", "first_lead_px": 91, "offsets_px": [0, 430, 870, 1320],
+        "fps": 36, "speed_px_s": 785, "lag_ms": 28, "detach_dist_px": 110, "laser": None,
+    }
+    assert short == {**long, "name": "unknown-3", "offsets_px": long["offsets_px"][:3]}
+    assert report["invariants_passed"]
+    assert len(report["prefix_comparisons"]) == 3
+    checks = [row for pair in report["prefix_comparisons"] for row in pair["routes"].values()]
+    assert all(check["shared_observation_frames"] > 0 and check["same_prefix_decisions"] for check in checks)
+    assert any("cliffs" in check["first_perception_differences"] for check in checks)
 
 
 def test_random_streams_start_from_the_same_frame_even_after_an_active_intervention(fake_policy):

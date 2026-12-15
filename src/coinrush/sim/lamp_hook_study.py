@@ -7,15 +7,18 @@ from collections import Counter
 from dataclasses import asdict, replace
 from typing import Sequence
 
+from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampSample
 from coinrush.sim import lamp_routes as lab
 
 _FAST_30 = lab.RouteCase("fast-6-30", 80, (0, 457, 917, 1379, 1838, 2298), 30, 970, 32, 105)
 _FAST_40 = replace(_FAST_30, name="fast-6-40", fps=40)
+_UNKNOWN_4 = lab.RouteCase("unknown-4", 91, (0, 430, 870, 1320), 36, 785, 28, 110)
 _PREFIX_PAIRS = (
     (lab.LONG_CASE, lab.LONG_PREFIX_CASE),
     (_FAST_30, replace(_FAST_30, name="fast-3-30", offsets_px=_FAST_30.offsets_px[:3])),
     (_FAST_40, replace(_FAST_40, name="fast-3-40", offsets_px=_FAST_40.offsets_px[:3])),
+    (_UNKNOWN_4, replace(_UNKNOWN_4, name="unknown-3", offsets_px=_UNKNOWN_4.offsets_px[:3])),
 )
 _PRESSURE_CASES = tuple(case for pair in _PREFIX_PAIRS for case in pair)
 HOOK_CASES = (*lab.CASES, *_PRESSURE_CASES)
@@ -186,6 +189,7 @@ def compare_hook_study(
         "landing_gap_px": lab._LANDING_GAP,
         "max_episode_s": lab._MAX_EPISODE_S,
         "noise": asdict(lab._NOISE),
+        "tracker_initial_vx_px_s": BotConfig().default_vx_px_s,
         "models": models,
         "cases": [asdict(case) for case in cases],
         "seeds": seeds,
