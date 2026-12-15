@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from coinrush.bot.lamp_layout import (
     MAX_SCENE_MS,
+    LampFeature,
     LampObserver,
     LampSample,
     _GROUND_CONFIRM_S,
@@ -14,9 +15,11 @@ from coinrush.bot.lamp_layout import (
     _LAMP_WIDTH,
     _MAX_FRAME_GAP,
     _MIN_LAMP_SPACING,
+    _PREDICTION_DISTANCE,
     _LampCoverage,
     _has_lamp_shape,
     _matches_cliff_edge,
+    recommend,
 )
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -40,6 +43,9 @@ class LampHorizon:
     spacing_px: tuple[float, float] | None = None
     support: int = 0
     observed_lamps: int = 0
+    early_spacing_px: tuple[float, float] | None = None
+    early_support: int = 0
+    early_first_px: float | None = None
 
 
 @dataclass
@@ -110,6 +116,7 @@ class LampHorizonTracker:
         self._ref = vision.ref_player_x
         self._left = vision.playfield_x1 + 4
         self._right = vision.playfield_x2 - 4
+        self._library = library
         self._template = LampObserver(vision, library, record=False) if library else None
         self.reset()
 
@@ -171,6 +178,8 @@ class LampHorizonTracker:
                         and (bank_px is None or first_px + spacing[1] < gap.x2 - scene.edge)):
                     spacing_px, support = spacing, runs
 
+        early = self._early_geometry(scene, gap, ts) if len(confirmed) <= 1 else None
+
         return LampHorizon(
             visible=visible,
             open_cliff=underfoot and scene.right_hits >= 2 and not (ts.grounded or p.obstacles),
@@ -179,7 +188,39 @@ class LampHorizonTracker:
             spacing_px=spacing_px,
             support=support,
             observed_lamps=len(confirmed),
+            early_spacing_px=early[1] if early else None,
+            early_support=early[2] if early else 0,
+            early_first_px=early[0] if early else None,
         )
+
+    def _early_geometry(
+        self, scene: _Cliff, gap: CliffSegment, ts: TrackedState,
+    ) -> tuple[float, tuple[float, float], int] | None:
+        # The forecast independently verifies the first lamp before using this
+        # library lookup, including when the horizon has fewer confirming frames.
+        if not self._library or not scene.saw_entry or gap.x1 <= self._ref:
+            return None
+        candidates = []
+        for lamp in ts.valid_chandeliers:
+            box = lamp.bbox
+            clipped = box.x2 >= self._right - 3
+            if box.x1 <= self._left + 3 or box.w < _MIN_CLIPPED_WIDTH or not _has_lamp_shape(box, full=not clipped):
+                continue
+            x = box.x1 + _LAMP_WIDTH / 2 if clipped else box.cx
+            if gap.x1 <= x < gap.x2:
+                candidates.append((x, lamp.anchor_y))
+        first = min(candidates, default=None)
+        if first is None or first[0] - self._ref <= _PREDICTION_DISTANCE:
+            return None
+        offset = first[0] - gap.x1
+        lead = LampFeature(offset, first[1], frozenset(), frozenset())
+        early = recommend(lead, self._library)
+        if early["prediction"] != "multi" or early["match_basis"] != "geometry":
+            return None
+        low, high = early["expected_next_px_range"]
+        if gap.x2 < self._right - 3 and first[0] + high >= gap.x2:
+            return None
+        return offset, (low, high), early["support"]
 
     def _end_cliff(self) -> None:
         self._cliff: _Cliff | None = None
