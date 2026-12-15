@@ -102,6 +102,38 @@ def test_bridge_over_lamp_and_dropouts_expires_without_counting_predictions():
     assert late and not late.trusted and late.samples == 1
 
 
+def test_tracker_rejected_self_lamp_does_not_hide_a_real_rolling_player():
+    estimator, tracker = FlightEstimator(CFG), PerceptionTracker(CFG)
+    for i in range(18):
+        t = i * 0.016
+        feet, _ = _truth(305.0, -430.0, t, 3500.0)
+        p = _perception(feet, half_height=20 + i % 5)
+        player_box = p.player.bbox
+        self_lamp = Chandelier(
+            BBox(410, player_box.y1 - 12, 492, player_box.y2 + 12),
+            451.0, player_box.cy, 6.0,
+        )
+        tracked = tracker.update(t, replace(p, chandeliers=(self_lamp,)))
+        assert tracked.valid_chandeliers == ()
+        result = estimator.update(tracked, holding=True)
+    assert result and result.phase == "free_flight" and result.trusted
+    assert result.observation_age_s == 0.0
+    assert result.feet_y == pytest.approx(feet, abs=1.5)
+
+
+@pytest.mark.parametrize("holding,fps", [(False, 300), (True, 240), (True, 600)])
+def test_high_rate_capture_keeps_a_time_span_with_fresh_observations(holding, fps):
+    estimator = FlightEstimator(replace(CFG, target_fps=fps))
+    for i in range(round(0.24 * fps) + 1):
+        t = i / fps
+        feet, vy = _truth(385.0, -650.0, t, 3500.0)
+        result = estimator.update(_state(t, feet), holding=holding)
+    assert result and result.trusted
+    assert 5 <= result.samples <= 24
+    assert result.observation_age_s == 0.0
+    assert result.vy_px_s == pytest.approx(vy, abs=60.0)
+
+
 def test_single_innovation_refuses_then_recovers_and_sustained_change_starts_fresh():
     estimator = FlightEstimator(CFG)
     fit = _prime(estimator)
@@ -245,6 +277,99 @@ def test_floor_crossing_at_terminal_and_at_floor():
 
 def _p90(values):
     return sorted(values)[math.ceil(len(values) * 0.90) - 1]
+
+
+def _near_lamp_forecasts(gravity, estimator_type=FlightEstimator):
+    eligible = 0
+    errors = {}
+    starts = (
+        (255, 700), (261, 510), (238, 390), (247, 190),
+        (212, 550), (245, 310), (228, 710), (245, 850),
+    )
+    for case, (y0, vy0) in enumerate(starts):
+        for onset in (1, 2, 3, 4):
+            for bias_sign in (-1, 1):
+                estimator, tracker = estimator_type(CFG), PerceptionTracker(CFG)
+                floor_time = _floor_time(y0, vy0, gravity)
+                t, i = 0.0, 0
+                while t + HORIZON < floor_time:
+                    feet, vy = _truth(y0, vy0, t, gravity)
+                    dist = 126 + 8 * (case % 3) - (600 + 20 * case) * t
+                    left = int(445 + dist - 72)
+                    lamp = Chandelier(BBox(left, 249, left + 144, 332), left + 72.0, 310.0, dist)
+                    shift = 2.1 * math.sin(i * 2.17 + case) + 1.2 * math.cos(i * 0.55)
+                    if i == onset:
+                        shift += bias_sign * (12 + 2 * (case % 4))
+                    missing = (i == onset + 2 and case % 4 == 2) or (i == 7 and case % 5 == 1)
+                    p = _perception(
+                        None if missing else feet, half_height=23 + 6 * math.sin(i + case),
+                        center_shift=shift,
+                    )
+                    ts = tracker.update(t, replace(p, chandeliers=(lamp,)))
+                    estimate = estimator.update(ts)
+                    if vy > 0.0 and 0.0 < dist < 100.0:
+                        eligible += 1
+                        if estimate and estimate.trusted:
+                            truth = _truth(y0, vy0, t + HORIZON, gravity)[0]
+                            errors[case, onset, bias_sign, i] = abs(estimate.predict_y(HORIZON) - truth)
+                    i += 1
+                    t += 0.0165 + 0.0032 * math.sin(i * 0.71 + case)
+    return eligible, errors
+
+
+@pytest.mark.parametrize("gravity", [3400.0, 3500.0, 4400.0])
+def test_noisy_lamp_approach_keeps_corroborated_fall(gravity):
+    eligible, errors = _near_lamp_forecasts(gravity)
+    p90 = _p90(list(errors.values()))
+    print(
+        f"{gravity:.0f} noisy approach trusted={len(errors)}/{eligible} "
+        f"100ms forecast MAE/p90={mean(errors.values()):.2f}/{p90:.2f}"
+    )
+    assert len(errors) / eligible >= 0.18
+    assert mean(errors.values()) < 5.0
+    assert p90 < 13.0
+
+
+@pytest.mark.parametrize("gravity,vy0", [(0.0, 0.0), (1400.0, 145.0)])
+@pytest.mark.parametrize("bias_sign", [-1, 1])
+def test_isolated_bias_cannot_promote_stalled_or_weak_motion(gravity, vy0, bias_sign):
+    estimator = FlightEstimator(CFG)
+    for i in range(20):
+        t = i * 0.017
+        shift = bias_sign * 17.0 if i in (3, 10) else 1.4 * math.sin(i * 2.0)
+        feet = 345.0 + vy0 * t + 0.5 * gravity * t ** 2 + shift
+        estimate = estimator.update(_state(t, feet))
+        assert estimate is None or not estimate.trusted
+
+
+def test_recovery_preserves_occlusion_and_discontinuity_guards():
+    estimator = FlightEstimator(CFG)
+    start_y, start_vy, gravity = 250.0, 350.0, 4400.0
+    for i in range(10):
+        t = i * 0.017
+        feet, _ = _truth(start_y, start_vy, t, gravity)
+        result = estimator.update(_state(t, feet + (16.0 if i == 2 else 0.0)))
+        if i == 2:
+            assert result is None or not result.trusted
+    assert result and result.trusted and result.samples == 9
+    assert result.fit_error_px < 1.0
+
+    assert estimator.update(_state(0.169, 309.0, lamp=True)) is None
+
+    assert estimator.update(_state(0.186, 470.0)) is None
+    assert estimator.update(_state(0.200, None)) is None
+    changed = estimator.update(_state(0.214, 470.0))
+    assert changed and not changed.trusted and changed.samples == 1
+
+
+def test_recovery_cannot_make_a_new_landing_estimate_close_to_floor():
+    estimator = FlightEstimator(CFG)
+    for i in range(10):
+        t = i * 0.017
+        feet, _ = _truth(412.0, 430.0, t, 4400.0)
+        result = estimator.update(_state(t, feet + (16.0 if i == 2 else 0.0)))
+    assert result and not result.trusted
+    assert result.landing_margin_px(40.0, 700.0) is None
 
 
 @pytest.mark.parametrize("gravity,apex", [(3400.0, 245.0), (3500.0, 262.5), (4400.0, 252.5)])
