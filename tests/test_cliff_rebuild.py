@@ -153,6 +153,36 @@ def test_cli_uses_config_and_inclusive_cutoff_and_writes_only_json(tmp_path, cap
     assert str(recordings) not in cap.out and not cap.err
 
 
+def test_rebuild_output_drives_cliff_search_with_utf8_bom(tmp_path, capsys):
+    run = tmp_path / "run-20261214-123456"
+    _clip(run, range(32), bank=2200)
+
+    assert main(["cliff-rebuild", str(run), "--json"]) == 0
+    rebuilt_stdout = capsys.readouterr().out
+    rebuilt = json.loads(rebuilt_stdout)
+    assert [len(case["offsets_px"]) for case in rebuilt["cases"]] == [2, 3, 4]
+
+    cases_path = tmp_path / "崖段.json"
+    cases_path.write_text(rebuilt_stdout, encoding="utf-8-sig")
+    assert main([
+        "cliff-search", "--cases-json", str(cases_path), "--train-seed", "1200", "--val-seed", "3401", "--json",
+    ]) == 0
+    search = json.loads(capsys.readouterr().out)
+
+    assert search["experiment"] == "cliff-search"
+    assert search["input"]["selected_cases"] == search["validation"]["paired_trials"] == 3
+    assert search["input"]["excluded_cases"] == 0
+    assert search["input"]["selected_reconstructed_runs"] == [run.name]
+    assert search["prefix_invariants_passed"]
+    assert {
+        (row["name"], tuple(row["offsets_px"]), row["observed_count"], row["bank_observed"])
+        for row in search["cases"]
+    } == {
+        (row["name"], tuple(row["offsets_px"]), row["observed_count"], row["bank_observed"])
+        for row in rebuilt["cases"]
+    }
+
+
 def test_cli_rejects_invalid_calendar_dates_on_stderr(tmp_path, capsys):
     assert main(["cliff-rebuild", "--recordings-dir", str(tmp_path), "--through", "20260230-123456", "--json"]) == 2
     cap = capsys.readouterr()
