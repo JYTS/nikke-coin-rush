@@ -97,7 +97,7 @@ def test_active_policy_releases_earlier_from_visible_geometry_without_library(fa
     cfg = BotConfig(default_vx_px_s=_SPEED, enable_human_jitter=False)
     baseline = BotPolicy(cfg)
     active = BotPolicy(cfg)
-    active.enable_lamp_planning(_VISION, active=True)
+    active.enable_lamp_planning(_VISION, active=True, strategy="release")
     for policy in (baseline, active):
         _grapple(policy, 350, 160, count=9)
     for tick in range(10, 13):
@@ -132,7 +132,7 @@ def test_shadow_preserves_decisions_and_seed_even_when_it_suggests_release(fake_
     baseline_rng, shadow_rng = random.Random(31), random.Random(31)
     baseline, shadow = BotPolicy(cfg, rng=baseline_rng), BotPolicy(cfg, rng=shadow_rng)
     library = ()
-    shadow.enable_lamp_planning(_VISION, library)
+    shadow.enable_lamp_planning(_VISION, library, strategy="release")
     tracker = shadow._lamp_horizon
     frames = [_frame(0.0, 449.0, (_lamp(210.0),), vy=300.0)]
     frames.extend(_hold_frame(tick, 350, 160) for tick in range(1, 20))
@@ -160,7 +160,7 @@ def test_distinct_hold_timings(
     fake_horizon: None, center: float, target: float, reason: str,
 ) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION)
+    policy.enable_lamp_planning(_VISION, strategy="release")
     _grapple(policy, center, target)
     assert policy.step(_hold_frame(12, center, target)).reason == "grapple_hold"
     plan = policy.last_lamp_plan
@@ -171,7 +171,7 @@ def test_distinct_hold_timings(
 
 def test_far_lamp_is_an_observed_wait_option_when_middle_window_is_gone(fake_horizon: None) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION, active=True)
+    policy.enable_lamp_planning(_VISION, active=True, strategy="release")
     _grapple(policy, 400, 75)
     frame = _hold_frame(12, 400, 75)
     lamps = frame.valid_chandeliers + (_lamp(210),)
@@ -184,7 +184,7 @@ def test_far_lamp_is_an_observed_wait_option_when_middle_window_is_gone(fake_hor
 
 def test_history_cannot_replace_a_visible_lamp_and_bank_needs_current_ground_evidence(fake_horizon: None) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION, active=True)
+    policy.enable_lamp_planning(_VISION, active=True, strategy="release")
     tracker = policy._lamp_horizon
     tracker.spacing = (420.0, 465.0)
     _grapple(policy, 390, None)
@@ -211,7 +211,7 @@ def test_history_cannot_replace_a_visible_lamp_and_bank_needs_current_ground_evi
 def test_guards_fall_back_to_baseline(fake_horizon: None, interrupt: str) -> None:
     cfg = BotConfig(enable_human_jitter=False)
     baseline, active = BotPolicy(cfg), BotPolicy(cfg)
-    active.enable_lamp_planning(_VISION)
+    active.enable_lamp_planning(_VISION, strategy="release")
     for policy in (baseline, active):
         _grapple(policy, 350, 160)
     active._lamp_planning_active = True
@@ -239,7 +239,7 @@ def test_guards_fall_back_to_baseline(fake_horizon: None, interrupt: str) -> Non
 
 def test_mandatory_release_and_reset_use_ordinary_state_transitions(fake_horizon: None) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION, active=True)
+    policy.enable_lamp_planning(_VISION, active=True, strategy="release")
     tracker = policy._lamp_horizon
     _grapple(policy, 410, 270)
     assert policy.step(_hold_frame(12, 410, 270)).reason == "grapple_hold"
@@ -258,7 +258,7 @@ def test_extended_relay_is_available_during_a_measured_pull_up(
     fake_horizon: None, center: float, distance: float,
 ) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION)
+    policy.enable_lamp_planning(_VISION, strategy="release")
     _grapple(policy, center, distance)
     policy._lamp_planning_active = True
     frame = _hold_frame(12, center, distance)
@@ -269,7 +269,7 @@ def test_extended_relay_is_available_during_a_measured_pull_up(
 
 def test_lamp_like_pose_jump_and_hold_past_lamp_tail_keep_baseline(fake_horizon: None) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION)
+    policy.enable_lamp_planning(_VISION, strategy="release")
     _grapple(policy, 390, 360)
     frame = _hold_frame(12, 290, 360)
     assert policy.step(frame).reason == "grapple_hold"
@@ -293,7 +293,7 @@ def test_optional_planning_errors_preserve_release_and_cooldown(
 
     cfg = BotConfig(enable_human_jitter=False)
     baseline, active = BotPolicy(cfg), BotPolicy(cfg)
-    active.enable_lamp_planning(_VISION, active=True)
+    active.enable_lamp_planning(_VISION, active=True, strategy="release")
     for policy in (baseline, active):
         _grapple(policy, 390, 360)
     if method == "horizon":
@@ -313,14 +313,14 @@ def test_optional_planning_errors_preserve_release_and_cooldown(
     paused = replace(close_target, perception=replace(close_target.perception, state=GameState.PAUSED))
     assert active.step(paused) == baseline.step(paused) == ActionDecision(False, "IDLE", "not_playing")
     assert active.lamp_horizon_failed is (method == "horizon")
-    active.enable_lamp_planning(_VISION, active=True)
+    active.enable_lamp_planning(_VISION, active=True, strategy="release")
     assert not active.lamp_horizon_failed
 
 
 def test_reliable_far_window_competes_with_near_early_release(fake_horizon: None) -> None:
     near_only, with_far = [BotPolicy(BotConfig(enable_human_jitter=False)) for _ in range(2)]
     for policy in (near_only, with_far):
-        policy.enable_lamp_planning(_VISION)
+        policy.enable_lamp_planning(_VISION, strategy="release")
         _grapple(policy, 350, 160)
         policy._lamp_planning_active = True
 
@@ -343,7 +343,7 @@ def test_first_lamp_template_cross_checks_newly_confirmed_second(
     fake_horizon: None, spacing: tuple[float, float], reason: str, action: str,
 ) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION)
+    policy.enable_lamp_planning(_VISION, strategy="release")
     tracker = policy._lamp_horizon
     tracker.spacing = spacing
     _grapple(policy, 355, 415)
@@ -361,7 +361,7 @@ def test_first_lamp_template_cross_checks_newly_confirmed_second(
 
 def test_template_handoff_rejects_a_cliff_edge_discontinuity(fake_horizon: None) -> None:
     policy = BotPolicy(BotConfig(enable_human_jitter=False))
-    policy.enable_lamp_planning(_VISION)
+    policy.enable_lamp_planning(_VISION, strategy="release")
     tracker = policy._lamp_horizon
     tracker.spacing = (520.0, 555.0)
     _grapple(policy, 355, 415)

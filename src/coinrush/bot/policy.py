@@ -91,15 +91,9 @@ class BotPolicy:
             raise ValueError(f"Unknown lamp planning strategy: {strategy!r}")
         forecaster = None
         if strategy == "route":
-            try:
-                from coinrush.bot.cliff_forecast import CliffForecaster
-            except ModuleNotFoundError as exc:
-                if exc.name != "coinrush.bot.cliff_forecast":
-                    raise
-                # The forecast is shipped by the companion change. The
-                # standalone action checkpoint is compatible with #59.
-            else:
-                forecaster = CliffForecaster(self._ref_x)
+            from coinrush.bot.cliff_forecast import CliffForecaster
+
+            forecaster = CliffForecaster(self._ref_x)
 
         self._lamp_horizon = LampHorizonTracker(vision, library)
         self._lamp_planner = LampPlanner(self._cfg, self._ref_x) if forecaster is None else None
@@ -1193,7 +1187,7 @@ class BotPolicy:
                     if plan is not None:
                         self._last_cliff_plan = plan
                         if self._lamp_planning_active and plan.action == "jump" and reason is None:
-                            reason = "jump_cliff" if plan.reason == "next_lamp_from_edge_jump" else "jump_for_chandelier"
+                            reason = "jump_cliff" if plan.route == "skip" else "jump_for_chandelier"
                             self._last_cliff_plan = replace(plan, applied=True)
                         elif self._lamp_planning_active and plan.action == "wait" and reason == "jump_for_chandelier":
                             reason = None

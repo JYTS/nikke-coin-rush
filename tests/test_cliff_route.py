@@ -9,6 +9,7 @@ import pytest
 
 from coinrush.bot.cliff_route import CliffPlan
 from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
@@ -103,10 +104,10 @@ def _entry_prediction(ts, *, support=3, speed_trusted=True, spacing=(410.0, 430.
     )
 
 
-def _policy(*, active=None, ground=False, rng=None, jitter=False):
+def _policy(*, active=None, ground=False, rng=None, jitter=False, library=None):
     policy = BotPolicy(BotConfig(default_vx_px_s=_SPEED if ground else 680.0, enable_human_jitter=jitter), rng=rng)
     if active is not None:
-        policy.enable_lamp_planning(_VISION, active=active)
+        policy.enable_lamp_planning(_VISION, library, active=active)
     return policy
 
 
@@ -295,3 +296,89 @@ def test_forecast_failure_recovers_original_decisions_and_reset_clears_plan(fore
     assert active.last_cliff_plan is None
     active.reset()
     assert active.last_cliff_plan is None and active.last_lamp_plan is None
+
+
+def test_confirmed_entry_bridges_two_missing_forecasts_on_the_same_ground(forecast):
+    forecast(lambda ts: _entry_prediction(ts) if ts.t < 0.04 or ts.t > 0.09 else None)
+    active = _policy(active=True, ground=True)
+    active.step(_ground(0, 364.25, visible=False))
+    assert not active.step(_ground(1, 340.0)).desired_space_down
+    for tick in (2, 3):
+        ts = _ground(tick, 364.25 - tick * _SPEED * _DT)
+        assert not active.step(ts).desired_space_down
+        plan = active.last_cliff_plan
+        assert plan.applied and plan.action == "wait" and plan.route == "skip"
+    assert active.last_cliff_plan.observed_lamps == 0
+
+
+def test_selected_entry_survives_one_narrow_estimate_without_moving_the_launch(forecast, monkeypatch):
+    forecast(_entry_prediction)
+    active = _policy(active=True, ground=True)
+    active.step(_ground(0, 364.25, visible=False))
+    assert not active.step(_ground(1, 340.0)).desired_space_down
+    launch_t = _DT + active.last_cliff_plan.launch_delay_s
+
+    with monkeypatch.context() as patch:
+        patch.setattr(active._cliff_route, "_shared_entry_window", lambda *_args: None)
+        assert not active.step(_ground(2, 315.75)).desired_space_down
+        plan = active.last_cliff_plan
+        assert plan.action == "wait" and plan.reason == "keep_confirmed_entry" and plan.applied
+        assert 2 * _DT + plan.launch_delay_s == pytest.approx(launch_t)
+
+    for tick in range(3, 11):
+        assert not active.step(_ground(tick, 364.25 - tick * _SPEED * _DT)).desired_space_down
+    assert active.step(_ground(11, 97.5)).reason == "jump_cliff"
+
+
+def test_cached_entry_allows_one_grounded_miss_then_restores_the_ordinary_path(forecast):
+    forecast(_entry_prediction)
+    base, active = _policy(ground=True), _policy(active=True, ground=True)
+    initial = _ground(0, 364.25, visible=False)
+    base.step(initial)
+    active.step(initial)
+    assert not active.step(_ground(1, 340.0)).desired_space_down
+
+    def missing(tick, edge):
+        frame = _ground(tick, edge)
+        player = replace(frame.perception.player, detected=False, on_ground=False, bbox=None, feet_y=None)
+        return replace(frame, perception=replace(frame.perception, player=player))
+
+    assert not active.step(missing(2, 315.75)).desired_space_down
+    plan = active.last_cliff_plan
+    assert plan.action == "wait" and plan.applied and plan.reason == "keep_confirmed_entry"
+    assert active.step(missing(3, 291.5)) == base.step(missing(3, 291.5))
+    assert active.last_cliff_plan is None
+
+
+def test_low_rescue_hook_keeps_priority_when_a_later_ray_is_available(forecast):
+    forecast(lambda ts: _Forecast(speed_px_s=650.0, visible=ts.valid_chandeliers))
+    base, active = _policy(), _policy(active=True)
+    prior = replace(_frame(0, 482.0, -660.0, -150.0, ()), vx_px_s=650.0)
+    cur = _frame(1, 485.0, -575.0, -150.0, (_lamp(230.0, 270),))
+    # The curled player's bottom remains low while its center is already rising.
+    p = cur.perception
+    box = replace(p.player.bbox, y1=p.player.bbox.y1 - 20, y2=p.player.bbox.y2 - 20)
+    cur = replace(cur, perception=replace(p, player=replace(p.player, bbox=box)), vx_px_s=650.0)
+    assert active.step(prior) == base.step(prior)
+    assert active.step(cur) == base.step(cur) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
+
+
+def test_default_strategy_uses_real_forecaster_to_wait_then_jump():
+    library = tuple(LampSample(str(i), LampFeature(90.0, 343.0, frozenset(), frozenset()),
+                               "multi", 500.0, spacing)
+                    for i, spacing in enumerate((410.0, 420.0, 430.0)))
+    base, active = _policy(ground=True), _policy(active=True, ground=True, library=library)
+    applied, first_presses = [], [None, None]
+    for tick in range(16):
+        edge = 445.0 - tick * _SPEED * _DT
+        ts = _ground(tick, edge, visible=_lamp(edge + 90.0, 265).bbox.w >= 55)
+        for idx, policy in enumerate((base, active)):
+            action = policy.step(ts)
+            if action.desired_space_down and first_presses[idx] is None:
+                first_presses[idx] = tick, action.reason
+        if (plan := active.last_cliff_plan) is not None and plan.applied:
+            applied.append(plan)
+    assert applied[0].action == "wait" and applied[-1].route == "skip"
+    assert first_presses[0][1] == "jump_for_chandelier" and first_presses[1][1] == "jump_cliff"
+    assert first_presses[1][0] > first_presses[0][0]

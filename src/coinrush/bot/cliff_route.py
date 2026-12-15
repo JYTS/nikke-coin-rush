@@ -28,6 +28,9 @@ _BODY_CENTER_TO_FEET_PX = 27.5
 _MIN_PARTIAL_LAMP_PX = 85
 _MIN_TEMPLATE_SUPPORT = 3
 _PROBE_MAX_S = 0.070
+_ENTRY_MEMORY_S = 0.095
+_ENTRY_SAMPLE_S = 0.008
+_MIN_ENTRY_WINDOW_S = 0.012
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,19 @@ class _RouteFrame:
     y: float
     vy: float
     lamps: tuple[Chandelier, ...]
+    carried_entry_lamp: Chandelier | None = None
+    wait_only: bool = False
+
+
+@dataclass(frozen=True)
+class _EntryEvidence:
+    t: float
+    edge: float
+    forecast: CliffForecast
+    lamp: Chandelier
+    launch_edge: float
+    latest_edge: float
+    plan: CliffPlan
 
 
 def _move_lamp(lamp: Chandelier, travel: float) -> Chandelier:
@@ -97,31 +113,46 @@ class CliffRoutePlanner:
         self._prev_pose: _Pose | None = None
         self._recent_lamps.clear()
         self._entry_probe: tuple[float, float, int] | None = None
+        self._entry_evidence: _EntryEvidence | None = None
+        self._missing_ground_t: float | None = None
 
     def observe(self, ts: TrackedState, forecast: CliffForecast | None, eff_vy: float) -> _RouteFrame | None:
         prev = self._prev_pose
-        self._prev_pose = self._pose(ts, eff_vy)
-        pose = self._prev_pose
+        pose = self._pose(ts, eff_vy)
         if pose is None:
+            bridge = self._bridge_ground(ts, forecast, prev)
+            if bridge is not None:
+                self._missing_ground_t = ts.t
+                self._recent_lamps.clear()
+                return bridge
             self.reset()
             return None
-        dt = pose.t - prev.t if prev is not None else 0.0
+
+        sample_t = self._missing_ground_t
+        self._missing_ground_t = None
+        self._prev_pose = pose
+        dt = pose.t - (prev.t if sample_t is None else sample_t) if prev is not None else 0.0
         contiguous = _MIN_FRAME_S <= dt <= _MAX_FRAME_S
         if not contiguous or prev.grounded != pose.grounded:
             self._recent_lamps.clear()
             self._entry_probe = None
+            self._entry_evidence = None
         recent_lamps = tuple(self._recent_lamps)
         self._recent_lamps.append((pose.t, ts.valid_chandeliers))
-        if not contiguous or prev.grounded != pose.grounded or forecast is None:
+        if not contiguous or prev.grounded != pose.grounded:
             return None
 
         # Reject boxes that jump to a lamp or disagree with the vertical
         # motion. The center tolerates a changing bottom during a roll.
-        expected_y, _ = self._fall(prev.y, prev.vy, dt)
+        expected_y, _ = self._fall(prev.y, prev.vy, pose.t - prev.t)
         if abs(pose.x - prev.x) > 10.0 + 240.0 * dt or abs(pose.y - expected_y) > 12.0:
             return None
         measured_vy = (pose.y - prev.y) / dt + 0.5 * self._cfg.gravity_px_s2 * dt
         if not pose.grounded and abs(measured_vy - pose.vy) > 360.0:
+            return None
+
+        forecast, carried = self._continue_entry(ts, forecast)
+        if forecast is None:
             return None
 
         # Forecast distances describe the same moving screen as the
@@ -155,7 +186,67 @@ class CliffRoutePlanner:
                       and lamp.bbox.w >= (70 if ts.grounded else _MIN_PARTIAL_LAMP_PX)
                       and (id(lamp) in confirmed_ids or self._moving_lamp(lamp, ts.t, speed, recent_lamps)))
         vy = pose.vy if pose.grounded else 0.75 * pose.vy + 0.25 * measured_vy
-        return _RouteFrame(ts, forecast, dt, pose.y, vy, lamps)
+        return _RouteFrame(ts, forecast, dt, pose.y, vy, lamps, carried)
+
+    def _bridge_ground(
+        self, ts: TrackedState, forecast: CliffForecast | None, previous: _Pose | None,
+    ) -> _RouteFrame | None:
+        p = ts.perception
+        player = p.player
+        if (self._missing_ground_t is not None or previous is None or not previous.grounded
+                or p.state != GameState.PLAYING or p.is_transition or p.is_rush or p.rush_ending or p.obstacles
+                or player.detected or player.shielded or player.shield_center_y is not None
+                or player.unboxed_shield_center_y is not None or ts.eff_feet_y is None
+                or abs(ts.eff_feet_y - ts.floor_y) > 18.0):
+            return None
+        dt = ts.t - previous.t
+        if not _MIN_FRAME_S <= dt <= _MAX_FRAME_S:
+            return None
+        forecast, carried = self._continue_entry(ts, forecast, bridged_player=True)
+        if forecast is None or carried is None:
+            return None
+        return _RouteFrame(ts, forecast, dt, previous.y, 0.0, (), carried, wait_only=True)
+
+    def _continue_entry(
+        self, ts: TrackedState, forecast: CliffForecast | None, *, bridged_player: bool = False,
+    ) -> tuple[CliffForecast | None, Chandelier | None]:
+        previous = self._entry_evidence
+        if previous is None:
+            return forecast, None
+
+        p = ts.perception
+        edge = p.next_cliff_dist_px
+        age = ts.t - previous.t
+        speed = previous.forecast.speed_px_s
+        if (not (0.0 < age <= _ENTRY_MEMORY_S and ts.grounded and p.has_ground_under_player
+                 and (p.player.on_ground or bridged_player))
+                or edge is None or abs((previous.edge - edge) - speed * age) > 12.0
+                or not any(abs(gap.x1 - self._ref_x - edge) <= 8.0 and gap.x2 >= ts.obstacle_right_limit_x - 3
+                           for gap in p.cliffs)):
+            self._entry_evidence = None
+            return forecast, None
+
+        if forecast is not None:
+            spacing = forecast.spacing_px
+            previous_spacing = previous.forecast.spacing_px
+            incompatible = (
+                forecast.bank_px is not None
+                or (forecast.first_px is not None and abs(forecast.first_px - previous.forecast.first_px) > 24.0)
+                or (forecast.speed_trusted and abs(forecast.speed_px_s - speed) > 100.0)
+                or (spacing is not None and (spacing[0] > previous_spacing[1] + 18.0
+                                             or spacing[1] < previous_spacing[0] - 18.0))
+            )
+            if incompatible:
+                self._entry_evidence = None
+                return forecast, None
+            if forecast.speed_trusted and self._entry_spacing(forecast) is not None:
+                return forecast, _move_lamp(previous.lamp, previous.edge - edge)
+
+        # Revalidate the entry geometry on this frame. This copy can extend
+        # launch preparation for two or three frames, never authorize a hook.
+        measured = replace(previous.forecast, edge_px=edge, visible=(), observed_lamps=0,
+                           upcoming_px=tuple(px - previous.edge + edge for px in previous.forecast.upcoming_px))
+        return measured, _move_lamp(previous.lamp, previous.edge - edge)
 
     @staticmethod
     def _moving_lamp(
@@ -180,6 +271,12 @@ class CliffRoutePlanner:
         ts, forecast = frame.ts, frame.forecast
         p = ts.perception
         edge = p.next_cliff_dist_px
+        if frame.wait_only:
+            entry = self._entry_evidence
+            if (entry is not None and edge is not None and baseline_reason == "jump_for_chandelier"
+                    and edge > max(entry.launch_edge, cliff_trigger) + self._fast_speed(forecast.speed_px_s) * frame.frame_s):
+                return self._keep_entry(frame, entry, edge, "wait")
+            return None
         if (not (ts.grounded and p.has_ground_under_player and p.player.on_ground) or edge is None
                 or edge <= max(cliff_trigger, _EDGE_RESERVE_PX)
                 or baseline_reason not in (None, "jump_for_chandelier")):
@@ -278,18 +375,25 @@ class CliffRoutePlanner:
         first_px = edge + forecast.first_px
         entry_lamp = next((lamp for lamp in frame.lamps if abs(self._entry_center(frame, lamp) - first_px) <= 28.0),
                           None)
+        entry_observed = entry_lamp is not None and forecast.observed_lamps > 0
+        if entry_lamp is None:
+            entry_lamp = frame.carried_entry_lamp
         if entry_lamp is None:
             return None
         speed = forecast.speed_px_s
         dt = frame.frame_s
-        # Aim a frame ahead of the normal cliff trigger. Include the
-        # first possible launch and the next sample in the comparison.
-        launch_edge = max(cliff_trigger, _EDGE_RESERVE_PX) + self._fast_speed(speed) * dt
-        launch = max(0, math.ceil((edge - launch_edge) / (speed * dt) - 1e-9)) * dt
+        # Once selected, keep the launch position in scene coordinates.
+        # Re-estimating it from each frame interval would move the decision
+        # even when the cliff and confirmed first lamp are consistent.
+        entry = self._entry_evidence
+        reserve = max(cliff_trigger, _EDGE_RESERVE_PX)
+        launch_edge = entry.launch_edge if entry is not None else reserve + self._fast_speed(speed) * dt
+        latest_edge = entry.latest_edge if entry is not None else max(reserve, launch_edge - speed * dt)
+        launch = max(0.0, (edge - launch_edge) / speed) if edge > latest_edge else 0.0
         if launch > 0.38:
             return None
 
-        observed_first = self._entry_center(frame, entry_lamp)
+        observed_first = first_px
         next_lo = observed_first + lo
         next_hi = observed_first + hi
         next_lamp = next((lamp for lamp in frame.lamps if next_lo - 18.0 <= lamp.dist_px <= next_hi + 18.0
@@ -314,14 +418,45 @@ class CliffRoutePlanner:
             target_px = (next_lo + next_hi) * 0.5
 
         primary = self._shared_entry_window(frame, candidates, launch, ready_s)
-        if primary is None:
+        later = (self._shared_entry_window(frame, candidates, launch + dt, ready_s)
+                 if primary is not None and launch > 0.0 else primary)
+        if primary is None or later is None:
+            if entry is not None and frame.carried_entry_lamp is not None:
+                # A short numerical wobble is compatible with the earlier
+                # verified window when the player and same edge agree.
+                if launch > 0.0:
+                    return self._keep_entry(frame, entry, edge, "wait")
+                age = frame.ts.t - entry.t
+                if edge >= latest_edge and abs(age - entry.plan.launch_delay_s) <= dt:
+                    return self._keep_entry(frame, entry, edge, "jump")
+            self._entry_evidence = None
             return None
-        if launch > 0.0 and self._shared_entry_window(frame, candidates, launch + dt, ready_s) is None:
-            return None
+        start, end, narrowest = primary
+        if entry is None:
+            first_window = self._ground_window(replace(frame, lamps=(entry_lamp,)), 0.0, ready_s)
+            if first_window is not None:
+                first_width = first_window.end - first_window.start
+                if first_width >= 0.075 and narrowest * 3 < first_width:
+                    return None
+
         action = "jump" if launch == 0.0 else "wait"
+        plan = replace(self._plan(frame, action, "skip", "next_lamp_from_edge_jump", target_px, start, end),
+                       launch_delay_s=launch)
+        if entry_observed:
+            self._entry_evidence = _EntryEvidence(frame.ts.t, edge, forecast, entry_lamp, launch_edge, latest_edge, plan)
+        return plan
+
+    @staticmethod
+    def _keep_entry(frame: _RouteFrame, entry: _EntryEvidence, edge: float, action: str) -> CliffPlan:
+        before = entry.plan
+        age = frame.ts.t - entry.t
         return replace(
-            self._plan(frame, action, "skip", "next_lamp_from_edge_jump", target_px, *primary),
-            launch_delay_s=launch,
+            before, action=action, reason="keep_confirmed_entry", applied=False,
+            target_px=before.target_px - entry.edge + edge,
+            observed_lamps=frame.forecast.observed_lamps,
+            launch_delay_s=max(0.0, (edge - entry.launch_edge) / frame.forecast.speed_px_s),
+            window_start_s=max(0.0, before.window_start_s - age),
+            window_end_s=max(0.0, before.window_end_s - age),
         )
 
     def _entry_center(self, frame: _RouteFrame, lamp: Chandelier) -> float:
@@ -331,19 +466,23 @@ class CliffRoutePlanner:
 
     def _shared_entry_window(
         self, frame: _RouteFrame, lamps: tuple[Chandelier, ...], launch: float, ready_s: float,
-    ) -> tuple[float, float] | None:
+    ) -> tuple[float, float, float] | None:
         speed = frame.forecast.speed_px_s
-        windows = tuple(
-            self._ground_window(replace(frame, lamps=(lamp,)), launch, ready_s, speed=roll)
-            for lamp in lamps for roll in (self._slow_speed(speed), self._fast_speed(speed))
-        )
-        if any(window is None for window in windows):
-            return None
-        # We will measure the flight again before pressing. Different
-        # credible trajectories can get their best shot on different frames.
-        if any(window.end - window.start < frame.frame_s - 1e-8 for window in windows):
-            return None
-        return min(window.start for window in windows), max(window.end for window in windows)
+        step = min(_ENTRY_SAMPLE_S, 0.5 * frame.frame_s)
+        windows = []
+        for lamp in lamps:
+            for roll in (self._slow_speed(speed), self._fast_speed(speed)):
+                window = self._ground_window(replace(frame, lamps=(lamp,)), launch, ready_s,
+                                             speed=roll, sample_s=step)
+                if window is None or window.end - window.start + 1e-8 < _MIN_ENTRY_WINDOW_S:
+                    return None
+                windows.append(window)
+        # Different plausible trajectories have different windows. Report a
+        # real sample interval, with the narrowest span used for comparison.
+        by_start = sorted(windows, key=lambda window: window.start)
+        representative = by_start[len(by_start) // 2]
+        width = min(window.end - window.start for window in windows)
+        return representative.start, representative.end, width
 
     def air_plan(
         self, frame: _RouteFrame, baseline_lamp: Chandelier | None, ready_s: float,
@@ -422,6 +561,7 @@ class CliffRoutePlanner:
 
     def _ground_window(
         self, frame: _RouteFrame, launch: float, ready_s: float, *, speed: float | None = None,
+        sample_s: float | None = None,
     ) -> _Window | None:
         cfg = self._cfg
         dt = frame.frame_s
@@ -433,18 +573,21 @@ class CliffRoutePlanner:
                  if cfg.enable_human_jitter else cfg.tap_mean_ms) / 1000.0
         tap_frames = math.ceil(tap_s / dt)
         ready_after_launch = max(ready_s - launch, (tap_frames + 1) * dt + cfg.grapple_after_jump_min_s)
-        first = math.ceil((ready_after_launch - 1e-9) / dt)
-        last = math.floor(0.53 / dt)
+        step = dt if sample_s is None else sample_s
+        first = math.ceil((ready_after_launch - 1e-9) / step)
+        last = math.floor(0.53 / step)
         windows = self._windows(frame, frame.ts.floor_y, self._jump_vy, launch,
-                                tuple(i * dt for i in range(first, last + 1)),
-                                first_only=True, speed=speed)
+                                tuple(i * step for i in range(first, last + 1)),
+                                first_only=True, speed=speed, sample_s=step)
         return windows[0] if windows else None
 
     def _windows(
         self, frame: _RouteFrame, start_y: float, start_vy: float, launch_s: float,
         delays: tuple[float, ...], *, first_only: bool = False, speed: float | None = None,
+        sample_s: float | None = None,
     ) -> tuple[_Window, ...]:
         windows: list[_Window] = []
+        step = frame.frame_s if sample_s is None else sample_s
         # Group only adjacent samples for the same lamp. Gaps and a change
         # in first contact produce distinct windows.
         for delay in delays:
@@ -453,7 +596,7 @@ class CliffRoutePlanner:
             lamp = self._verified_contact(frame, y, vy, shot_t, speed=speed)
             if lamp is not None:
                 if (windows and windows[-1].lamp is lamp
-                        and shot_t - windows[-1].end <= frame.frame_s + 1e-8):
+                        and shot_t - windows[-1].end <= step + 1e-8):
                     windows[-1] = replace(windows[-1], end=shot_t)
                 elif first_only and windows:
                     break
@@ -513,7 +656,8 @@ class CliffRoutePlanner:
         cfg = self._cfg
         # Preserve all low/fast rescue attempts and keep a useful current
         # near shot when the next proposal involves a different lamp.
-        if baseline is not window.lamp or max(frame.vy, frame.ts.vy_px_s) >= 500.0:
+        if (baseline is not window.lamp or frame.ts.eff_feet_y >= 450.0
+                or max(frame.vy, frame.ts.vy_px_s) >= 500.0):
             return False
         y, _ = self._fall(frame.y + 12.0, frame.vy + 100.0, window.start + _MAX_CONTACT_S)
         return y <= min(460.0, cfg.grapple_safe_catch_y - 55.0)
