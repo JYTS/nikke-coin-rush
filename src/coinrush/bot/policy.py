@@ -15,6 +15,7 @@ from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_cha
 from coinrush.bot.laser_handoff import LaserHandoff
 from coinrush.bot.rush_planner import RushPlan, RushPlanner, RushStrategy
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
+from coinrush.bot.wide_relay import WideRelay
 from coinrush.scoring import total_score
 from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState, Obstacle
 
@@ -84,6 +85,7 @@ class BotPolicy:
         self._cliff_route: CliffRoutePlanner | None = None
         self._cliff_actions: CliffActionPlanner | None = None
         self._falling_relay: FallingRelay | None = None
+        self._wide_relay: WideRelay | None = None
         self._laser_handoff: LaserHandoff | None = None
         self._last_cliff_plan: CliffPlan | None = None
         self._last_cliff_action_plan: CliffActionPlan | None = None
@@ -124,6 +126,7 @@ class BotPolicy:
         self._cliff_actions = (CliffActionPlanner(self._cliff_route, action_lookup)
                                if strategy == "rolling" else None)
         self._falling_relay = FallingRelay(self._cfg, self._ref_x) if forecaster is not None else None
+        self._wide_relay = WideRelay(self._cfg, self._ref_x) if strategy == "rolling" and active else None
         self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                                if forecaster is not None else None)
         self._lamp_planning_active = active
@@ -204,6 +207,8 @@ class BotPolicy:
                 self._cliff_actions.reset()
             if self._falling_relay is not None:
                 self._falling_relay.reset()
+            if self._wide_relay is not None:
+                self._wide_relay.reset()
             if self._cliff_route is not None:
                 self._cliff_route.reset()
             if self._cliff_forecaster is not None:
@@ -211,6 +216,7 @@ class BotPolicy:
         except Exception:
             # Stop using the optional components if their state cannot be cleared.
             self._falling_relay = None
+            self._wide_relay = None
             self._cliff_route = None
             self._cliff_forecaster = None
             self._cliff_actions = None
@@ -265,6 +271,8 @@ class BotPolicy:
                     ts, after_release=after_release and not holding,
                     bank_visible=horizon.bank_px is not None or (forecast is not None and forecast.bank_px is not None),
                 )
+            if self._wide_relay is not None:
+                self._wide_relay.observe(ts, holding=holding)
             return route_frame, landing_frame
         except Exception:
             self._reset_cliff_route(report_error=True)
@@ -1355,6 +1363,28 @@ class BotPolicy:
                     except Exception:
                         self._reset_cliff_route(report_error=True)
 
+                if (
+                    self._wide_relay is not None and route_frame is not None and height_ok
+                    and self._state == "AIRBORNE" and following_grapple and not laser_handoff and not over_laser
+                    and route_target is None and landing_plan is None and not route_wait_suggested
+                    and (self._last_cliff_plan is None or self._last_cliff_plan.route != "shore"
+                         and self._last_cliff_plan.reason != "planner_error")
+                    and (self._last_cliff_action_plan is None or self._last_cliff_action_plan.actions[-1].kind != "land")
+                    and not (aimed_lamp is not None and in_window_emergency and lo_ch <= aimed_lamp.dist_px <= emergency_hi)
+                ):
+                    proposed = self._wide_relay.consider(ts, aimed_lamp, self._grapple_release_t)
+                    if proposed is not None:
+                        action, lamp, wait_s = proposed
+                        self._last_cliff_plan = CliffPlan(
+                            action, "relay", "wide_relay_wait" if action == "wait" else "wide_relay_rechecked_hook",
+                            target_px=lamp.dist_px, speed_px_s=route_frame.forecast.speed_px_s, speed_trusted=True,
+                            window_start_s=wait_s, window_end_s=wait_s, observed_lamps=route_frame.forecast.observed_lamps,
+                        )
+                        if action == "wait":
+                            route_wait_suggested = True
+                        elif not has_target_ch:
+                            route_target = lamp
+
                 route_wait = self._lamp_planning_active and route_wait_suggested
                 added_hook = self._lamp_planning_active and route_target is not None and not has_target_ch
                 if added_hook:
@@ -1405,6 +1435,8 @@ class BotPolicy:
                                 )
                             except Exception:
                                 self._disable_laser_handoff()
+                        if self._wide_relay is not None:
+                            self._wide_relay.record_hook(ts, aimed_lamp, eff_vy, following=following_grapple)
                         if self._cliff_actions is not None:
                             self._cliff_actions.start_hold(ts, aimed_lamp, eff_vy)
                         if self._lamp_planner is not None:
