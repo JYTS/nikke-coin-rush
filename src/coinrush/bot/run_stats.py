@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import pairwise
@@ -281,6 +281,7 @@ class CliffPlanningStats:
         }
         self._baseline_inputs = {"jump": 0, "hook": 0}
         self._blocked = dict.fromkeys(CLIFF_ACTIONS, 0)
+        self._blocked_reasons: Counter[str] = Counter()
         self._examples: dict[tuple[str, str], list[dict]] = {}
         self._omitted = 0
 
@@ -331,6 +332,7 @@ class CliffPlanningStats:
                 blocked_by = "space_held" if space_down else "input_failed"
         if applied and counts is not None and blocked_by is not None:
             self._blocked[action] += 1
+            self._blocked_reasons[blocked_by] += 1
             self._record(t, plan, "blocked", blocked_by=blocked_by)
 
         waiting = applied and blocked_by is None and action == "wait" and not decision.desired_space_down
@@ -375,6 +377,7 @@ class CliffPlanningStats:
             "actions": {action: counts.copy() for action, counts in self._actions.items()} if self._observed else None,
             "baseline_inputs": self._baseline_inputs.copy() if self._observed else None,
             "blocked": self._blocked.copy() if self._observed else None,
+            "blocked_reasons": dict(self._blocked_reasons) if self._observed else None,
             "planner_error_frames": self._planner_error_frames,
             "read_error_frames": self._read_error_frames,
             "examples": sorted(

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from coinrush.bot import lamp_layout, runner as runner_module
-from coinrush.bot.flight_log import summarize_runs
+from coinrush.bot.flight_log import cliff_planning_text, summarize_runs
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.run_stats import CliffPlanningStats
 from coinrush.bot.runner import BotRunner
@@ -93,6 +93,8 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
                 return None
             if index == 3 and fault == "read":
                 raise RuntimeError("synthetic telemetry read failure")
+            if index == 6 and fault == "focus":
+                return _Plan("wait")
             action = {0: "wait", 1: "wait", 2: "jump", 6: "hook", 7: "hook"}.get(index)
             if index == 7 and fault in ("focus", "stop", "pause", "release"):
                 action = "wait"
@@ -239,6 +241,9 @@ def test_route_wait_cancelled_after_decision_still_releases(monkeypatch, tmp_pat
         assert (8, True, True) in keys
     cliff = _planning(tmp_path)["cliff"]
     assert cliff["actions"]["wait"]["executed"] == 1 and cliff["blocked"]["wait"] == 1
+    assert cliff["blocked_reasons"][cause] == 1
+    if fault == "focus":
+        assert cliff["actions"]["wait"]["suggested_episodes"] == 2
     blocked, = (example for example in cliff["examples"] if example["blocked_by"] is not None)
     assert blocked["blocked_by"] == cause and not blocked["executed"]
 
@@ -266,3 +271,16 @@ def test_cliff_examples_are_bounded_and_route_change_starts_an_episode():
     result = stats.summary()
     assert result["actions"]["jump"] == {"suggested_frames": 20, "suggested_episodes": 20, "executed": 20}
     assert len(result["examples"]) == 6 and result["omitted_examples"] == 34
+
+
+def test_block_reason_totals_include_reasons_beyond_the_example_limit():
+    stats = CliffPlanningStats("active", 0.0)
+    jump = ActionDecision(True, "JUMP_TAP", "jump_cliff")
+    for frame, reason in enumerate(("input_failed",) * 4 + ("focus_lost",)):
+        stats.observe(frame / 40, _Plan("jump", True), jump, space_pressed=False, space_down=False, interruption=reason)
+    result = stats.summary()
+    assert result["blocked"]["jump"] == 5
+    assert result["blocked_reasons"] == {"input_failed": 4, "focus_lost": 1}
+    assert all(entry["blocked_by"] != "focus_lost" for entry in result["examples"])
+    text = cliff_planning_text({"mode": "active", "cliff": result})
+    assert "发送失败 4" in text and "失焦 1" in text

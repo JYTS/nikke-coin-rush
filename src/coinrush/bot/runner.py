@@ -482,12 +482,16 @@ class BotRunner:
                 else:
                     self._report(f"[等待开局] 已结算 {completed_runs}/{limit} 局，请在游戏中手动重新开始。")
 
-        def _interrupt_observation(reason: str) -> None:
+        def _interrupt_observation(
+            reason: str, *, cliff_frame: tuple[float, CliffPlanObservation | None, ActionDecision] | None = None,
+        ) -> None:
             nonlocal next_start_observed, last_countdown_t, opening_countdown_t, restart_transition
             terminal_guard.interrupt()
             _reset_control()
             run.break_observation(reason)
             if lamps is not None:
+                if cliff_frame is not None:
+                    lamps.cliff_interrupted(*cliff_frame, reason)
                 lamps.interrupt(reason)
             last_countdown_t = None
             opening_countdown_t = None
@@ -793,9 +797,7 @@ class BotRunner:
                         )
                         and not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
-                        _interrupt_observation("focus_lost")
-                        if lamps is not None:
-                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "focus_lost")
+                        _interrupt_observation("focus_lost", cliff_frame=(ts.t, cliff_plan, dec))
                         cached_win = None
                         self._active_hwnd_box[0] = 0
                         continue

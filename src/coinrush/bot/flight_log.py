@@ -722,6 +722,7 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
         "actions": counts,
         "baseline_inputs": outcome_counts("baseline_inputs", ("jump", "hook")),
         "blocked": outcome_counts("blocked", CLIFF_ACTIONS),
+        "blocked_reasons": outcome_counts("blocked_reasons", tuple(_CLIFF_BLOCK_LABELS)),
         "planner_error_frames": _opt_int(raw.get("planner_error_frames")),
         "read_error_frames": _opt_int(raw.get("read_error_frames")),
         "examples": examples,
@@ -838,6 +839,12 @@ def cliff_planning_text(planning: dict | None) -> str:
                 f"{_CLIFF_ACTION_LABELS[action]} {value}" for action, value in blocked.items() if value
             )
             summary += f" | 拦截 {values}"
+            if reasons := cliff.get("blocked_reasons"):
+                labels = " · ".join(
+                    f"{_CLIFF_BLOCK_LABELS[reason]} {value}" for reason, value in reasons.items() if value
+                )
+                if labels:
+                    summary += f"（{labels}）"
     if failures := cliff.get("planner_error_frames"):
         summary += f" | 路线评估失败 {failures} 帧"
     if failures := cliff.get("read_error_frames"):
