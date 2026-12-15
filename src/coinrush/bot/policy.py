@@ -443,6 +443,8 @@ class BotPolicy:
         if self._was_in_rush is not None and p.is_rush != self._was_in_rush:
             self.reset()
             self._was_in_rush = p.is_rush
+            if p.is_rush and self._rush_planner is not None:
+                self._rush_planner.begin(ts.t)
             return ActionDecision(False, "IDLE", "rush_boundary_wait")
         self._was_in_rush = p.is_rush
 
@@ -892,12 +894,12 @@ class BotPolicy:
                         if has_target_ch:
                             if baseline_lamp is None:
                                 baseline_lamp = ch
-                            if rush_phase is None or ch == rush_phase.visible_lamp:
+                            if rush_phase is None or rush_planner.allows_lamp(rush_phase, ch):
                                 aimed_lamp = ch
                                 break
                     if rush_phase is not None and baseline_lamp is not None and aimed_lamp is None:
                         self._last_rush_plan = RushPlan.from_phase(
-                            rush_phase, "wait", "phase_lamp_unverified", applied=self._rush_planning_active,
+                            rush_phase, "wait", "phase_lamp_conflict", applied=self._rush_planning_active,
                         )
                     if not self._rush_planning_active:
                         aimed_lamp = baseline_lamp
