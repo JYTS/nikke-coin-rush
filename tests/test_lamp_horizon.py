@@ -176,6 +176,16 @@ def test_single_lookalike_cannot_block_a_later_true_first_lamp(lead, confirmed_a
     assert result.first_px == lead
 
 
+def test_overlapping_contours_cannot_confirm_two_lamps_inside_minimum_spacing():
+    tracker = LampHorizonTracker(VISION)
+    for i in range(4):
+        ts = frame(i * .04, 410 - i * 20, lamps=(680 - i * 20, 610 - i * 20))
+        result = tracker.update(ts)
+        if i >= 2:
+            assert result.visible == (ts.valid_chandeliers[1],)
+            assert result.observed_lamps == 1
+
+
 def test_late_visible_lamp_is_not_reported_as_first_when_the_leading_span_was_hidden():
     tracker = LampHorizonTracker(VISION)
     for i in range(12):

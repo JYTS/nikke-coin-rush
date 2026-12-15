@@ -52,6 +52,10 @@ class _LampTrack:
     start_width: int
     confirmed_offset: float | None = None
 
+    def matches(self, offset: float) -> bool:
+        tolerance = _LAMP_TRACK_TOLERANCE if self.confirmed_offset is not None else _LAMP_POSITION_TOLERANCE
+        return abs(self.offset - offset) <= tolerance
+
     def add(self, offset: float, box: BBox, t: float, previous_t: float | None, full: bool) -> None:
         consecutive = (
             self.t == previous_t and t - self.t <= _GROUND_MAX_GAP_S
@@ -93,6 +97,10 @@ class _Cliff:
         self.right_hits = 0
         self.bank = None
         self.coverage.last = None
+
+    def has_confirmed_lamp_near(self, offset: float) -> bool:
+        return any(track.confirmed_offset is not None and abs(track.offset - offset) < _MIN_LAMP_SPACING
+                   for track in self.lamps)
 
 
 class LampHorizonTracker:
@@ -242,7 +250,7 @@ class LampHorizonTracker:
         scene.lamps[:] = [track for track in scene.lamps if track.confirmed_offset is not None
                           or (track.t == previous_t and ts.t - track.t <= _GROUND_MAX_GAP_S)]
         visible = []
-        for lamp in ts.valid_chandeliers:
+        for lamp in sorted(ts.valid_chandeliers, key=lambda item: item.dist_px):
             box = lamp.bbox
             clipped = box.x2 >= self._right - 3
             if (box.x1 <= self._left + 3 or not _has_lamp_shape(box, full=not clipped)
@@ -253,12 +261,11 @@ class LampHorizonTracker:
             if not in_gap and not (clipped and x >= self._right and gap.x2 >= self._right):
                 continue
             offset = x - scene.edge
-            track = min(scene.lamps, key=lambda item: abs(item.offset - offset), default=None)
-            if track is None or abs(track.offset - offset) > (
-                _LAMP_TRACK_TOLERANCE if track.confirmed_offset is not None else _LAMP_POSITION_TOLERANCE
-            ):
-                if not any(item.confirmed_offset is not None and abs(item.offset - offset) < _MIN_LAMP_SPACING
-                           for item in scene.lamps):
+            matches = (track for track in scene.lamps if track.matches(offset))
+            track = min(matches, key=lambda item: (item.confirmed_offset is None, abs(item.offset - offset)),
+                        default=None)
+            if track is None:
+                if not scene.has_confirmed_lamp_near(offset):
                     scene.lamps.append(_LampTrack(offset, box, ts.t, 1, int(not clipped), box.w))
                 continue
             if track.t == ts.t:
@@ -266,9 +273,10 @@ class LampHorizonTracker:
             track.add(offset, box, ts.t, previous_t, full=not clipped)
             enough_shape = (box.w - track.start_width >= _MIN_CLIPPED_REVEAL if clipped
                             else track.full_hits >= 2)
-            if in_gap and track.confirmed_offset is None and track.streak >= 3 and enough_shape:
+            if (in_gap and track.confirmed_offset is None and track.streak >= 3 and enough_shape
+                    and not scene.has_confirmed_lamp_near(offset)):
                 track.confirmed_offset = offset
             if in_gap and track.confirmed_offset is not None and track.streak >= 2 and lamp.dist_px > 0:
                 visible.append(lamp)
         scene.lamps[:] = [track for track in scene.lamps if track.confirmed_offset is not None or track.t == ts.t]
-        return tuple(sorted(visible, key=lambda lamp: lamp.dist_px))
+        return tuple(visible)
