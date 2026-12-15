@@ -188,12 +188,17 @@ class KeyController:
         sleep_fn: Callable[[float], None] = time.sleep,
         register_atexit: bool = True,
         mouse_backend: MouseBackend | None = None,
+        *,
+        authorize_press: Callable[[tuple[int, int] | None], bool] | None = None,
+        confirm_cursor: Callable[[int, int], bool] | None = None,
     ) -> None:
         self._backend = backend
         self._is_foreground = is_foreground
         self._humanizer = humanizer
         self._sleep = sleep_fn
         self._mouse_backend = mouse_backend
+        self._authorize_press = authorize_press
+        self._confirm_cursor = confirm_cursor
         self._lock = threading.Lock()
         self._pressed: set[str] = set()
         self._mouse_left_down = False
@@ -215,13 +220,20 @@ class KeyController:
     def down(self, key: str = "space") -> bool:
         """Press ``key`` only if the game window is currently foreground."""
         sc = _resolve_scancode(key)
+        if self._authorize_press is not None and not self._authorize_press(None):
+            return False
+        key = key.lower()
         with self._lock:
             if not self._is_foreground():
                 logger.debug("Refusing key-down(%s): target window is not foreground", key)
                 return False
+            was_pressed = key in self._pressed
+            # The native call can accept the event before Python receives its result.
+            self._pressed.add(key)
             if self._backend.send(sc, up=False):
-                self._pressed.add(key.lower())
                 return True
+            if not was_pressed:
+                self._pressed.discard(key)
             return False
 
     def up(self, key: str = "space") -> bool:
@@ -235,8 +247,8 @@ class KeyController:
                 logger.warning("Failed to release key %s; keeping tracked for release_all()", key)
             return ok
 
-    def release_all(self) -> None:
-        """Release every currently tracked pressed key/mouse button regardless of focus."""
+    def release_all(self) -> bool:
+        """Release tracked inputs regardless of focus and report whether any remain."""
         with self._lock:
             for key in list(self._pressed):
                 sc = _resolve_scancode(key)
@@ -249,29 +261,47 @@ class KeyController:
                     self._mouse_left_down = False
                 else:
                     logger.warning("release_all failed for left mouse button")
+            return not self._pressed and not self._mouse_left_down
 
     def click_screen(self, x: int, y: int, hold_s: float = 0.05) -> bool:
         """Move and left-click ``(x, y)`` if foreground; release unconditionally."""
-        with self._lock:
-            if self._mouse_backend is None or not self._is_foreground():
+        mouse = self._mouse_backend
+        if mouse is None:
+            return False
+        point = (int(x), int(y))
+        authorize = self._authorize_press
+        if authorize is not None:
+            # Revalidate the actual click after the move, outside the release lock.
+            if not self._is_foreground() or not mouse.move(*point) or not authorize(point):
                 return False
-            if not self._mouse_backend.move(int(x), int(y)):
-                return False
-            if not self._mouse_backend.left_button(up=False):
-                return False
-            self._mouse_left_down = True
+        pending_release = False
         try:
+            with self._lock:
+                if not self._is_foreground():
+                    return False
+                if authorize is None and not mouse.move(*point):
+                    return False
+                if self._confirm_cursor is not None and not self._confirm_cursor(*point):
+                    return False
+                was_pressed = self._mouse_left_down
+                pending_release = True
+                self._mouse_left_down = True
+                if not mouse.left_button(up=False):
+                    self._mouse_left_down = was_pressed
+                    pending_release = False
+                    return False
             if hold_s > 0.0:
                 self._sleep(hold_s)
         finally:
-            with self._lock:
-                if self._mouse_backend is not None:
-                    if self._mouse_backend.left_button(up=True):
-                        self._mouse_left_down = False
-                    else:
-                        logger.warning(
-                            "Failed to release left mouse button; keeping tracked for release_all()"
-                        )
+            if pending_release:
+                with self._lock:
+                    if self._mouse_left_down:
+                        if mouse.left_button(up=True):
+                            self._mouse_left_down = False
+                        else:
+                            logger.warning(
+                                "Failed to release left mouse button; keeping tracked for release_all()"
+                            )
         return True
 
     def tap(self, key: str = "space", use_reaction: bool = False) -> float | None:

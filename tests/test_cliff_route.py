@@ -8,11 +8,16 @@ from types import ModuleType
 import pytest
 
 from coinrush.bot import falling_relay
-from coinrush.bot.cliff_actions import CliffActionHint, CliffActionPlanner
-from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
+from coinrush.bot.cliff_actions import CliffAction, CliffActionHint, CliffActionPlanner
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame, _move_lamp
 from coinrush.bot.config import BotConfig
+from coinrush.bot.flight_estimate import FlightEstimate
 from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.rolling_lamps import HistoricalHooks, configure_lamp_policy
+from coinrush.bot.success_routes import (
+    ObservedRoute, RouteAction, RouteCheckpoint, RouteEvidence, RouteQuery, SuccessRouteIndex,
+)
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
@@ -1313,14 +1318,118 @@ def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
         assert policy.last_cliff_action_plan is None
 
 
+@pytest.mark.parametrize("guard", [
+    None, "cooldown", "stale", "prediction", "later_lamp", "ordinary_window", "shore",
+    "late_steep_claw", "better_next_frame", "last_chance", "shorter_than_cadence",
+])
+def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_later_windows(guard):
+    speed, bank = 786.0, 253.0
+    lamp, y, vy = _lamp(33.0), 295.0, 513.0
+    dt, gravity = _DT, 3447.0
+    if guard == "late_steep_claw":
+        # The steep claw launches beyond this lamp at the late input bound.
+        lamp, y, vy = _lamp(23.0, 285), 350.0, 250.0
+    elif guard == "last_chance":
+        y, dt = 288.0, 0.030
+    elif guard == "better_next_frame":
+        lamp, y, vy = _lamp(48.0), 288.0, 559.0
+        speed, bank, dt, gravity = 866.0, 268.0, 0.023, 4400.0
+    elif guard == "shorter_than_cadence":
+        lamp = Chandelier(BBox(415, 252, 561, 325), 488.0, 325, 43.0)
+        y, vy = 290.9369, 581.3526
+        speed, bank, dt, gravity = 849.4712, 263.0, 0.02849, 4400.0
+    ts = _frame(10, y, vy, -180.0, (lamp,))
+    ts = replace(ts, vx_px_s=speed)
+    prediction = _Forecast(speed_px_s=speed, bank_px=bank, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(y, vy, True, 6, "free_flight", gravity, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    ready_s = 0.0
+    if guard == "cooldown":
+        ready_s = 0.01
+    elif guard == "stale":
+        flight = replace(flight, observation_age_s=2 * _DT)
+    elif guard == "prediction":
+        ts = replace(ts, perception=replace(ts.perception, chandeliers=()))
+    elif guard == "later_lamp":
+        ts = replace(ts, valid_chandeliers=(lamp, _lamp(209.0)))
+    elif guard == "ordinary_window":
+        landing = replace(landing, action="wait", reason="landing_short_window_ahead", window_start_s=_DT)
+    elif guard == "shore":
+        prediction = replace(prediction, bank_px=170.0)
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, prediction, flight, None, (lamp,), dt)
+    fast_speed = planner._route._fast_speed(speed)
+    if guard == "late_steep_claw":
+        assert planner._terminal_support(frame, flight, lamp, fast_speed) == (4, 0)
+    if guard == "better_next_frame":
+        support = min(planner._terminal_support(frame, flight, lamp, fast_speed))
+        assert 2 <= support < 4
+        assert not planner._terminal_window_closes(frame, flight, lamp, fast_speed)
+    if guard == "shorter_than_cadence":
+        assert min(planner._terminal_support(frame, flight, lamp, fast_speed)) == 2
+        assert planner._terminal_support(frame, flight, lamp, fast_speed, 0.008) == (4, 4)
+    recommendation = planner.terminal_relay(frame, landing, ready_s)
+    if guard not in (None, "last_chance", "shorter_than_cadence"):
+        assert recommendation is None
+    else:
+        plan, target, reason = recommendation
+        assert target is lamp
+        hook, = plan.actions
+        assert hook.kind == "hook" and hook.earliest_s == hook.latest_s == 0.0
+        assert reason == ("rolling_terminal_relay" if guard is None else "rolling_terminal_last_chance")
+
+
+def test_rolling_terminal_relay_preserves_the_better_frame_after_a_capture_gap():
+    speed = 510.0
+    lamp = Chandelier(BBox(407, 230, 543, 308), 475.0, 308, 30.0)
+    ts = replace(_frame(10, 265.0, 350.0, -180.0, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, bank_px=260.0, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(265.0, 350.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, forecast, flight, None, (lamp,), 0.048)
+    fast_speed = planner._route._fast_speed(speed)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed) == (2, 2)
+    assert planner.terminal_relay(frame, landing, 0.0) is None
+
+    elapsed = 0.020
+    next_lamp = _move_lamp(lamp, speed * elapsed)
+    y, vy = 272.6894, 418.94
+    next_ts = replace(_frame(11, y, vy, -180.0, (next_lamp,)), t=ts.t + elapsed, vx_px_s=speed)
+    next_forecast = replace(forecast, bank_px=249.8, visible=(next_lamp,))
+    next_flight = replace(flight, feet_y=y, vy_px_s=vy)
+    next_frame = _LandingFrame(next_ts, next_forecast, next_flight, None, (next_lamp,), elapsed)
+    assert planner._terminal_support(next_frame, next_flight, next_lamp, fast_speed) == (4, 4)
+    _, target, reason = planner.terminal_relay(next_frame, landing, 0.0)
+    assert target is next_lamp and reason == "rolling_terminal_relay"
+
+
+def test_rolling_terminal_relay_hooks_before_the_lamp_leaves_eligible_range():
+    speed = 420.0
+    lamp = Chandelier(BBox(377, 225, 537, 303), 457.0, 303, 12.0)
+    ts = replace(_frame(10, 260.0, 400.0, -180.0, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, bank_px=250.0, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(260.0, 400.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, forecast, flight, None, (lamp,), 0.048)
+    fast_speed = planner._route._fast_speed(speed)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed) == (2, 2)
+    assert planner._terminal_support(frame, flight, lamp, fast_speed, 0.015833) == (0, 0)
+
+    _, target, reason = planner.terminal_relay(frame, landing, 0.0)
+    assert target is lamp and reason == "rolling_terminal_last_chance"
+
+
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
-def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
+def test_rolling_release_requires_an_explicit_experiment_and_a_confirmed_safe_shore(shore):
     speed = 510.0
     cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
-    route, shadow, active = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(3)]
+    route, shadow, active, experiment = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(4)]
     route.enable_lamp_planning(_VISION, active=True)
     shadow.enable_lamp_planning(_VISION, strategy="rolling")
     active.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    experiment.enable_lamp_planning(_VISION, strategy="rolling", active=True, experimental_rolling_shore_release=True)
     for tick in range(11):
         t = tick * _DT
         feet = 414.0 + 310.0 * min(t, 0.1) - 260.0 * max(0.0, t - 0.1)
@@ -1344,7 +1453,8 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         ))
         ordinary = route.step(frame)
         assert shadow.step(frame) == ordinary
-        decision = active.step(frame)
+        assert active.step(frame) == ordinary
+        decision = experiment.step(frame)
         if tick == 0:
             assert ordinary.reason == "grapple_chandelier"
         elif tick < 10:
@@ -1358,11 +1468,200 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         assert [action.kind for action in planned.actions] == ["release", "land"]
         assert planned.actions[0].earliest_s == 0.0
         assert 0.0 < planned.actions[1].earliest_s <= planned.actions[1].latest_s <= planned.horizon_s
-        assert active.last_cliff_action_plan == replace(planned, applied=True)
-        assert active.last_cliff_plan.reason == "rolling_shore_release"
+        assert experiment.last_cliff_action_plan == replace(planned, applied=True)
+        assert experiment.last_cliff_plan.reason == "rolling_shore_release"
+        assert active.last_cliff_action_plan == planned
+        assert active.last_cliff_plan == shadow.last_cliff_plan == replace(experiment.last_cliff_plan, applied=False)
     else:
         assert decision == ordinary
         assert active.last_cliff_action_plan is None
+        assert experiment.last_cliff_action_plan is None
+
+
+def _relay_history_index(query, distances, *, unique_target=True, near_failure=False):
+    routes = [
+        ObservedRoute(
+            f"run-20261215-21595{i}", "cliff-001", "landed",
+            (RouteCheckpoint(0.10, replace(query, lamp_px=distance)),),
+            (RouteAction("hook", 0.10, query.feet_y, query.vy_px_s, distance, unique_visible_target=unique_target),
+             RouteAction("release", 0.50, 330, -250, None)),
+            RouteEvidence(("tail",), True, True, 0.8, 1.0, (0.10,), 0.9, (), "sustained_landing"),
+        ) for i, distance in enumerate(distances)
+    ]
+    if near_failure:
+        routes.append(replace(routes[0], route_id="cliff-002", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20261215-220000-2", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20260231-220000", outcome="fell"))
+    return SuccessRouteIndex(tuple(routes))
+
+
+@pytest.mark.parametrize("history_case", [
+    "agreed", "tail_frame", "slow_frame", "insufficient", "near_failure", "ambiguous", "scene_change",
+    "no_wide_spacing", "template_only",
+])
+def test_historical_hook_wait_changes_only_the_verified_active_key_edge(forecast, history_case):
+    speed, feet, vy, target = 650.0, 355.0, -20.0, 170.0
+    previous_s = 0.016
+    next_s = {"tail_frame": 0.031, "slow_frame": 0.047}.get(history_case, previous_s)
+    release_t = 0.115
+    frames = [
+        replace(_frame(tick, feet + vy * offset + 1700 * offset**2, vy + 3400 * offset,
+                       max(_VISION.playfield_x1 + 4 - _REF, edge - speed * offset),
+                       (_lamp(target - speed * offset, 235),) if tick >= 8 else ()),
+                t=0.2 + offset, vx_px_s=speed)
+        for tick, offset, edge in (
+            (7, -previous_s, -22 if history_case == "scene_change" else -170),
+            (8, 0.0, -170),
+            (9, next_s, -170),
+        )
+    ]
+
+    def build(ts):
+        frame = _Forecast(speed_px_s=speed, visible=ts.valid_chandeliers, observed_lamps=2,
+                          evidence_source="observed", spacing_px=(425, 435))
+        if history_case == "template_only":
+            return replace(frame, first_px=85, spacing_px=(245, 255), support=3, evidence_source="template")
+        if history_case == "no_wide_spacing":
+            return replace(frame, spacing_px=None)
+        return frame
+
+    forecast(build)
+    ts = frames[1]
+    query = RouteQuery.from_tracked(ts, "relay", since_release_s=ts.t - release_t, vision=_VISION)
+    assert query is not None
+    old_target = round(target - speed * previous_s)
+    historical_distances = (old_target - 1, old_target, old_target + 1)
+    if history_case == "insufficient":
+        historical_distances = historical_distances[:2]
+    index = _relay_history_index(query, historical_distances, unique_target=history_case != "ambiguous",
+                                 near_failure=history_case == "near_failure")
+    cfg = BotConfig(dist_jitter_px=0.0)
+    outcomes = {}
+    for mode in ("off", "shadow", "active"):
+        rng = random.Random(7)
+        history = HistoricalHooks(_VISION, index)
+        history.start_run("20261215-220000")
+        policy = BotPolicy(cfg, rng=rng)
+        configure_lamp_policy(policy, _VISION, None, mode=mode, strategy="rolling", history=history)
+        # Start just after a verified release and deliver the same edge to both observers.
+        policy._grapple_release_t = release_t
+        history.note_dispatch(release_t, ActionDecision(False, "AIRBORNE", "grapple_release"),
+                              space_pressed=False, space_released=True)
+        decisions = []
+        space_down = False
+        shot_frame_plan = None
+        for frame in frames:
+            history.observe(frame)
+            decision = policy.step(frame)
+            decisions.append(decision)
+            if frame is ts:
+                shot_frame_plan = policy.last_cliff_plan
+            desired = decision.desired_space_down
+            history.note_dispatch(frame.t, decision, space_pressed=desired and not space_down,
+                                  space_released=space_down and not desired)
+            space_down = desired
+        outcomes[mode] = decisions, shot_frame_plan, rng.getstate()
+
+    off, shadow, active = (outcomes[mode] for mode in ("off", "shadow", "active"))
+    assert off[0] == shadow[0] and off[2] == shadow[2]
+    assert off[0][1].reason == "grapple_chandelier"
+    if history_case in ("agreed", "tail_frame", "slow_frame"):
+        assert not active[0][1].desired_space_down
+        assert active[0][2].reason == "grapple_chandelier"
+        assert shadow[1].reason == "historical_hook_wait"
+        assert active[1] == replace(shadow[1], applied=True)
+        assert active[1].window_end_s == pytest.approx(0.050)
+    else:
+        assert active[0] == off[0]
+        assert shadow[1].reason != "historical_hook_wait"
+
+
+def test_historical_wait_keeps_current_shot_when_fast_frame_overstates_remaining_window():
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    speed, feet, vy, dt = 650.0, 340.0, 250.0, 0.016
+    lamp = _lamp(165, 235)
+    ts = replace(_frame(8, feet, vy, -73, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(lamp,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (lamp,))
+    hook, _ = route.air_plan(frame, lamp, 0.0)
+    assert hook.reason == "hook_window_open"
+    usual = route._windows(frame, feet, vy, 0.0, (0.0, dt, 2 * dt))[0]
+    assert usual.start == 0.0 and usual.end == 2 * dt
+    assert route._safe_to_wait(frame, lamp, replace(usual, start=dt))
+    delayed_y, delayed_vy = route._fall(feet, vy, 0.050)
+    assert route._verified_contact(frame, delayed_y, delayed_vy, 0.050, speed=None) is None
+
+    hint = CliffActionHint(lamp.dist_px, 0.0, 0.04, 3, shot_times_s=(dt,) * 3, target_lamp=lamp)
+    planner = CliffActionPlanner(route, lambda *_: hint)
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is None
+
+
+@pytest.mark.parametrize("ordinary_distance", [165, 192])
+def test_historical_wait_checks_the_identity_of_the_ordinary_lamp(ordinary_distance):
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    feet, vy, ordinary_top = (355.0, -20.0, 235) if ordinary_distance == 165 else (350.0, 20.0, 215)
+    speed, dt = 650.0, 0.025
+    historical = _lamp(165, 180)
+    ordinary = _lamp(ordinary_distance, ordinary_top)
+    ts = replace(_frame(8, feet, vy, -73, (historical, ordinary)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(ordinary,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (ordinary,))
+    hook, _ = route.air_plan(frame, ordinary, 0.0)
+    assert hook.reason == "hook_window_open"
+
+    priming = ts
+    if ordinary_distance == historical.dist_px:
+        # Lock the high lamp on an earlier frame before the two distances overlap.
+        priming = replace(_frame(8, feet, vy, -73, (_lamp(175.4, 180),)), t=ts.t - 0.016, vx_px_s=speed)
+    release_t = ts.t - 0.10
+    query = RouteQuery.from_tracked(priming, "relay", since_release_s=priming.t - release_t, vision=_VISION)
+    assert query is not None
+    history = HistoricalHooks(_VISION, _relay_history_index(query, (148, 149, 150)))
+    history.start_run("20261215-220000")
+    history.note_dispatch(release_t, ActionDecision(False, "AIRBORNE", "grapple_release"),
+                          space_pressed=False, space_released=True)
+    history.observe(priming)
+    if priming is not ts:
+        history.observe(ts)
+    hint = history(ts, "relay", ts.t - release_t)
+    assert hint.matches(CliffAction("hook", dt, dt, ordinary_distance))
+    assert hint.prefers_delay(historical, dt)
+    assert not hint.prefers_delay(ordinary, dt)
+
+    # The old distance-only comparison would have let this physically viable
+    # ordinary target wait even though the history refers to the other lamp.
+    distance_only = CliffActionHint(165, 0.0, 0.055, 3, shot_times_s=(dt,) * 3, target_lamp=ordinary)
+    assert CliffActionPlanner(route, lambda *_: distance_only).historical_hook_wait(frame, ordinary, 0.1)
+    assert CliffActionPlanner(route, history).historical_hook_wait(frame, ordinary, 0.1) is None
+
+
+def test_historical_wait_rejects_a_failed_sample_between_successes(monkeypatch):
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    speed, feet, vy, dt = 650.0, 355.0, -20.0, 0.016
+    lamp = _lamp(165, 235)
+    ts = replace(_frame(8, feet, vy, -73, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(lamp,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (lamp,))
+    hint = CliffActionHint(lamp.dist_px, 0.0, 0.04, 3, shot_times_s=(dt,) * 3, target_lamp=lamp)
+    planner = CliffActionPlanner(route, lambda *_: hint)
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is not None
+
+    original = route._verified_contact
+
+    def contact(frame, y, vy, delay, *, speed):
+        if delay == dt:
+            return None
+        return original(frame, y, vy, delay, speed=speed)
+
+    monkeypatch.setattr(route, "_verified_contact", contact)
+    left, right = 2 * 0.050 / 7, 3 * 0.050 / 7
+    # The generic window still groups the two successful grid samples.
+    window, = route._windows(frame, feet, vy, 0.0, (left, dt, right), sample_s=0.050 / 7)
+    assert window.start == left and window.end == right
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is None
 
 
 @pytest.mark.parametrize(

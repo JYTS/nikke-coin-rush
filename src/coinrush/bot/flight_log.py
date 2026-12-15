@@ -308,6 +308,8 @@ def _settlement_data(settlement: SettlementResult) -> dict:
 
 def _completion(stats: dict, settlement: SettlementResult) -> dict:
     issues: list[str] = []
+    if stats.get("guarded_settlement_complete") is False:
+        issues.append("guarded_settlement_interrupted")
     duration = _nonnegative_number(stats.get("duration_s"))
     frames = _opt_int(stats.get("frames"))
     start = stats.get("start_observed")
@@ -334,6 +336,10 @@ def _completion(stats: dict, settlement: SettlementResult) -> dict:
         issues.append("missing_start_evidence")
     status = "review" if issues else "observed" if start is True else "inferred"
     return {"status": status, "review_reasons": issues}
+
+
+def is_trusted_settlement(stats: dict, settlement: SettlementResult) -> bool:
+    return _completion(stats, settlement)["status"] in ("observed", "inferred") and settlement.confidence == "consistent"
 
 
 def _csv_only_meta(out_root: Path, timestamp: str) -> Path:
@@ -367,6 +373,16 @@ def save_run_observation(out_root: Path, reason: str, stats: dict) -> None:
         pending.unlink(missing_ok=True)
 
 
+def save_settlement_image(out_root: Path, canvas: np.ndarray) -> Path:
+    """Save guarded settlement evidence before OCR or report generation can fail."""
+    ok, png = cv2.imencode(".png", canvas)
+    if not ok:
+        raise ValueError("无法编码结算画面")
+    run_dir = _create_unique_run_dir(Path(out_root) / "runs")
+    (run_dir / "settlement.png").write_bytes(png.tobytes())
+    return run_dir
+
+
 def save_run_artifacts(
     out_root: Path,
     entries: Sequence[TraceEntry],
@@ -378,11 +394,13 @@ def save_run_artifacts(
     save_clip: bool = True,
     save_csv: bool = True,
     events: Sequence[RecordedEvent] = (),
+    *,
+    settlement_dir: Path | None = None,
 ) -> Path | None:
     """Save replayable pre-death clip, event clips, and/or append a row to ``runs.csv``."""
     out_root = Path(out_root)
-    run_dir: Path | None = None
-    if not (save_clip or save_csv):
+    run_dir = settlement_dir
+    if not (save_clip or save_csv or run_dir is not None):
         return None
 
     config_snapshot = run_stats.get("config_snapshot")
@@ -405,10 +423,12 @@ def save_run_artifacts(
         "events": [],
     }
 
-    if save_clip:
-        if not save_csv and "frame_timing" in run_stats:
-            meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
+    if not save_csv and (settlement_dir is not None or (save_clip and "frame_timing" in run_stats)):
+        meta["clip_only_timestamp"] = datetime.now(timezone.utc).isoformat()
+    if save_clip and run_dir is None:
         run_dir = _create_unique_run_dir(out_root / "runs")
+
+    if save_clip and run_dir is not None:
         _write_clip_bundle(run_dir, entries, vision_cfg)
 
         event_summaries: list[dict] = []
@@ -437,12 +457,14 @@ def save_run_artifacts(
                 }
             )
 
-        if settlement_canvas is not None:
+        if settlement_canvas is not None and settlement_dir is None:
             ok_s, buf_s = cv2.imencode(".png", settlement_canvas)
             if ok_s:
                 (run_dir / "settlement.png").write_bytes(buf_s.tobytes())
 
         meta["events"] = event_summaries
+
+    if run_dir is not None:
         _write_meta(run_dir / "meta.json", meta)
 
     if save_csv:
@@ -492,7 +514,9 @@ def save_run_artifacts(
                     rel_dir,
                     "" if settlement.distance_m is None else settlement.distance_m,
                     "" if settlement.coin_point is None else settlement.coin_point,
-                    settlement.total_score if settlement.confidence == "consistent" else "",
+                    settlement.total_score if (
+                        settlement.confidence == "consistent" and run_stats.get("guarded_score_status") != "review"
+                    ) else "",
                     death_cause,
                     f"{float(run_stats.get('duration_s', 0.0)):.2f}",
                     int(run_stats.get("frames", 0)),
@@ -660,9 +684,11 @@ def _lamp_counts(evidence: dict | None) -> dict[str, int] | None:
     }
 
 
-CLIFF_ACTIONS = ("jump", "hook", "wait")
+CLIFF_ACTIONS = ("jump", "hook", "wait", "release")
 CLIFF_EXAMPLES_PER_KIND = 3
-_CLIFF_ACTION_LABELS = {"jump": "起跳", "hook": "出钩", "wait": "等待", "baseline": "沿用原策略"}
+_CLIFF_ACTION_LABELS = {
+    "jump": "起跳", "hook": "出钩", "wait": "等待", "release": "松钩", "baseline": "沿用原策略",
+}
 _CLIFF_ROUTE_LABELS = {"laser_relay": "连续激光接灯", "falling_relay": "急坠接力"}
 _CLIFF_REASON_LABELS = {
     "falling_relay_last_window": "确认最后出钩窗口",
@@ -671,6 +697,8 @@ _CLIFF_REASON_LABELS = {
     "falling_relay_descent_wait": "连续快速下落，等待远灯进入接触窗口",
     "falling_relay_descent_hook": "复核当前灯框后确认急坠出钩",
     "falling_relay_uncertain": "裁边灯的出钩证据不足",
+    "rolling_shore_release": "沿滚动规划提前松钩到岸",
+    "historical_hook_wait": "在已确认的出钩窗口内延后一帧",
 }
 _CLIFF_BLOCK_LABELS = {
     "focus_lost": "失焦", "paused": "暂停", "stopped": "停止", "batch_stopped": "批次停止",
@@ -694,10 +722,12 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
     if not isinstance(raw, dict):
         return None
     actions = raw.get("actions")
+    reported_actions = tuple(action for action in CLIFF_ACTIONS
+                             if action != "release" or isinstance(actions, dict) and action in actions)
     counts = None
     if isinstance(actions, dict):
         counts = {}
-        for action in CLIFF_ACTIONS:
+        for action in reported_actions:
             entry = actions.get(action)
             counts[action] = {
                 key: _opt_int(entry.get(key)) if isinstance(entry, dict) else None
@@ -748,7 +778,7 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
     return {
         "actions": counts,
         "baseline_inputs": outcome_counts("baseline_inputs", ("jump", "hook")),
-        "blocked": outcome_counts("blocked", CLIFF_ACTIONS),
+        "blocked": outcome_counts("blocked", reported_actions),
         "blocked_reasons": outcome_counts("blocked_reasons", tuple(_CLIFF_BLOCK_LABELS)),
         "planner_error_frames": _opt_int(raw.get("planner_error_frames")),
         "read_error_frames": _opt_int(raw.get("read_error_frames")),
@@ -847,14 +877,17 @@ def cliff_planning_text(planning: dict | None) -> str:
     if cliff["actions"] is None:
         summary = "接灯路线记录未知"
     else:
+        release = (cliff["actions"].get("release") or {}).get("suggested_frames")
         suggested = " · ".join(
             f"{_CLIFF_ACTION_LABELS[action]} {count(action, 'suggested_frames')} / {count(action, 'suggested_episodes')}"
-            for action in CLIFF_ACTIONS
+            for action in CLIFF_ACTIONS if action != "release" or release
         )
         summary = (
             f"接灯路线建议（帧 / 段） {suggested} | 实际干预 起跳发送 {count('jump', 'executed')} 次 · "
             f"出钩发送 {count('hook', 'executed')} 次 · 主动等待 {count('wait', 'executed')} 段"
         )
+        if release:
+            summary += f" · 松钩发送 {count('release', 'executed')} 次"
         if baseline := cliff.get("baseline_inputs"):
             values = " · ".join(
                 f"{_CLIFF_ACTION_LABELS[action]} {value if value is not None else '未知'}"

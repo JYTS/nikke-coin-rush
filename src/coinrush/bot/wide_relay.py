@@ -90,13 +90,13 @@ class WideRelay:
             self._pulled_up = feet <= free_y - 18.0 and ts.vy_px_s <= free_vy - 200.0
 
     def consider(
-        self, ts: TrackedState, ordinary: Chandelier | None, release_t: float,
+        self, ts: TrackedState, ordinary: Chandelier | None, release_t: float, *, can_defer: bool = True,
     ) -> tuple[str, Chandelier, float] | None:
         wait, self._wait = self._wait, None
         shot = self._shot
         if (not self._pulled_up or shot is None or not 0.14 <= ts.t - release_t <= 0.70
                 or ts.perception.has_ground_under_player or ts.floor_contact
-                or (wait is None and (self._deferred or ordinary is None))):
+                or (wait is None and (not can_defer or self._deferred or ordinary is None))):
             return None
         fit = self._fit(ts, shot)
         if fit is None:

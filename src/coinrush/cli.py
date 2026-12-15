@@ -13,6 +13,7 @@ import tomllib
 from collections import Counter
 from dataclasses import fields, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from statistics import median
 from typing import Sequence
@@ -32,11 +33,12 @@ from coinrush.bot.flight_log import (
     rush_planning_text,
     summarize_runs,
 )
+from coinrush.bot.guarded_run import PREPARE_SECONDS, GuardedRestartMouse, GuardedSingleRun, verify_guarded_build
 from coinrush.bot.lamp_flight import release_flight_metrics
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.runner import BotRunner
 from coinrush.bot.tracker import PerceptionTracker
-from coinrush.capture import Capture, is_near_uniform
+from coinrush.capture import Capture, clip_rect_to_virtual_screen, get_virtual_screen, is_near_uniform
 from coinrush.config import AppConfig, load_config
 from coinrush.dpi import get_thread_dpi_awareness_name
 from coinrush.hotkeys import HotkeyListener
@@ -54,6 +56,8 @@ from coinrush.sim.scoring import ScoringSuiteReport, evaluate_scoring_suite
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.eval import evaluate_session
 from coinrush.window import (
+    GuardedTargetError,
+    GuardedWindowProbe,
     Win32WindowBackend,
     WindowInfo,
     check_elevation,
@@ -364,6 +368,10 @@ def cmd_run(
     max_runs: int | None = None,
     *,
     auto_start: bool = False,
+    guarded_single_run: int | None = None,
+    guarded_build_sha256: str | None = None,
+    guarded_config_sha256: str | None = None,
+    guarded_config_path: str | Path | None = None,
 ) -> int:
     """Run a live session started manually or from a confirmed settlement page."""
     if cfg.capture.out_w != 1280 or cfg.capture.out_h != 720:
@@ -378,6 +386,26 @@ def cmd_run(
     if max_runs is not None and max_runs < 0:
         print("[错误] --max-runs 不能为负数。", file=sys.stderr)
         return 2
+    if guarded_single_run is not None:
+        if (
+            type(guarded_single_run) is not int or guarded_single_run not in PREPARE_SECONDS
+            or auto_start or auto_restart or max_runs is not None or debug_window or no_save_runs or no_jitter
+            or not guarded_build_sha256 or not guarded_config_sha256
+        ):
+            print(
+                "[错误] 单局保护须指定 15～300 秒预备时间、--guarded-build-sha256 和 --guarded-config-sha256，"
+                "仅使用已核验的配置，不接受其他 run 选项。",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            verify_guarded_build(cfg, guarded_build_sha256, guarded_config_sha256)
+        except ValueError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
+    elif guarded_build_sha256 is not None or guarded_config_sha256 is not None:
+        print("[错误] 版本与配置摘要参数需要配合 --guarded-single-run。", file=sys.stderr)
+        return 2
 
     backend = Win32WindowBackend()
     target = find_game_window(cfg.window, backend)
@@ -385,10 +413,18 @@ def cmd_run(
         print("[错误] 未找到游戏窗口，请先启动游戏并运行 `probe` 确认。")
         return 1
 
-    ok_elev, elev_msg = check_elevation(target, backend)
-    if not ok_elev and elev_msg:
-        print(f"[错误] {elev_msg}")
-        return 1
+    probe = None
+    if guarded_single_run is not None:
+        try:
+            probe = GuardedWindowProbe(backend, target)
+        except GuardedTargetError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 1
+    else:
+        ok_elev, elev_msg = check_elevation(target, backend)
+        if not ok_elev and elev_msg:
+            print(f"[错误] {elev_msg}")
+            return 1
 
     bot_cfg = cfg.bot
     if no_jitter:
@@ -405,6 +441,33 @@ def cmd_run(
     toggle_name = cfg.hotkeys.toggle.upper()
     stop_name = cfg.hotkeys.stop.upper()
     print(f"已匹配游戏窗口: {target.exe} (hwnd=0x{target.hwnd:X}, title={target.title!r})")
+    if probe is not None and guarded_single_run is not None:
+        def verify_before_click() -> None:
+            try:
+                current = load_config(guarded_config_path)
+            except OSError as exc:
+                raise ValueError("点击前无法重新读取已核验配置") from exc
+            verify_guarded_build(current, guarded_build_sha256, guarded_config_sha256)
+
+        def inspect_window() -> WindowInfo | None:
+            window = probe.view()
+            if window is not None:
+                _, clipped = clip_rect_to_virtual_screen(window.client_rect_screen, get_virtual_screen())
+                if not clipped:
+                    return window
+            return None
+
+        print(
+            f"[单局保护] 请在 {guarded_single_run} 秒内切回《MADE IN RUSH》可重新开始的结算页。"
+            f"按 {toggle_name}、{stop_name} 或 Ctrl+C 退出。"
+        )
+        guarded = GuardedSingleRun(
+            guarded_single_run, time.perf_counter(), inspect_window, verify_before_click=verify_before_click,
+        )
+        hk = HotkeyListener(toggle_key=cfg.hotkeys.toggle, stop_key=cfg.hotkeys.stop, initially_active=True)
+        return run_live(
+            cfg, bot_cfg, backend, target, hk, guarded_run=guarded, guarded_probe=probe,
+        )
     if auto_start:
         print(
             f"[自动启动] 请切回《MADE IN RUSH》结算页，等待自动开局，最多 {bot_cfg.max_runs} 局。"
@@ -432,20 +495,43 @@ def run_live(
     manual_limit: int | None = None,
     pin_window: bool = False,
     report: Callable[[str], None] | None = None,
+    guarded_run: GuardedSingleRun | None = None,
+    guarded_probe: GuardedWindowProbe | None = None,
 ) -> int:
     """Wire the shared Windows runtime to an already validated window and controls."""
     active_hwnd_box = [target.hwnd]
+    initial_pause_count = hk.pause_count
+    if (guarded_run is None) != (guarded_probe is None):
+        raise ValueError("单局保护须同时提供运行状态与窗口探测")
 
     def can_send_input() -> bool:
+        if guarded_run is not None and guarded_probe is not None:
+            return (
+                hk.is_active and not hk.stop_event.is_set() and hk.pause_count == initial_pause_count
+                and guarded_probe.dispatch_window_matches(guarded_run.armed_rect)
+                and guarded_run.input_fresh(time.perf_counter())
+            )
         if (auto_start or pin_window) and (not hk.is_active or hk.stop_event.is_set()):
             return False
         return active_hwnd_box[0] != 0 and backend.foreground_hwnd() == active_hwnd_box[0]
+
+    mouse = SendInputMouseBackend()
+    authorize_press = None
+    guarded_focus_ok = None
+    if guarded_run is not None and guarded_probe is not None:
+        mouse = GuardedRestartMouse(mouse, guarded_probe.owns_click_point, guarded_run.abort)
+        authorize_press = partial(
+            guarded_run.authorize_press, clock=time.perf_counter, cursor_at_point=guarded_probe.cursor_at_click_point,
+        )
+        guarded_focus_ok = lambda: guarded_probe.input_desktop_ready(guarded_run.armed_rect)
 
     ctrl = KeyController(
         backend=SendInputKeyBackend(),
         is_foreground=can_send_input,
         humanizer=Humanizer(cfg.humanizer),
-        mouse_backend=SendInputMouseBackend(),
+        mouse_backend=mouse,
+        authorize_press=authorize_press,
+        confirm_cursor=guarded_probe.cursor_position_matches if guarded_probe is not None else None,
     )
     detector = VisionDetector(cfg.vision)
     tracker = PerceptionTracker(bot_cfg, cfg.vision)
@@ -466,6 +552,8 @@ def run_live(
             bot_cfg=bot_cfg,
             debug_window=debug_window,
             auto_start_target=target if auto_start else None,
+            guarded_run=guarded_run,
+            guarded_focus_ok=guarded_focus_ok,
             session_target=target if pin_window else None,
             manual_limit=manual_limit,
             report=report,
@@ -1095,6 +1183,9 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--auto-start", action="store_true", help="识别前台结算页后直接开局，默认一局，无需按 F8")
     run_p.add_argument("--auto-restart", action="store_true", help="结算页自动点击“重新开始”连跑多局")
     run_p.add_argument("--max-runs", type=int, default=None, help="--auto-start 仅接受 1 或 2，--auto-restart 接受 0（不限）或正整数")
+    run_p.add_argument("--guarded-single-run", type=int, metavar="秒", help="启用严格单局保护，等待就绪 15～300 秒")
+    run_p.add_argument("--guarded-build-sha256", metavar="SHA256", help="已核验入口、源码与布局库的内容摘要")
+    run_p.add_argument("--guarded-config-sha256", metavar="SHA256", help="已核验的生效配置摘要")
 
     rep_p = sub.add_parser("run-report", help="离线汇总完整局、可信成绩与结算复核")
     report_window = rep_p.add_mutually_exclusive_group()
@@ -1274,6 +1365,10 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
             args.auto_restart,
             args.max_runs,
             auto_start=args.auto_start,
+            guarded_single_run=args.guarded_single_run,
+            guarded_build_sha256=args.guarded_build_sha256,
+            guarded_config_sha256=args.guarded_config_sha256,
+            guarded_config_path=args.config,
         )
     if args.command == "run-report":
         return cmd_run_report(

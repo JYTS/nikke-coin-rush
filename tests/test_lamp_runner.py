@@ -294,12 +294,13 @@ class _Plan:
 
 def _run_planning(
     monkeypatch, root, mode, *, save=True, evidence=True, lose_focus=False, fail_planning=False,
-    library_status="loaded", planner_error=False,
+    library_status="loaded", planner_error=False, strategy="route", countdown=False,
 ):
     cfg = AppConfig()
     cfg.recording.dir = str(root)
     cfg.bot = replace(
-        cfg.bot, lamp_planning=mode, save_run_logs=save, save_death_clip=False, save_lamp_evidence=evidence,
+        cfg.bot, lamp_planning=mode, lamp_strategy=strategy,
+        save_run_logs=save, save_death_clip=False, save_lamp_evidence=evidence,
     )
     frame = -1
     clock = 1.0
@@ -307,8 +308,11 @@ def _run_planning(
     stopped = False
     playing = _playing(650)
     frames = [playing] * 9 + [replace(playing, state=GameState.SETTLEMENT)]
+    if countdown:
+        playing = replace(playing, hp_ratio=1.0)
+        frames[:9] = [replace(playing, state=GameState.COUNTDOWN)] + [playing] * 8
     canvas = np.zeros((720, 1280, 3), dtype=np.uint8)
-    enabled, loaded, observed_libraries, reported = [], [], [], []
+    enabled, loaded, observed_libraries, reported, options = [], [], [], [], []
     feature = lamp_layout.LampFeature(80, 310, frozenset(), frozenset())
     library = (lamp_layout.LampSample("synthetic", feature, "multi", 300, 416),)
 
@@ -325,10 +329,11 @@ def _run_planning(
         def reset(self):
             self.last_lamp_plan = None
 
-        def enable_lamp_planning(self, vision, library, *, active=False):
+        def enable_lamp_planning(self, vision, library, *, active=False, **kwargs):
             self.active = active
             self.enabled = True
             enabled.append((vision, library, active))
+            options.append(kwargs)
 
         def step(self, tracked):
             nonlocal foreground
@@ -409,7 +414,7 @@ def _run_planning(
     assert ctl.pressed_keys == set()
     return SimpleNamespace(
         events=[(index, up, fg) for index, _, up, fg in backend.events],
-        loaded=loaded, planner=enabled, observers=observed_libraries, reported=reported,
+        loaded=loaded, planner=enabled, observers=observed_libraries, reported=reported, options=options,
     )
 
 
@@ -454,6 +459,36 @@ def test_shadow_skips_optional_files_and_active_keeps_control_without_lamp_recor
             assert len(records) == 1 and records[0]["lamp_evidence"] is None
         else:
             assert not (tmp_path / mode).exists()
+
+
+def test_runner_loads_rolling_history_once_and_sets_a_cutoff_only_from_countdown(monkeypatch, tmp_path):
+    starts, loads = [], []
+    history = SimpleNamespace(start_run=starts.append, observe=lambda _: None,
+                              note_dispatch=lambda *_args, **_kwargs: None, interrupt=lambda: None)
+
+    def load(vision):
+        loads.append(vision)
+        return history
+
+    monkeypatch.setattr(runner_module, "load_rolling_history", load)
+    off = _run_planning(monkeypatch, tmp_path / "off", "off", strategy="rolling", countdown=True)
+    assert not loads and not off.planner
+    shadow = _run_planning(monkeypatch, tmp_path / "shadow", "shadow", strategy="rolling", countdown=True)
+    assert len(loads) == 1
+    assert shadow.options == [{"strategy": "rolling", "action_lookup": history}]
+    assert shadow.events == off.events
+    assert any(value is not None for value in starts)
+    starts.clear()
+    _run_planning(monkeypatch, tmp_path / "late", "shadow", strategy="rolling")
+    assert starts and set(starts) == {None}
+
+    def broken(_vision):
+        raise ValueError("synthetic invalid history")
+
+    monkeypatch.setattr(runner_module, "load_rolling_history", broken)
+    fallback = _run_planning(monkeypatch, tmp_path / "fallback", "active", strategy="rolling")
+    assert fallback.options == [{"strategy": "rolling", "action_lookup": None}]
+    assert (2, True, True) in fallback.events
 
 
 def test_losing_focus_after_planning_releases_unconditionally_without_counting_it(monkeypatch, tmp_path):

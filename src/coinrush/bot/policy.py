@@ -79,6 +79,7 @@ class BotPolicy:
         self._lamp_horizon: LampHorizonTracker | None = None
         self._lamp_planner: LampPlanner | None = None
         self._lamp_planning_active = False
+        self._experimental_rolling_shore_release = False
         self._lamp_horizon_failed = False
         self._last_lamp_plan: LampPlan | None = None
         self._cliff_forecaster: CliffForecaster | None = None
@@ -102,11 +103,13 @@ class BotPolicy:
         active: bool = False,
         strategy: str = "route",
         action_lookup: CliffActionLookup | None = None,
+        experimental_rolling_shore_release: bool = False,
     ) -> None:
         """Evaluate lamp routes with an optional rolling action forecast.
 
         The rolling strategy accepts a causal lookup to rank verified
-        windows and may release early to a confirmed shore in active mode.
+        windows. Active mode can rescue a short landing with a close visible
+        relay. Early shore release is available as an explicit offline experiment.
         """
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
@@ -130,6 +133,7 @@ class BotPolicy:
         self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                                if forecaster is not None else None)
         self._lamp_planning_active = active
+        self._experimental_rolling_shore_release = experimental_rolling_shore_release
         self._lamp_horizon_failed = False
         self._last_lamp_plan = None
         self._last_cliff_plan = None
@@ -191,6 +195,7 @@ class BotPolicy:
         self._close_cliff_shot_dist: float | None = None
         self._grapple_release_t = -math.inf
         self._last_land_t = -math.inf
+        self._hook_wait_flight_t = -math.inf
         self._last_pickup_obstacle_t = -math.inf
         self._flat_pickup_wait: _FlatPickupWait | None = None
         self._prev_ts_t: float | None = None
@@ -950,15 +955,17 @@ class BotPolicy:
                     plan = replace(plan, applied=True)
                 self._last_lamp_plan = plan
             rolling = self._last_cliff_action_plan
-            rolling_release = (
-                not baseline_release and self._lamp_planning_active and rolling is not None
+            rolling_shore = (
+                not baseline_release and rolling is not None
                 and rolling.actions[0].kind == "release" and rolling.actions[0].earliest_s == 0.0
                 and rolling.actions[-1].kind == "land"
             )
-            if rolling_release:
-                self._last_cliff_action_plan = replace(rolling, applied=True)
+            rolling_release = rolling_shore and self._lamp_planning_active and self._experimental_rolling_shore_release
+            if rolling_shore:
+                self._last_cliff_action_plan = replace(rolling, applied=rolling_release)
                 self._last_cliff_plan = CliffPlan(
-                    "release", "shore", "rolling_shore_release", applied=True, target_px=rolling.actions[-1].target_px,
+                    "release", "shore", "rolling_shore_release", applied=rolling_release,
+                    target_px=rolling.actions[-1].target_px,
                 )
             if baseline_release or rolling_release or (self._last_lamp_plan is not None and self._last_lamp_plan.applied):
                 self._grapple_release_t = ts.t
@@ -1071,6 +1078,15 @@ class BotPolicy:
         except Exception:
             self._reset_cliff_route(report_error=True)
             route_frame = landing_plan = landing_target = None
+        terminal_relay = None
+        if (
+            self._cliff_actions is not None and landing_frame is not None
+            and landing_plan is not None and landing_target is None
+        ):
+            try:
+                terminal_relay = self._cliff_actions.terminal_relay(landing_frame, landing_plan, hook_ready_s)
+            except Exception:
+                self._cliff_actions = None
         if (
             not swing_jump_ready
             and (self._state == "AIRBORNE" or not ts.grounded)
@@ -1091,7 +1107,7 @@ class BotPolicy:
             height_ok = ts.eff_feet_y is None or (
                 eff_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
-            if height_ok or (self._lamp_planning_active and landing_target is not None):
+            if height_ok or (self._lamp_planning_active and (landing_target is not None or terminal_relay is not None)):
                 emergency_catch = eff_vy > 600.0 or not p.has_ground_under_player
                 eff_lo_jitter = min(0.0, dj) if emergency_catch else dj
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
@@ -1364,9 +1380,47 @@ class BotPolicy:
                         self._reset_cliff_route(report_error=True)
 
                 if (
+                    terminal_relay is not None and landing_plan is not None
+                    and route_target is None and not has_target_ch and not route_wait_suggested
+                ):
+                    action_plan, target, relay_reason = terminal_relay
+                    self._last_cliff_action_plan = action_plan
+                    self._last_cliff_plan = replace(
+                        landing_plan, action="hook", route="relay", reason=relay_reason,
+                        target_px=target.dist_px, window_start_s=0.0, window_end_s=0.0,
+                    )
+                    route_target = target
+
+                history_wait = None
+                flight_t = max(self._last_jump_start_t, self._grapple_release_t)
+                can_defer_hook = flight_t > max(self._last_land_t, self._hook_wait_flight_t)
+                ordinary_hook = self._last_cliff_plan
+                if (
+                    self._cliff_actions is not None and route_frame is not None and aimed_lamp is not None
+                    and self._state == "AIRBORNE" and not over_laser and not laser_handoff
+                    and terminal_relay is None and landing_plan is None
+                    and route_target is None and not route_wait_suggested
+                    and can_defer_hook
+                    and ordinary_hook is not None and ordinary_hook.reason == "hook_window_open"
+                    and (first_cliff_jump_t is None
+                         or not self._cliff_route.first_hook_ascent_conflict(route_frame, first_cliff_jump_t))
+                ):
+                    try:
+                        history_wait = self._cliff_actions.historical_hook_wait(
+                            route_frame, aimed_lamp, ts.t - self._grapple_release_t if following_grapple else None,
+                        )
+                    except Exception:
+                        self._cliff_actions = None
+                    if history_wait is not None:
+                        self._last_cliff_plan = history_wait
+                        route_wait_suggested = True
+
+                if (
                     self._wide_relay is not None and route_frame is not None and height_ok
                     and self._state == "AIRBORNE" and following_grapple and not laser_handoff and not over_laser
-                    and route_target is None and landing_plan is None and not route_wait_suggested
+                    and not (ts.grounded or p.player.on_ground or p.has_ground_under_player or p.obstacles)
+                    and terminal_relay is None and landing_plan is None
+                    and route_target is None and not route_wait_suggested
                     and (
                         self._last_cliff_plan is None
                         or self._last_cliff_plan.route != "shore"
@@ -1378,7 +1432,10 @@ class BotPolicy:
                     and (self._last_cliff_action_plan is None or self._last_cliff_action_plan.actions[-1].kind != "land")
                     and not (aimed_lamp is not None and in_window_emergency and lo_ch <= aimed_lamp.dist_px <= emergency_hi)
                 ):
-                    proposed = self._wide_relay.consider(ts, aimed_lamp, self._grapple_release_t)
+                    proposed = self._wide_relay.consider(
+                        ts, aimed_lamp, self._grapple_release_t,
+                        can_defer=can_defer_hook,
+                    )
                     if proposed is not None:
                         action, lamp, wait_s = proposed
                         self._last_cliff_plan = CliffPlan(
@@ -1413,6 +1470,7 @@ class BotPolicy:
                         or sum(1 for c in p.collectibles if (c.bbox.cx - self._ref_x) >= -20.0) >= 3
                     )
                     if worth and route_wait:
+                        self._hook_wait_flight_t = flight_t
                         if has_target_ch:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
                         if relay_wait is not None:
@@ -1420,6 +1478,8 @@ class BotPolicy:
                     if worth and has_target_ch and not route_wait:
                         if added_hook:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
+                            if terminal_relay is not None and self._last_cliff_action_plan is terminal_relay[0]:
+                                self._last_cliff_action_plan = replace(terminal_relay[0], applied=True)
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t
                         self._swing_waits_for_contact = False

@@ -81,6 +81,7 @@ def test_same_cliff_requires_visible_bank_and_sustained_landing():
     assert route.evidence.lift_at_s == (0.20,)
     assert [p.query.phase for p in route.checkpoints] == ["approach", "first_hook"]
     assert [a.kind for a in route.actions] == ["jump", "jump_release", "hook", "release"]
+    assert route.actions[2].unique_visible_target
 
     (clipped,) = _extract_timeline(frames[:22], _RUN, _CFG, "fell_in_cliff")
     assert clipped.evidence.bank_crossed and clipped.evidence.lift_at_s
@@ -106,6 +107,17 @@ def test_failure_requires_terminal_and_observed_fall_in_the_same_gap():
     ):
         (partial,) = _extract_timeline(modified, _RUN, _CFG, cause)
         assert partial.outcome == "incomplete"
+
+
+def test_recorded_nearest_lamp_is_ambiguous_when_a_second_lamp_can_intercept():
+    frames = _crossing()
+    fired = frames[5]
+    rival = Chandelier(BBox(420, 226, 526, 336), 438, 280, -7)
+    frames[5] = replace(fired, p=replace(fired.p, chandeliers=(rival, *fired.p.chandeliers)))
+    route, = _extract_timeline(frames, _RUN, _CFG, "")
+    hook = next(action for action in route.actions if action.kind == "hook")
+    assert hook.lamp_px == 203
+    assert not hook.unique_visible_target
 
 
 def test_later_perception_does_not_change_earlier_query_features():

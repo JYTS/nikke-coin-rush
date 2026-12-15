@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 
+from coinrush.bot.cliff_actions import CliffAction, CliffActionPlan
 from coinrush.bot.cliff_forecast import CliffForecast
 from coinrush.bot.cliff_route import CliffPlan, _RouteFrame
 from coinrush.bot.config import BotConfig
@@ -58,7 +59,7 @@ def test_followup_rechecks_the_same_visible_lamp_after_one_frame(change):
     distance = None if change == "missing" else (342 if change == "different" else 326)
     current = _frame(frame.t + dt, 330 + 1030 * dt + 1700 * dt**2, 1030 + 3400 * dt, distance)
     relay.observe(current, holding=False)
-    proposal = relay.consider(current, None, 0.55)
+    proposal = relay.consider(current, None, 0.55, can_defer=False)
     if change == "none":
         assert proposal == ("hook", current.valid_chandeliers[0], 0.0)
     else:
@@ -239,3 +240,80 @@ def test_221740_successful_second_hook_stays_on_frame_70(strategy):
             assert policy.last_cliff_plan.reason == "keep_ordinary_hook"
         else:
             assert action == ActionDecision(True, "GRAPPLING", "grapple_hold")
+
+
+@pytest.mark.parametrize("first_wait", ["history", "wide"])
+def test_rolling_does_not_stack_history_and_wide_waits_on_one_flight(monkeypatch, first_wait):
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    policy._state = "AIRBORNE"
+    policy._grapple_release_t = 0.55
+    first = _frame(0.8, 400, 360.0, 240)
+    next_frame = _frame(0.825, 410, 445.0, 221)
+
+    def observe(ts, *args):
+        forecast = CliffForecast(speed_px_s=760, speed_trusted=True, open_cliff=True, visible=ts.valid_chandeliers)
+        return _RouteFrame(ts, forecast, 0.025, ts.eff_feet_y, ts.vy_px_s, ts.valid_chandeliers), None
+
+    def ordinary_plan(frame, ordinary, ready_s):
+        assert ordinary is frame.lamps[0]
+        if (frame.ts is first) == (first_wait == "history"):
+            return CliffPlan("hook", "relay", "hook_window_open"), None
+        return CliffPlan("baseline", "unknown", "no_verified_hook_window"), None
+
+    history_calls, wide_calls = [], []
+
+    def history_wait(frame, lamp, release_age):
+        history_calls.append(frame.ts.t)
+        return CliffPlan("wait", "relay", "historical_hook_wait")
+
+    def wide_wait(ts, ordinary, released, *, can_defer):
+        wide_calls.append((ts.t, can_defer))
+        if can_defer:
+            return "wait", ordinary, 0.025
+        return None
+
+    monkeypatch.setattr(policy, "_observe_cliff_route", observe)
+    monkeypatch.setattr(policy._cliff_route, "air_plan", ordinary_plan)
+    monkeypatch.setattr(policy._cliff_actions, "historical_hook_wait", history_wait)
+    monkeypatch.setattr(policy._wide_relay, "consider", wide_wait)
+
+    assert policy.step(first) == ActionDecision(False, "AIRBORNE", "hold_none")
+    reason = "historical_hook_wait" if first_wait == "history" else "wide_relay_wait"
+    assert policy.last_cliff_plan.reason == reason and policy.last_cliff_plan.applied
+    assert policy.step(next_frame) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    if first_wait == "history":
+        assert history_calls == [first.t]
+        assert wide_calls == [(next_frame.t, False)]
+    else:
+        assert history_calls == []
+        assert wide_calls == [(first.t, True)]
+
+
+def test_rolling_terminal_rescue_precedes_wide_relay(monkeypatch):
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    policy._state = "AIRBORNE"
+    policy._grapple_release_t = 0.55
+    ts = _frame(0.8, 390, 400.0, 170)
+    lamp = ts.valid_chandeliers[0]
+    forecast = CliffForecast(speed_px_s=760.0, speed_trusted=True, bank_px=390, visible=(lamp,))
+    frame = _RouteFrame(ts, forecast, 0.025, 390.0, 400.0, (lamp,))
+    terminal = CliffPlan("baseline", "shore", "shore_margin_below_safe")
+    rescue = CliffActionPlan((CliffAction("hook", 0.0, 0.0, lamp.dist_px),))
+
+    monkeypatch.setattr(policy, "_observe_cliff_route", lambda *args: (frame, frame))
+    monkeypatch.setattr(policy._cliff_route, "air_plan", lambda *args: (None, None))
+    monkeypatch.setattr(policy._cliff_route, "landing_plan", lambda *args: (terminal, None))
+    monkeypatch.setattr(
+        policy._cliff_actions, "terminal_relay", lambda *args: (rescue, lamp, "rolling_terminal_relay"),
+    )
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: False)
+
+    def unexpected_wide_relay(*args, **kwargs):
+        pytest.fail("wide relay reconsidered an existing terminal rescue")
+
+    monkeypatch.setattr(policy._wide_relay, "consider", unexpected_wide_relay)
+    assert policy.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert policy.last_cliff_plan.reason == "rolling_terminal_relay" and policy.last_cliff_plan.applied
+    assert policy.last_cliff_action_plan == replace(rescue, applied=True)
