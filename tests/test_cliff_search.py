@@ -1,5 +1,6 @@
-from dataclasses import replace
 import json
+import random
+from dataclasses import replace
 
 import pytest
 
@@ -120,9 +121,28 @@ def test_edges_and_substep_results_move_with_timing():
         assert early.space_edges[edge_index].down
         assert early.space_edges[edge_index].visible_lamp_distances_px
         assert not early.space_edges[edge_index - 1].down
-    assert baseline.landed and late.bank_shortfall_px > 0
-    assert late.outcome == "fell_in_cliff_after_grapple"
-    assert search._difference(baseline, late)["new_cliff_fall"]
+    baseline_1201 = search.simulate(case, 1201)
+    late_1201 = search.simulate(case, 1201, search.Timing("late", "late", "late"))
+    assert baseline_1201.landed and late_1201.bank_shortfall_px > 0
+    assert late_1201.outcome == "fell_in_cliff_after_grapple"
+    assert search._difference(baseline_1201, late_1201)["new_cliff_fall"]
+
+
+@pytest.mark.parametrize("on_far_bank", [False, True])
+def test_firing_and_touching_ground_in_one_substep_resolves_attempt(on_far_bank):
+    case = search.DEFAULT_CASES[0]
+    world = search._SearchWorld(case, random.Random(0))
+    world.world_x = world.bank_x - 1 if on_far_bank else 10
+    world.on_ground = False
+    world.player_y = search._VISION.floor_surface_y - 1
+    world.player_vy = 400
+
+    world.step(0.003, True)
+
+    attempt, = world.hooks
+    assert world.on_ground and world.done == on_far_bank
+    assert attempt.resolution == "landed_before_catch"
+    assert attempt.resolved.t_s > attempt.pressed.t_s
 
 
 def test_search_distinguishes_missed_shore_from_damage_and_reports_bounded_upper_limit():

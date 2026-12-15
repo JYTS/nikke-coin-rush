@@ -317,7 +317,6 @@ class _SearchWorld(SimWorld):
         before = self.tick() if rising_edge or self.grapple_phase == "ATTACHED" and not desired_space_down else None
         jumps, grapples, whiffs = self.jumps, self.grapples, self.grapple_whiffs
         was_attached = self.attached_ch
-        was_extending = self.grapple_phase == "EXTENDING"
         super()._step_sub(sub_dt, desired_space_down, rising_edge)
         if rising_edge:
             assert before is not None
@@ -331,7 +330,7 @@ class _SearchWorld(SimWorld):
                 hook.resolution, hook.lamp_id, hook.resolved = "caught", self.attached_ch.cid, self.tick()
             elif self.grapple_whiffs != whiffs:
                 hook.resolution, hook.resolved = "whiff", self.tick()
-            elif was_extending and self.grapple_phase != "EXTENDING":
+            elif self.grapple_phase != "EXTENDING":
                 hook.resolution = "input_cancelled" if not desired_space_down else "landed_before_catch"
                 hook.resolved = self.tick()
         if was_attached is not None and self.attached_ch is None:
@@ -368,9 +367,9 @@ def simulate(
     frames: list[Frame] | None = None, library: tuple[LampSample, ...] | None = None,
 ) -> Episode:
     """Drive the sim from tracked frames; ground truth is used only by the world and trace."""
-    noise_seeds = random.Random(seed + 1_000_000)
-    policy_seeds = random.Random(seed + 2_000_000)
-    timing_rng = random.Random(seed + 3_000_000)
+    noise_seeds = random.Random(f"cliff-search:observation:{seed}")
+    policy_seeds = random.Random(f"cliff-search:policy:{seed}")
+    timing_rng = random.Random(f"cliff-search:timing:{seed}")
     frame_rng, policy_rng = random.Random(0), random.Random(0)
     world = _SearchWorld(case, frame_rng)
     cfg = replace(BotConfig(), **timing.overrides)
