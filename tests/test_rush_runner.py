@@ -1,4 +1,5 @@
 from dataclasses import dataclass, replace
+from functools import partial
 import random
 from types import SimpleNamespace
 
@@ -134,7 +135,9 @@ def _run(monkeypatch, root, mode, *, save=True, lamp_mode="off", fault=None, tra
 
     def make_policy(*_args, **_kwargs):
         if tracks:
-            return BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=rng)
+            policy = BotPolicy(cfg.bot, ref_player_x=cfg.vision.ref_player_x, rng=rng)
+            policy.enable_lamp_planning = partial(policy.enable_lamp_planning, strategy="release")
+            return policy
         return Policy()
 
     monkeypatch.setattr(lamp_layout, "load_library", lambda _: None)
