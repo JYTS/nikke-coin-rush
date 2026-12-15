@@ -8,7 +8,7 @@ $env:PYTHONPATH = "src"
 .venv\Scripts\python -m coinrush rush-routes --seed 42 --seed 73 --json
 ```
 
-每个种子都会覆盖全部场景。省略 `--seed` 时使用 42、43、44、45。多个 `--seed` 保留首次出现的顺序，重复值只跑一次。
+每个种子都会覆盖四个标准场景。省略 `--seed` 时使用 42、43、44、45。多个 `--seed` 保留首次出现的顺序，重复值只跑一次。
 
 ## 场景和配对条件
 
@@ -45,4 +45,29 @@ $env:PYTHONPATH = "src"
 | 48 FPS | 908 px | 常规、可见 | 依高度上抛 | +187 |
 | 60 FPS | 1,010 px | 高位密块、部分漏检 | 固定上抛 | +120 |
 
-基于确认相位推迟普通币带起跳的候选，按单点预测延后一帧时，标准场景合计少收 44 枚金币。即时和一帧延迟都要预测有增益的候选没有改变操作。在字母币带统一推迟已有跳跃少收 207 枚。缩窄低位币带判定和扩大落地前出爪复核也未取得稳定增量。本次复核保留现有 RUSH 决策。
+在仓库根目录运行以下 PowerShell 命令。CLI 使用指定种子跑四个标准场景，Python 调用显式传入表中的留出场景。
+
+```powershell
+$env:PYTHONPATH = "src"
+.venv\Scripts\python -B -m coinrush rush-routes --seed 42 --seed 43 --seed 44 --seed 45 --seed 46 --seed 47 --seed 48 --seed 49
+
+@'
+from coinrush.sim.rush_routes import RushCase, evaluate_rush_routes
+
+cases = (
+    RushCase("offset-586-24", 24, 586, False, True, "height"),
+    RushCase("offset-742-36", 36, 742, True, False, "fixed"),
+    RushCase("offset-908-48", 48, 908, False, False, "height"),
+    RushCase("offset-1010-60", 60, 1010, True, True, "fixed"),
+)
+report = evaluate_rush_routes(range(42, 50), cases=cases)
+for group in report["groups"]:
+    gold = {mode: total["gold"] for mode, total in group["totals"].items()}
+    print(group["case"]["name"], gold, f"净变化 {group['delta_gold']:+d}",
+          f"退化种子 {group['regressed_seeds']}")
+print("观察模式一致", report["shadow_pass"])
+raise SystemExit(0 if report["shadow_pass"] else 1)
+'@ | .venv\Scripts\python -B -X utf8 -
+```
+
+临时候选与现有主动路线在四个标准场景和种子 42–49 上逐组配对，每项对照共 32 组。基于确认相位、按单点预测推迟一帧的候选合计少收 44 枚金币。在字母币带统一推迟已有跳跃的候选合计少收 207 枚。即时和一帧延迟均需预测有增益的候选没有改变操作。缩窄低位币带判定和扩大落地前出爪复核也未取得稳定增量。本次复核保留现有 RUSH 决策。
