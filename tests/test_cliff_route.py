@@ -42,8 +42,9 @@ class _Forecast:
 @pytest.fixture
 def forecast(monkeypatch):
     class Forecaster:
-        def __init__(self, ref_x):
+        def __init__(self, ref_x, *, playfield_x1):
             self.ref_x = ref_x
+            self.playfield_x1 = playfield_x1
 
         def reset(self):
             pass
@@ -284,18 +285,89 @@ def test_visible_hook_respects_cooldown(forecast):
     assert plan.window_start_s >= 0.025 - 1e-9
 
 
-def test_forecast_failure_recovers_original_decisions_and_reset_clears_plan(forecast):
+def test_uses_the_configured_left_edge_for_the_forecaster(forecast):
+    vision = replace(_VISION, playfield_x1=410, ref_player_x=485)
+    policy = BotPolicy(ref_player_x=vision.ref_player_x)
+    policy.enable_lamp_planning(vision)
+    assert policy._cliff_forecaster.ref_x == vision.ref_player_x
+    assert policy._cliff_forecaster.playfield_x1 == vision.playfield_x1
+
+
+def _raise_planner_error(*_args):
+    raise RuntimeError("synthetic cliff planner failure")
+
+
+def test_forecast_failure_reports_fallback_and_the_next_frame_observes_again(forecast):
     active, base = _policy(active=True), _policy()
     assert base.step(_air(0)) == active.step(_air(0))
 
-    def broken(_):
-        raise RuntimeError("synthetic forecast failure")
-
-    forecast(broken)
+    forecast(_raise_planner_error)
     assert active.step(_air(1)) == base.step(_air(1))
+    assert active.last_cliff_plan == CliffPlan("baseline", "unknown", "planner_error")
+    assert active.last_lamp_plan is None
+
+    received = []
+
+    def recovered(ts):
+        received.append(ts.t)
+
+    forecast(recovered)
+    assert active.step(_air(2)) == base.step(_air(2))
+    assert received == [_air(2).t]
     assert active.last_cliff_plan is None
-    active.reset()
-    assert active.last_cliff_plan is None and active.last_lamp_plan is None
+
+
+@pytest.mark.parametrize("method", ["observe", "ground_plan", "air_plan", "air_cooldown"])
+def test_action_planner_errors_keep_the_original_action_and_reason(forecast, monkeypatch, method):
+    if method == "ground_plan":
+        forecast(_entry_prediction)
+        base, active = _policy(ground=True), _policy(active=True, ground=True)
+        prefix = [_ground(0, 364.25, visible=False)]
+        frame = _ground(1, 340.0)
+        expected = "jump_for_chandelier"
+    else:
+        base, active = _policy(), _policy(active=True)
+        prefix = [_air(tick, distance=100.0, feet=296.0) for tick in (0, 1)]
+        frame = _air(2, distance=100.0, feet=296.0)
+        expected = "grapple_chandelier"
+        if method == "air_cooldown":
+            base._grapple_release_t = active._grapple_release_t = 0.0
+            method = "air_plan"
+            expected = "hold_none"
+    for tracked in prefix:
+        assert base.step(tracked) == active.step(tracked)
+    monkeypatch.setattr(active._cliff_route, method, _raise_planner_error)
+    decision = active.step(frame)
+    assert decision == base.step(frame) and decision.reason == expected
+    assert active.last_cliff_plan == CliffPlan("baseline", "unknown", "planner_error")
+
+
+@pytest.mark.parametrize("component", ["_cliff_route", "_cliff_forecaster"])
+def test_failed_error_recovery_disables_both_optional_components(forecast, monkeypatch, component):
+    active, base = _policy(active=True), _policy()
+    assert active.step(_air(0)) == base.step(_air(0))
+    monkeypatch.setattr(getattr(active, component), "reset", _raise_planner_error)
+    forecast(_raise_planner_error)
+    assert active.step(_air(1)) == base.step(_air(1))
+    assert active.last_cliff_plan == CliffPlan("baseline", "unknown", "planner_error")
+    assert active._cliff_route is None and active._cliff_forecaster is None
+    assert active.step(_air(2)) == base.step(_air(2))
+    assert active.last_cliff_plan is None
+
+
+def test_failed_safety_reset_still_leaves_space_up(forecast, monkeypatch):
+    active = _policy(active=True)
+    active.step(_air(0))
+    assert active.step(_air(1)).desired_space_down
+    monkeypatch.setattr(active._cliff_route, "reset", _raise_planner_error)
+
+    frame = _air(2)
+    paused = replace(frame, perception=replace(frame.perception, state=GameState.PAUSED))
+    assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+    assert active.last_cliff_plan == CliffPlan("baseline", "unknown", "planner_error")
+    assert active._cliff_route is None and active._cliff_forecaster is None
+    assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+    assert active.last_cliff_plan is None
 
 
 def test_confirmed_entry_bridges_two_missing_forecasts_on_the_same_ground(forecast):
@@ -309,6 +381,25 @@ def test_confirmed_entry_bridges_two_missing_forecasts_on_the_same_ground(foreca
         plan = active.last_cliff_plan
         assert plan.applied and plan.action == "wait" and plan.route == "skip"
     assert active.last_cliff_plan.observed_lamps == 0
+
+
+@pytest.mark.parametrize("dt,edge,top", [(0.040, 263.0, 269), (0.034, 283.0, 266)])
+def test_ground_route_keeps_a_wide_first_window_at_slow_frame_rates(forecast, dt, edge, top):
+    vx, first = 760.0, 85.0
+    forecast(lambda ts: _Forecast(
+        speed_px_s=vx, edge_px=ts.perception.next_cliff_dist_px, open_cliff=False,
+        first_px=first, support=3, spacing_px=(408.0, 432.0), visible=ts.valid_chandeliers,
+        observed_lamps=len(ts.valid_chandeliers), upcoming_px=(ts.perception.next_cliff_dist_px + first + 420.0,),
+    ))
+    cfg = BotConfig(default_vx_px_s=vx)
+    base, active = (BotPolicy(cfg, rng=random.Random(50)) for _ in range(2))
+    active.enable_lamp_planning(_VISION, active=True)
+    feet = _VISION.floor_surface_y
+    initial = replace(_frame(0, feet, 0.0, edge + vx * dt, (), grounded=True), vx_px_s=vx)
+    current = replace(_frame(1, feet, 0.0, edge, (_lamp(edge + first, top),), grounded=True), t=dt, vx_px_s=vx)
+    assert base.step(initial) == active.step(initial)
+    assert base.step(current) == active.step(current) == ActionDecision(True, "JUMP_TAP", "jump_for_chandelier")
+    assert active.last_cliff_plan is None or not active.last_cliff_plan.applied
 
 
 def test_selected_entry_survives_one_narrow_estimate_without_moving_the_launch(forecast, monkeypatch):

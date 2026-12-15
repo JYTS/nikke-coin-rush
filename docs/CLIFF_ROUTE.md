@@ -18,4 +18,6 @@
 
 只读的 `last_cliff_plan` 在下一帧清空，或被更新为不可变的 `CliffPlan`。常用字段包括 `action`（`jump`、`hook`、`wait`、`baseline`）、`route`、`reason`、当前相对距离 `target_px`、`speed_px_s`、`speed_trusted` 和 `applied`。只有主动模式真正改变当帧按键时 `applied` 才为真。窗口两端是相对于当前时间的秒数。地面计划中的窗口给出一组通过复核的起跳后出钩区间，`launch_delay_s` 给出预计起跳时间。裁边确认等待可能暂时没有窗口。
 
+预测或动作规划异常时，当帧沿用原控制，`last_cliff_plan` 的 `reason` 为 `planner_error`，`applied` 为假。长崖规划会清除当前观测并在下一帧重新评估。若清除观测失败，长崖规划停用至重新启用。
+
 合成帧比较覆盖提前一帧出钩、等待后重新评估、急落远灯、多帧短等、略过首灯后的实际跳崖起跳，以及冷却和中断时的回退。配对模拟统计落地、无伤落地、救回和新增失败。历史录像由主会话复核。

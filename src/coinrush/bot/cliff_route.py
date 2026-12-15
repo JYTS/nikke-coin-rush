@@ -433,7 +433,9 @@ class CliffRoutePlanner:
             return None
         start, end, narrowest = primary
         if entry is None:
-            first_window = self._ground_window(replace(frame, lamps=(entry_lamp,)), 0.0, ready_s)
+            first_window = self._ground_window(
+                replace(frame, lamps=(entry_lamp,)), 0.0, ready_s, sample_s=min(_ENTRY_SAMPLE_S, 0.5 * dt),
+            )
             if first_window is not None:
                 first_width = first_window.end - first_window.start
                 if first_width >= 0.075 and narrowest * 3 < first_width:
