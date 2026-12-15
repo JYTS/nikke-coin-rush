@@ -1,4 +1,5 @@
 import json
+import sys
 from collections import Counter
 from dataclasses import asdict, replace
 
@@ -9,7 +10,9 @@ from coinrush.bot.success_routes import (
     SuccessRouteIndex,
     _Observation,
     _extract_timeline,
+    extract_routes,
     load_index,
+    main,
     walk_forward,
 )
 from coinrush.bot.tracker import TrackedState
@@ -193,3 +196,89 @@ def test_legacy_capture_recovers_motion_from_causal_tracking():
     assert match.candidates[0].reconstructed
     recorded_no_lamp = replace(frames[5], row={**frames[5].row, "next_ch_dist": ""})
     assert recorded_no_lamp.lamp is None
+
+
+def test_candidate_stops_at_landing_even_if_confirmation_records_a_new_jump():
+    route = _landed()
+    after_bank = replace(route.actions[0], at_s=0.96)
+    route = replace(route, actions=(*route.actions, after_bank))
+    query = route.checkpoints[0].query
+    (candidate,) = SuccessRouteIndex((route,)).query(query, before_group="20261215-221741").candidates
+    assert [a.kind for a in candidate.actions] == ["jump", "jump_release", "hook", "release"]
+
+
+def test_crossing_a_short_bank_in_the_air_starts_a_separate_encounter():
+    frames = _crossing()[:22]
+    frames.extend(
+        _frame(i, CliffSegment(372, edge), y, ground=edge <= 445, contact=contact)
+        for i, edge, y, contact in (
+            (22, 680, 382, False),
+            (23, 625, 390, False),
+            (24, 572, 416, False),
+            (25, 520, 465, False),
+            (26, 472, 504, False),
+            (27, 438, 550, True),
+            (28, 413, 558, True),
+            (29, 391, 560, True),
+            (30, 376, 562, True),
+            (31, 370, 562, True),
+        )
+    )
+    first, *remaining = _extract_timeline(frames, _RUN, _CFG, "")
+    assert first.evidence.bank_crossed and first.outcome == "incomplete"
+    assert first.evidence.end == "bank_contact_lost"
+    assert len(remaining) == 1 and remaining[0].outcome == "landed"
+    assert remaining[0].evidence.landed_at_s == pytest.approx(0.16)
+
+
+def test_approach_candidate_rejects_jump_release_with_unknown_press():
+    (route,) = _extract_timeline(_crossing()[1:], _RUN, _CFG, "")
+    assert route.outcome == "landed" and route.actions[0].kind == "jump_release"
+    point = route.checkpoints[0]
+    assert point.query.phase == "approach"
+    result = SuccessRouteIndex((route,)).query(point.query, before_group="20261215-221741")
+    assert result.status == "fallback" and not result.candidates
+
+
+@pytest.mark.parametrize("corruption", ["reversed", "event_name", "nan", "negative_time", "missing_feet"])
+def test_library_rejects_invalid_action_values(tmp_path, corruption):
+    row = asdict(_landed())
+    actions = list(row["actions"])
+    if corruption == "reversed":
+        actions.reverse()
+    elif corruption == "event_name":
+        actions[0]["kind"] = "keyboard_press"
+    elif corruption == "nan":
+        actions[0]["vy_px_s"] = float("nan")
+    elif corruption == "negative_time":
+        actions[0]["at_s"] = -0.1
+    else:
+        actions[0]["feet_y"] = None
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps({"schema_version": 1, "routes": [{**row, "actions": actions}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid recorded route actions"):
+        load_index(path)
+
+
+def test_broken_run_meta_is_counted_and_other_runs_continue(tmp_path):
+    first = tmp_path / "run-20261215-221739"
+    second = tmp_path / _RUN
+    first.mkdir()
+    second.mkdir()
+    (first / "meta.json").write_text("{broken", encoding="utf-8")
+    (second / "meta.json").write_text('{"death_cause":"fell_in_cliff"}', encoding="utf-8")
+    _, coverage = extract_routes(tmp_path, [first, second])
+    assert coverage["runs"] == 2 and coverage["invalid_run_metadata"] == 1
+
+
+def test_output_directory_excludes_explicit_external_run(tmp_path, monkeypatch, capsys):
+    run = tmp_path / "external" / _RUN
+    run.mkdir(parents=True)
+    output = run / "routes.json"
+    monkeypatch.setattr(sys, "argv", ["routes", "--recordings-dir", str(tmp_path / "recordings"),
+                                     "--library", str(output), str(run)])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "input run directories" in capsys.readouterr().err
+    assert not output.exists()

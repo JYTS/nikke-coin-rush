@@ -35,6 +35,8 @@ _MAX_ACTIONS = 24
 _MAX_NEIGHBORS = 3
 _RUN_GROUP = re.compile(r"run-(\d{8}-\d{6})(?:-\d+)?")
 _FALL_REASONS = {"fell_in_cliff", "fell_in_cliff_after_grapple"}
+_ACTION_PAIRS = {"jump": "jump_release", "hook": "release"}
+_ACTION_KINDS = {*_ACTION_PAIRS, *_ACTION_PAIRS.values()}
 _JUMP_REASONS = {"jump_cliff", "jump_for_chandelier", "jump_edge", "jump_obstacle"}
 _TERMINAL_STATES = {"game_over_pending", "settlement"}
 
@@ -212,21 +214,43 @@ def _distance(query: RouteQuery, other: RouteQuery) -> float | None:
             + 0.25 * ((query.bank_px is None) != (other.bank_px is None))) / (len(terms) + 1)
 
 
+def _finite_value(value: object, low: float, high: float) -> bool:
+    return type(value) in (int, float) and (number := _number(value)) is not None and low <= number <= high
+
+
+def _valid_actions(actions: tuple[RouteAction, ...]) -> bool:
+    return len(actions) <= _MAX_ACTIONS and all(
+        a.kind in _ACTION_KINDS and _finite_value(a.at_s, 0, _MAX_SCENE_S)
+        and (i == 0 or actions[i - 1].at_s < a.at_s)
+        and _finite_value(a.feet_y, 0, 720) and _finite_value(a.vy_px_s, -5000, 5000)
+        and (a.lamp_px is None or _finite_value(a.lamp_px, 0, 1000))
+        for i, a in enumerate(actions)
+    )
+
+
 def _eligible_checkpoints(route: ObservedRoute) -> tuple[RouteCheckpoint, ...]:
     evidence = route.evidence
+    landing = evidence.landed_at_s
+    if not _valid_actions(route.actions):
+        return ()
     if route.outcome == "fell":
         return route.checkpoints
-    if route.outcome != "landed" or not evidence.bank_crossed or evidence.landed_at_s is None:
+    if route.outcome != "landed" or not evidence.bank_crossed or landing is None:
         return ()
     verified = set(evidence.lift_at_s)
     points = []
     for point in route.checkpoints:
-        if point.at_s >= evidence.landed_at_s:
+        if point.at_s >= landing:
             continue
-        suffix = [a for a in route.actions if a.at_s >= point.at_s and a.kind in ("hook", "release")]
+        suffix = [a for a in route.actions if point.at_s <= a.at_s < landing]
+        if point.query.phase != "approach" and (
+            not suffix or suffix[0].kind != "hook" or suffix[0].at_s != point.at_s
+        ):
+            continue
         if len(suffix) % 2 == 0 and all(
-            hook.kind == "hook" and hook.at_s in verified and release.kind == "release"
-            for hook, release in zip(suffix[::2], suffix[1::2], strict=True)
+            _ACTION_PAIRS.get(press.kind) == release.kind
+            and (press.kind != "hook" or press.at_s in verified)
+            for press, release in zip(suffix[::2], suffix[1::2], strict=True)
         ):
             points.append(point)
     return tuple(points)
@@ -282,9 +306,9 @@ class SuccessRouteIndex:
             candidates.append(RouteCandidate(
                 route.run_id, route.route_id, round(distance, 3), tuple(
                     RouteAction(a.kind, round(a.at_s - point.at_s, 4), a.feet_y, a.vy_px_s, a.lamp_px)
-                    for a in route.actions if a.at_s >= point.at_s
+                    for a in route.actions if point.at_s <= a.at_s < landing
                 ), round(landing - point.at_s, 4),
-                point.query.phase == "relay" or sum(a.kind == "hook" for a in route.actions) >= 2,
+                point.query.phase == "relay" or sum(a.kind == "hook" and a.at_s < landing for a in route.actions) >= 2,
                 route.evidence.reconstructed,
             ))
         if failures:
@@ -335,6 +359,59 @@ class _Observation:
         return self.p.has_ground_under_player and self.row.get("has_ground") == "1"
 
 
+class _Shore:
+    """Consecutive terrain and contact observations shared by both offline readers."""
+
+    def __init__(self) -> None:
+        self.bank: deque[tuple[float, int]] = deque(maxlen=5)
+        self.bank_seen = False
+        self.bank_crossed = False
+        self.lost_bank = False
+        self.on_gap = False
+        self.landed: float | None = None
+        self.contact_frames = 0
+
+    def observe(
+        self, t: float, p: FramePerception, y: float | None, floor: bool, grounded: bool, cfg: VisionConfig,
+    ) -> None:
+        if self.lost_bank or (self.bank_crossed and not floor):
+            self.lost_bank = True
+            self.landed = None
+            self.contact_frames = 0
+            return
+        ref = cfg.ref_player_x
+        crossing_gap = next((g for g in p.cliffs if g.x1 < ref - 12 and g.x2 - g.x1 >= 30), None)
+        if not floor and any(g.x1 < ref < g.x2 for g in p.cliffs):
+            self.on_gap = True
+        if self.on_gap and crossing_gap is not None and crossing_gap.x2 < cfg.playfield_x2 - 8:
+            edge = crossing_gap.x2
+            if self.bank:
+                previous_t, x = self.bank[-1]
+                dt = t - previous_t
+                if dt > _MAX_FRAME_GAP_S or not -3 <= x - edge <= 1550 * dt + 16:
+                    self.bank.clear()
+            self.bank.append((t, edge))
+            if len(self.bank) >= 3 and self.bank[0][1] - edge >= 20:
+                self.bank_seen = True
+                if edge <= ref + 2 and floor and self.bank[0][1] > ref + 5:
+                    self.bank_crossed = True
+        if not self.bank_crossed:
+            return
+        contact = (floor and y is not None and grounded
+                   and cfg.floor_surface_y - 24 <= y <= cfg.floor_surface_y + 12)
+        if contact:
+            self.contact_frames += 1
+            if self.landed is None:
+                self.landed = t
+        if not floor or (y is not None and y < cfg.floor_surface_y - 65):
+            self.landed = None
+            self.contact_frames = 0
+
+    def confirmed(self, t: float) -> bool:
+        return (self.landed is not None and self.contact_frames >= 2
+                and t - self.landed >= _MIN_LAND_FOLLOW_S)
+
+
 class _Scene:
     def __init__(self, start: float) -> None:
         self.start = start
@@ -342,12 +419,7 @@ class _Scene:
         self.obstacles: set[str] = set()
         self.actions: list[RouteAction] = []
         self.checkpoints: list[RouteCheckpoint] = []
-        self.bank: deque[tuple[float, int]] = deque(maxlen=5)
-        self.bank_seen = False
-        self.bank_crossed = False
-        self.on_gap = False
-        self.landed: float | None = None
-        self.contact_frames = 0
+        self.shore = _Shore()
         self.hook_motion: deque[float] = deque(maxlen=3)
         self.hook_lowest: float | None = None
         self.active_hook: float | None = None
@@ -355,35 +427,6 @@ class _Scene:
         self.last_release: float | None = None
         self.min_hp: float | None = None
         self.reconstructed = False
-
-    def observe_geometry(self, frame: _Observation, cfg: VisionConfig) -> None:
-        ref = cfg.ref_player_x
-        crossing_gap = next((g for g in frame.p.cliffs if g.x1 < ref - 12 and g.x2 - g.x1 >= 30), None)
-        if not frame.floor and any(g.x1 < ref < g.x2 for g in frame.p.cliffs):
-            self.on_gap = True
-        if self.on_gap and crossing_gap is not None and crossing_gap.x2 < cfg.playfield_x2 - 8:
-            edge = crossing_gap.x2
-            if self.bank:
-                t, x = self.bank[-1]
-                dt = frame.t - t
-                if dt > _MAX_FRAME_GAP_S or not -3 <= x - edge <= 1550 * dt + 16:
-                    self.bank.clear()
-            self.bank.append((frame.t, edge))
-            if len(self.bank) >= 3 and self.bank[0][1] - edge >= 20:
-                self.bank_seen = True
-                if edge <= ref + 2 and frame.floor and self.bank[0][1] > ref + 5:
-                    self.bank_crossed = True
-        if not self.bank_crossed:
-            return
-        contact = (frame.floor and frame.y is not None and frame.row.get("grounded") == "1"
-                   and cfg.floor_surface_y - 24 <= frame.y <= cfg.floor_surface_y + 12)
-        if contact:
-            self.contact_frames += 1
-            if self.landed is None:
-                self.landed = frame.t
-        if not frame.floor or (frame.y is not None and frame.y < cfg.floor_surface_y - 65):
-            self.landed = None
-            self.contact_frames = 0
 
     def observe_motion(self, frame: _Observation) -> None:
         if self.active_hook is None:
@@ -411,7 +454,7 @@ class _Scene:
         hp = _number(frame.row.get("hp_ratio"))
         if hp is not None:
             self.min_hp = hp if self.min_hp is None else min(self.min_hp, hp)
-        self.observe_geometry(frame, cfg)
+        self.shore.observe(frame.t, frame.p, frame.y, frame.floor, frame.row.get("grounded") == "1", cfg)
         self.observe_motion(frame)
         t = frame.t - self.start
         speed = _number(frame.row.get("vx"))
@@ -452,8 +495,8 @@ class _Scene:
         return ObservedRoute(
             run_id, f"cliff-{index:03}", outcome, tuple(self.checkpoints), tuple(self.actions),
             RouteEvidence(
-                tuple(sorted(self.clips)), self.bank_seen, self.bank_crossed,
-                round(self.landed - self.start, 4) if self.landed is not None else None,
+                tuple(sorted(self.clips)), self.shore.bank_seen, self.shore.bank_crossed,
+                round(self.shore.landed - self.start, 4) if self.shore.landed is not None else None,
                 round(t - self.start, 4), tuple(self.lift_at_s), self.min_hp, tuple(sorted(self.obstacles)), end,
                 self.reconstructed,
             ),
@@ -473,8 +516,8 @@ def _extract_timeline(
         missing = prev is not None and not 0 < frame.t - prev.t <= _MAX_FRAME_GAP_S
         if scene is not None and (missing or not frame.playing or frame.t - scene.start > _MAX_SCENE_S):
             fell = (
-                not missing and not frame.playing and "tail" in frame.clips and scene.on_gap
-                and not scene.bank_crossed and frame.row.get("game_state") in _TERMINAL_STATES
+                not missing and not frame.playing and "tail" in frame.clips and scene.shore.on_gap
+                and not scene.shore.bank_crossed and frame.row.get("game_state") in _TERMINAL_STATES
                 and terminal_cause in _FALL_REASONS
                 and recent_fall and prev is not None and prev.t - recent_fall[-1].t <= 0.09
                 and any(f.y is not None and f.y >= cfg.floor_surface_y + 22 and prev.t - f.t <= 0.18
@@ -497,15 +540,14 @@ def _extract_timeline(
                     recent_fall.append(frame)
             else:
                 recent_fall.clear()
-            landed = (scene.landed is not None and scene.contact_frames >= 2
-                      and frame.t - scene.landed >= _MIN_LAND_FOLLOW_S)
-            if landed or len(scene.actions) >= _MAX_ACTIONS:
+            landed = scene.shore.confirmed(frame.t)
+            if landed or scene.shore.lost_bank or len(scene.actions) >= _MAX_ACTIONS:
                 outcome = "landed" if landed else "incomplete"
-                end = "sustained_landing" if landed else "action_limit"
+                end = "sustained_landing" if landed else "bank_contact_lost" if scene.shore.lost_bank else "action_limit"
                 results.append(scene.result(run_id, start_index + len(results), outcome, end, frame.t))
                 scene = None
                 recent_fall.clear()
-            elif not scene.on_gap:
+            elif not scene.shore.on_gap:
                 # Reject approach glimpses that disappear before a crossing starts.
                 if gap is None and frame.floor:
                     scene = None
@@ -571,8 +613,15 @@ def extract_routes(
         counters["runs"] += 1
         counters["runs_linked_to_csv"] += run.name in whole
         meta_path = run / "meta.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.is_file() else {}
-        terminal = meta.get("death_cause", "")
+        terminal = ""
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(meta, dict) or not isinstance(meta.get("death_cause", ""), str):
+                    raise ValueError("invalid run metadata")
+                terminal = meta.get("death_cause", "")
+            except (OSError, ValueError):
+                counters["invalid_run_metadata"] += 1
         if whole.get(run.name, terminal) != terminal:
             terminal = ""
             counters["terminal_summary_disagreement"] += 1
@@ -620,6 +669,18 @@ def walk_forward(routes: tuple[ObservedRoute, ...], holdout_from: str) -> dict:
     }
 
 
+def _valid_library_evidence(outcome: str, evidence: RouteEvidence) -> bool:
+    end = evidence.confirmed_at_s
+    landed = evidence.landed_at_s
+    return (
+        outcome in ("landed", "fell") and _finite_value(end, 0, _MAX_SCENE_S)
+        and (landed is None or _finite_value(landed, 0, end))
+        and (outcome != "landed" or (evidence.bank_crossed is True and landed is not None))
+        and len(evidence.lift_at_s) <= _MAX_ACTIONS
+        and all(_finite_value(t, 0, end) for t in evidence.lift_at_s)
+    )
+
+
 def load_index(path: Path) -> SuccessRouteIndex:
     """Load the bounded JSON library produced by this module."""
     with path.open("rb") as f:
@@ -640,10 +701,18 @@ def load_index(path: Path) -> SuccessRouteIndex:
                 query = dict(point["query"])
                 for key in ("coins", "obstacles"):
                     query[key] = tuple(tuple(cell) for cell in query[key])
-                points.append(RouteCheckpoint(point["at_s"], RouteQuery(**query)))
+                at_s = point["at_s"]
+                feature = RouteQuery(**query)
+                if (not _finite_value(at_s, 0, _MAX_SCENE_S)
+                        or (points and points[-1].at_s >= at_s) or not _valid_query(feature)):
+                    raise ValueError("invalid route checkpoint")
+                points.append(RouteCheckpoint(at_s, feature))
+            actions = tuple(RouteAction(**a) for a in row["actions"])
+            evidence = RouteEvidence(**row["evidence"])
+            if not _valid_actions(actions) or not _valid_library_evidence(row["outcome"], evidence):
+                raise ValueError("invalid recorded route actions or evidence")
             routes.append(ObservedRoute(
-                row["run_id"], row["route_id"], row["outcome"], tuple(points),
-                tuple(RouteAction(**a) for a in row["actions"]), RouteEvidence(**row["evidence"]),
+                row["run_id"], row["route_id"], row["outcome"], tuple(points), actions, evidence,
             ))
         return SuccessRouteIndex(tuple(routes))
     except (AttributeError, KeyError, TypeError) as exc:
@@ -663,11 +732,13 @@ def main() -> None:
             parser.error("timestamps must be YYYYMMDD-HHMMSS")
     if args.runs and args.through:
         parser.error("--through applies only when discovering run directories")
-    if args.library and args.library.resolve().is_relative_to(args.recordings_dir.resolve()):
-        parser.error("the library must be outside the recordings directory")
+    output = args.library.resolve() if args.library else None
+    input_dirs = [args.recordings_dir.resolve(), *(run.resolve() for run in args.runs)]
+    if output is not None and any(output.is_relative_to(directory) for directory in input_dirs):
+        parser.error("the library must be outside the recordings root and input run directories")
     runs = args.runs or discover_run_dirs(args.recordings_dir / "runs", through=args.through)
     routes, coverage = extract_routes(args.recordings_dir, runs)
-    if args.library:
+    if output is not None:
         library = {"schema_version": _SCHEMA_VERSION, "routes": [
             asdict(route) for route in routes if _eligible_checkpoints(route)
             and (args.holdout_from is None or _group(route.run_id) < args.holdout_from)
@@ -678,7 +749,7 @@ def main() -> None:
         if len(encoded.encode("utf-8")) > _MAX_LIBRARY_BYTES:
             parser.error("route library is too large")
         try:
-            with args.library.open("x", encoding="utf-8") as handle:
+            with output.open("x", encoding="utf-8") as handle:
                 handle.write(encoded + "\n")
         except OSError as exc:
             parser.error(str(exc))
