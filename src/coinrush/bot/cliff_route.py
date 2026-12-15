@@ -21,6 +21,7 @@ _MIN_FRAME_S = 0.008
 _MAX_FRAME_S = 0.050
 _EDGE_RESERVE_PX = 45.0
 _MIN_LONG_GAP_PX = 330.0
+_MIN_WIDE_LAMP_SPACING_PX = 375.0
 _RECHECK_FRAMES = 2
 _HIT_INSET_PX = 5.0
 _MAX_CONTACT_S = 0.145
@@ -661,6 +662,18 @@ class CliffRoutePlanner:
         if (baseline is not window.lamp or frame.ts.eff_feet_y >= 450.0
                 or max(frame.vy, frame.ts.vy_px_s) >= 500.0):
             return False
+        # A later ray alone is insufficient to delay an available hook.
+        forecast = frame.forecast
+        if not forecast.open_cliff or forecast.bank_px is not None:
+            return False
+        spacing = forecast.spacing_px
+        wide_observed_spacing = (
+            forecast.evidence_source == "observed"
+            and spacing is not None and spacing[0] > _MIN_WIDE_LAMP_SPACING_PX
+        )
+        if not wide_observed_spacing and self._entry_spacing(forecast) is None:
+            return False
+
         y, _ = self._fall(frame.y + 12.0, frame.vy + 100.0, window.start + _MAX_CONTACT_S)
         return y <= min(460.0, cfg.grapple_safe_catch_y - 55.0)
 
