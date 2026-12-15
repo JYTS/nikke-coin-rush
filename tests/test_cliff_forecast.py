@@ -108,6 +108,21 @@ def test_matching_a_periodic_coin_grid_across_frames_requires_disambiguation():
         assert result.speed_px_s == pytest.approx(980, abs=22)
 
 
+def test_render_steps_do_not_establish_a_second_trusted_pace():
+    offsets = (0, 0, 0, -16, 0, 16, 0, 0, 16, 0, -16, 0)
+    coins = tuple((400 + 38.6 * i, 355 if i % 7 in (0, 2) else 440) for i in range(100))
+    frames = [
+        frame(i / 30, travel=32 * i + offsets[i % len(offsets)], edge=830,
+              lamps=(910, 1370, 1830) if i < 13 or i % 5 == 0 else (), coins=coins, vx=770)
+        for i in range(50)
+    ]
+    forecasts = replay(frames)
+    trusted = [forecast for forecast in forecasts if forecast and forecast.speed_trusted]
+    assert len(trusted) >= 30
+    assert all(forecast.speed_px_s == pytest.approx(960, abs=60) for forecast in trusted)
+    assert all(forecast.speed_px_s == 770 for forecast in forecasts if forecast and not forecast.speed_trusted)
+
+
 def test_historical_spacing_proposes_only_the_second_lamp():
     forecaster, horizon = CliffForecaster(), LampHorizonTracker(VISION)
     for i in range(7):
@@ -215,6 +230,47 @@ def test_adjacent_cliff_starts_a_new_lamp_count_and_drops_old_template():
     assert results[15].spacing_px is None
     assert results[-1].observed_lamps == 1
     assert results[-1].first_px == 80
+
+
+def test_confirmed_bank_survives_a_narrowing_visible_gap_near_landing():
+    outputs = replay(frame(i / 30, travel=980 * i / 30, edge=-300, end=780) for i in range(11))
+    assert outputs[8].bank_px == 74
+    assert outputs[9].bank_px == 41
+    assert outputs[10].bank_px == 8
+
+
+def test_lamp_shape_cannot_validate_its_motion_against_a_conflicting_coin_pattern():
+    coins = tuple((360 + 38.6 * i, 399 if i % 5 in (0, 2) else 442) for i in range(45))
+    forecaster = CliffForecaster()
+    for i in range(6):
+        ts = frame(i / 30, travel=980 * i / 30, edge=-300, lamps=(800 + round((980 - 600) * i / 30),),
+                   coins=coins)
+        forecast = forecaster.update(ts, LampHorizon())
+        if i >= 2:
+            assert forecast.speed_px_s == ts.vx_px_s
+            assert not forecast.speed_trusted
+            assert forecast.visible == ()
+            assert forecast.observed_lamps == 0
+
+
+def test_a_single_unconfirmed_replacement_does_not_shift_the_confirmed_rhythm():
+    coins = tuple((525 + 38.6 * i, 361 if i % 5 == 3 else 440) for i in range(84))
+    frames = [frame(i / 30, travel=980 * i / 30, lamps=(780, 1240) if i <= 16 else (), coins=coins)
+              for i in range(20)]
+    as_observed = replay(frames)[-1]
+    with_false_lamp = replay([*frames[:-1], frame(19 / 30, travel=980 * 19 / 30, lamps=(1260,), coins=coins)])[-1]
+    assert as_observed.upcoming_px
+    assert as_observed.observed_lamps == with_false_lamp.observed_lamps == 2
+    assert with_false_lamp.visible == ()
+    assert with_false_lamp.spacing_px == as_observed.spacing_px
+    assert with_false_lamp.upcoming_px == pytest.approx(as_observed.upcoming_px, abs=2)
+
+
+def test_custom_left_crop_does_not_report_a_clipped_edge_as_a_measurement():
+    ts = frame(0, edge=-300)
+    ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(404, RIGHT),)))
+    result = CliffForecaster(playfield_x1=400).update(ts, LampHorizon())
+    assert result.edge_px is None
 
 
 def test_player_claw_contour_and_one_frame_box_do_not_become_lamps():
