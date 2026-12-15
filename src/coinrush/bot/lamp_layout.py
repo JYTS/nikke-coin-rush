@@ -601,24 +601,29 @@ class LampObserver:
             self._finish("interrupted", "scene_timeout")
             return
         if scene is not None:
+            handoff = self._separate_visible_cliff(scene, ts)
             crossed = self._terrain(scene, ts)
-            if not crossed and scene.kind == "cliff":
-                interrupted_by = self._cliff_interruption(scene, ts, dt)
+            if scene.kind == "cliff":
+                interrupted_by = "separate_cliff" if handoff else None
+                if interrupted_by is None and not crossed:
+                    interrupted_by = self._cliff_interruption(scene, ts, dt)
                 if interrupted_by is not None:
-                    self._finish("interrupted", interrupted_by)
+                    self._finish("crossed" if crossed else "interrupted", None if crossed else interrupted_by)
                     scene = self._scene = self._start(ts)
                     if scene is None:
                         return
                     crossed = self._terrain(scene, ts)
-                elif self._reopen_unfrozen_layout(scene):
+                elif not crossed and self._reopen_unfrozen_layout(scene):
                     crossed = self._terrain(scene, ts)
             if space_pressed and self._release_flight is not None:
                 if len(scene.presses) < _MAX_PRESSES:
                     scene.presses.append({"ms": self._ms(ts.t - scene.start_t), "reason": reason})
                 else:
                     scene.omitted_presses += 1
-            historical_scan = (self._release_flight is not None and
-                               (not scene.entry_visible or (scene.cutoff_t is not None and self.cliff_view is not None)))
+            # A fresh timeline registration can be too close for layout
+            # prediction while still corroborating the old encounter's scan.
+            historical_scan = (self._release_flight is not None
+                               and (not scene.entry_visible or self.cliff_view is not None))
             scanning = scene.scanning_cliff and (self._layout_current(scene) or historical_scan)
             if (scene.kind != "cliff" or scanning
                     or (self._release_flight is not None and not scene.entry_visible)):
@@ -655,17 +660,32 @@ class LampObserver:
     def layout_available(self) -> bool:
         return self._scene is not None and self._layout_current(self._scene)
 
+    def _separate_visible_cliff(self, scene: _Scene, ts: TrackedState) -> bool:
+        view = self.cliff_view
+        if (scene.kind != "cliff" or view is None or self._layout_current(scene)
+                or not view.saw_entry or view.gap.x1 <= self._vision.ref_player_x or scene.bank is None):
+            return False
+        edge = scene.origin - scene.travel
+        if (_matches_cliff_edge(view.gap, edge, self._left)
+                or view.gap.x1 - (edge + scene.bank) < _MIN_BANK_WIDTH):
+            return False
+        # Require a previously verified bank between the two entries, and
+        # never replace a cliff that is still visible and ahead of the player.
+        return not any(
+            gap.x2 - gap.x1 >= 55 and _matches_cliff_edge(gap, edge, self._left)
+            and _cliff_floor_agrees(gap, self._vision.ref_player_x, ts.perception.has_ground_under_player)
+            for gap in ts.perception.cliffs
+        )
+
     def _reopen_unfrozen_layout(self, scene: _Scene) -> bool:
         view = self.cliff_view
         if (scene.kind != "cliff" or scene.cutoff_t is not None or view is None or self._layout_current(scene)
-                or not view.saw_entry or view.gap.x1 < self._vision.ref_player_x + _CLIFF_ENTRY_LEAD):
+                or not view.saw_entry or view.gap.x1 < self._vision.ref_player_x + _CLIFF_ENTRY_LEAD
+                or not _matches_cliff_edge(view.gap, scene.origin - scene.travel, self._left)):
             return False
         # Keep the encounter and its inputs, but measurements from before the
         # loss cannot participate in the new first-lamp decision.
-        if _matches_cliff_edge(view.gap, scene.origin - scene.travel, self._left):
-            scene.earlier_lamps.extend(lamp for lamp in scene.lamps if lamp.confirmed)
-        else:
-            scene.earlier_lamps.clear()
+        scene.earlier_lamps.extend(lamp for lamp in scene.lamps if lamp.confirmed)
         scene.layout_start = view.start
         scene.origin, scene.travel = view.edge, 0.0
         scene.origin_known = scene.entry_visible = True

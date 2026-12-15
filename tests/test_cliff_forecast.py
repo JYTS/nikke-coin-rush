@@ -605,3 +605,105 @@ def test_unfrozen_reentry_preserves_earlier_confirmed_history_without_reusing_it
     assert row["cutoff_ms"] is None
     assert [lamp["offset_px"] for lamp in row["lamps"]] == [80]
     assert observer.cliff_spacing() is None
+
+
+
+def _adjacent_cliff_library():
+    feature = LampFeature(95, 320, frozenset(), frozenset())
+    return tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+
+
+@pytest.mark.parametrize("interior_fragment", [False, True])
+def test_unfrozen_cliff_keeps_its_lamp_and_inputs_on_replacement(interior_fragment):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(9):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=710, end=880, other_gaps=((975, 2250),),
+                   lamps=(840, 1070), vx=720)
+        if i >= 5:
+            gaps = (CliffSegment(645, RIGHT),) if interior_fragment else tuple(
+                gap for gap in ts.perception.cliffs if gap.x1 == 975 - dx
+            )
+            ts = replace(ts, perception=replace(ts.perception, cliffs=gaps))
+        observer.observe(ts, "old_cliff_press" if i == 4 else "new_cliff_press", i in (4, 8))
+    observer.interrupt("settlement")
+
+    rows = observer.summary()["encounters"]
+    assert len(rows) == (1 if interior_fragment else 2)
+    first = rows[0]
+    assert [lamp["offset_px"] for lamp in first["lamps"]] == [130]
+    assert first["presses"][0] == {"ms": 133.33, "reason": "old_cliff_press"}
+    if interior_fragment:
+        assert first["end_reason"] == "settlement"
+        assert first["feature"] is None
+    else:
+        assert first["end_reason"] == "separate_cliff"
+        assert first["presses"] == [{"ms": 133.33, "reason": "old_cliff_press"}]
+        assert rows[1]["presses"] == [{"ms": 0.0, "reason": "new_cliff_press"}]
+        assert rows[1]["lamps"] == []
+
+
+def test_new_cliff_after_frozen_layout_gets_its_own_record_and_forecast():
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(28):
+        ts = frame(i / 30, travel=24 * i, edge=700, end=880, other_gaps=((1100, 2250),),
+                   lamps=(780, 1195), vx=720)
+        reason = "first_press" if i == 3 else "grapple_hold" if 17 <= i <= 19 else ""
+        observer.observe(ts, reason, i in (3, 19))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if i == 19:
+            assert list(observer._release_flight._hold_poses) == [(ts.t, 467.5)]
+        if i == 21:
+            assert observer.cliff_spacing() == (95, (725, 725), 3)
+            assert result is not None
+            assert (result.spacing_px, result.evidence_source) == ((725, 725), "template")
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["prediction_ms"] == 100
+    assert [lamp["offset_px"] for lamp in earlier["lamps"]] == [80]
+    assert earlier["presses"] == [{"ms": 100, "reason": "first_press"}]
+    assert later["prediction_ms"] == 66.67
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [95]
+    assert later["presses"] == [{"ms": 0, "reason": "grapple_hold"}]
+
+
+
+def test_same_cliff_reappearing_too_near_to_freeze_still_records_its_lamp():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(24):
+        ts = frame(i / 30, travel=24 * i, edge=740, lamps=(1120,), vx=720)
+        if 5 <= i <= 8:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "same_cliff_press", i == 10)
+        assert observer.cliff_spacing() is None
+    observer.interrupt("settlement")
+
+    [row] = observer.summary()["encounters"]
+    assert row["cutoff_ms"] is None and row["observed"] == "unknown"
+    assert [lamp["offset_px"] for lamp in row["lamps"]] == [380]
+    assert row["presses"] == [{"ms": 333.33, "reason": "same_cliff_press"}]
+    assert _sample("synthetic", row) is None
+
+
+
+def test_new_nearby_cliff_gets_its_own_input_even_without_an_entry_forecast():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(28):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=710, end=880, other_gaps=((1070, 2250),),
+                   lamps=(840, 1165), vx=720)
+        if 5 <= i < 21:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "old_press" if i == 4 else "nearby_entry_press", i in (4, 21))
+    observer.interrupt("settlement")
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["presses"] == [{"ms": 133.33, "reason": "old_press"}]
+    assert [lamp["offset_px"] for lamp in earlier["lamps"]] == [130]
+    assert later["presses"] == [{"ms": 0, "reason": "nearby_entry_press"}]
+    assert later["refusal"] == "entry_truncated"
+    assert later["prediction_ms"] is None
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [95]
