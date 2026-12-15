@@ -53,6 +53,7 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
     stopped = False
     foreground = True
     keys, reports, reads = [], [], []
+    hotkeys = SimpleNamespace(is_active=True, pause_count=0)
 
     class Policy:
         active = False
@@ -66,11 +67,13 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
 
         def step(self, _tracked):
             nonlocal foreground, stopped
-            if index == 7 and fault in ("focus", "stop"):
+            if index == 7 and fault in ("focus", "stop", "pause", "release"):
                 if fault == "focus":
                     foreground = False
-                else:
+                elif fault == "stop":
                     stopped = True
+                elif fault == "pause":
+                    hotkeys.pause_count += 1
                 return ActionDecision(False, "AIRBORNE", "grapple_release")
             if not self.active and index < 2:
                 return ActionDecision(True, "JUMP_TAP", "jump_cliff" if index == 0 else "tap_hold")
@@ -91,9 +94,10 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
             if index == 3 and fault == "read":
                 raise RuntimeError("synthetic telemetry read failure")
             action = {0: "wait", 1: "wait", 2: "jump", 6: "hook", 7: "hook"}.get(index)
-            if index == 7 and fault in ("focus", "stop"):
+            if index == 7 and fault in ("focus", "stop", "pause", "release"):
                 action = "wait"
-            return _Plan(action, self.active) if action is not None else None
+            applied = self.active and not (fault == "original_hook" and index == 6)
+            return _Plan(action, applied) if action is not None else None
 
     if fault == "legacy":
         monkeypatch.delattr(Policy, "last_cliff_plan")
@@ -112,7 +116,7 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
     def send(scancode, up):
         assert scancode == 0x39
         keys.append((index, up, foreground))
-        return not (fault == "input" and index == 6 and not up)
+        return not ((fault == "input" and index == 6 and not up) or (fault == "release" and index == 7 and up))
 
     monkeypatch.setattr(lamp_layout, "load_library", lambda _path: None)
     monkeypatch.setattr(runner_module, "time", SimpleNamespace(perf_counter=lambda: clock))
@@ -121,6 +125,7 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
         backend=SimpleNamespace(send=send), is_foreground=lambda: foreground,
         humanizer=Humanizer(HumanizerConfig(enabled=False)), register_atexit=False,
     )
+    hotkeys.stop_event = SimpleNamespace(is_set=lambda: stopped, wait=wait)
     runner = BotRunner(
         capture_source=SimpleNamespace(grab_playfield_canvas=grab, close_thread=lambda: None),
         window_provider=FakeWindowProvider([_win()], lambda _: foreground),
@@ -130,10 +135,7 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
             update=lambda t, perc: TrackedState(t, perc, 600, 470, 0, False, ()), reset=lambda: None,
         ),
         policy=Policy(),
-        hotkeys=SimpleNamespace(
-            is_active=True, pause_count=0,
-            stop_event=SimpleNamespace(is_set=lambda: stopped, wait=wait),
-        ),
+        hotkeys=hotkeys,
         cfg=cfg, active_hwnd_box=[0], ocr_backend=FakeOcrBackend(), report=reports.append,
     )
     assert runner.run() == 0
@@ -162,6 +164,8 @@ def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys
             action: {"suggested_frames": frames, "suggested_episodes": 1, "executed": executed}
             for action, frames in (("jump", 1), ("hook", 2), ("wait", 2))
         }
+        assert cliff["baseline_inputs"] == {"jump": int(mode == "shadow"), "hook": 0}
+        assert not any(cliff["blocked"].values())
     expected = next(row for row in cliff["examples"] if row["action"] == "hook" and row["executed"])
     assert expected["route"] == "relay" and expected["target_px"] == 729.2
     assert expected["speed_px_s"] == 626 and expected["speed_trusted"] is True
@@ -176,6 +180,9 @@ def test_cliff_modes_and_read_only_report_surfaces(monkeypatch, tmp_path, capsys
     text = capsys.readouterr().out
     assert "起跳发送 1 次 · 出钩发送 1 次 · 主动等待 1 段" in text
     assert "已发送出钩 · relay" in text and "相对窗口 -25 ～ -25 ms" in text
+    assert main(["run-report", "--recordings-dir", str(tmp_path / "shadow"), "--lamps"]) == 0
+    text = capsys.readouterr().out
+    assert "原策略发送起跳 · relay" in text and "已发送起跳" not in text
 
     cfg = AppConfig()
     cfg.recording.dir = str(tmp_path / "active")
@@ -197,19 +204,43 @@ def test_optional_route_read_failure_keeps_required_key_release(monkeypatch, tmp
     assert cliff["read_error_frames"] == 1 and cliff["actions"]["hook"]["executed"] == 1
 
 
-def test_failed_hook_send_remains_a_suggestion(monkeypatch, tmp_path):
+def test_original_hook_sent_in_active_mode_is_not_a_route_intervention(monkeypatch, tmp_path):
+    keys, _, _ = _run(monkeypatch, tmp_path, fault="original_hook")
+    assert (6, False, True) in keys
+    cliff = _planning(tmp_path)["cliff"]
+    assert cliff["baseline_inputs"]["hook"] == 1 and cliff["actions"]["hook"]["executed"] == 0
+    baseline, = (example for example in cliff["examples"] if example["baseline_input"] is not None)
+    assert baseline["baseline_input"] == "hook" and not baseline["executed"]
+
+
+def test_failed_hook_send_remains_a_suggestion(monkeypatch, tmp_path, capsys):
     keys, _, _ = _run(monkeypatch, tmp_path, fault="input")
     assert (6, False, True) in keys and (7, False, True) in keys and (8, True, True) in keys
-    assert _planning(tmp_path)["cliff"]["actions"]["hook"] == {
+    cliff = _planning(tmp_path)["cliff"]
+    assert cliff["actions"]["hook"] == {
         "suggested_frames": 2, "suggested_episodes": 2, "executed": 0,
     }
+    assert cliff["blocked"]["hook"] == 1 and cliff["baseline_inputs"]["hook"] == 0
+    blocked, = (example for example in cliff["examples"] if example["blocked_by"] is not None)
+    assert blocked["blocked_by"] == "input_failed" and not blocked["executed"]
+    assert main(["run-report", "--lamps", "--recordings-dir", str(tmp_path)]) == 0
+    text = capsys.readouterr().out
+    assert "出钩被拦截（发送失败）" in text and "已发送出钩" not in text
 
 
-@pytest.mark.parametrize(("fault", "foreground"), [("focus", False), ("stop", True)])
-def test_route_wait_cancelled_after_decision_still_releases(monkeypatch, tmp_path, fault, foreground):
+@pytest.mark.parametrize(("fault", "foreground", "cause"), [
+    ("focus", False, "focus_lost"), ("stop", True, "stopped"), ("pause", True, "paused"),
+    ("release", True, "release_failed"),
+])
+def test_route_wait_cancelled_after_decision_still_releases(monkeypatch, tmp_path, fault, foreground, cause):
     keys, _, _ = _run(monkeypatch, tmp_path, fault=fault)
     assert (7, True, foreground) in keys
-    assert _planning(tmp_path)["cliff"]["actions"]["wait"]["executed"] == 1
+    if fault == "release":
+        assert (8, True, True) in keys
+    cliff = _planning(tmp_path)["cliff"]
+    assert cliff["actions"]["wait"]["executed"] == 1 and cliff["blocked"]["wait"] == 1
+    blocked, = (example for example in cliff["examples"] if example["blocked_by"] is not None)
+    assert blocked["blocked_by"] == cause and not blocked["executed"]
 
 
 @pytest.mark.parametrize("fault", ["legacy", "release_only"])
@@ -231,7 +262,7 @@ def test_cliff_examples_are_bounded_and_route_change_starts_an_episode():
     jump = ActionDecision(True, "JUMP_TAP", "jump_cliff")
     for frame in range(20):
         plan = _Plan("jump", True, route="relay" if frame % 2 == 0 else "shore")
-        stats.observe(frame / 40, plan, jump, space_pressed=True, space_down=True, input_interrupted=False)
+        stats.observe(frame / 40, plan, jump, space_pressed=True, space_down=True, interruption=None)
     result = stats.summary()
     assert result["actions"]["jump"] == {"suggested_frames": 20, "suggested_episodes": 20, "executed": 20}
     assert len(result["examples"]) == 6 and result["omitted_examples"] == 34

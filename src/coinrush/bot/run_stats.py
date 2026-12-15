@@ -279,7 +279,9 @@ class CliffPlanningStats:
             action: {"suggested_frames": 0, "suggested_episodes": 0, "executed": 0}
             for action in CLIFF_ACTIONS
         }
-        self._examples: dict[tuple[str, bool], list[dict]] = {}
+        self._baseline_inputs = {"jump": 0, "hook": 0}
+        self._blocked = dict.fromkeys(CLIFF_ACTIONS, 0)
+        self._examples: dict[tuple[str, str], list[dict]] = {}
         self._omitted = 0
 
     def interrupt(self) -> None:
@@ -292,7 +294,7 @@ class CliffPlanningStats:
 
     def observe(
         self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, *,
-        space_down: bool, space_pressed: bool, input_interrupted: bool,
+        space_down: bool, space_pressed: bool, interruption: str | None,
     ) -> None:
         if plan is None:
             self.interrupt()
@@ -309,29 +311,50 @@ class CliffPlanningStats:
             counts["suggested_frames"] += 1
             counts["suggested_episodes"] += int(new_episode)
         if new_episode and (counts is not None or action == "baseline"):
-            self._record(t, plan, executed=False)
+            self._record(t, plan, "suggested")
 
-        applied = self._mode == "active" and plan.applied and not input_interrupted
-        waiting = applied and action == "wait" and not decision.desired_space_down and not space_down
-        sent = applied and space_pressed and (
-            (action == "jump" and decision.state == "JUMP_TAP" and decision.reason.startswith("jump_"))
-            or (action == "hook" and decision.reason == "grapple_chandelier")
-        )
+        input_action = None
+        if decision.state == "JUMP_TAP" and decision.reason.startswith("jump_"):
+            input_action = "jump"
+        elif decision.reason == "grapple_chandelier":
+            input_action = "hook"
+        applied = self._mode == "active" and plan.applied
+        if not applied and space_pressed and input_action is not None and interruption is None:
+            self._baseline_inputs[input_action] += 1
+            self._record(t, plan, "baseline_input", input_action=input_action)
+
+        blocked_by = interruption
+        if applied and blocked_by is None:
+            if action == "wait" and not decision.desired_space_down and space_down:
+                blocked_by = "release_failed"
+            elif action == input_action and not space_pressed:
+                blocked_by = "space_held" if space_down else "input_failed"
+        if applied and counts is not None and blocked_by is not None:
+            self._blocked[action] += 1
+            self._record(t, plan, "blocked", blocked_by=blocked_by)
+
+        waiting = applied and blocked_by is None and action == "wait" and not decision.desired_space_down
+        sent = applied and blocked_by is None and space_pressed and action == input_action
         if counts is not None and (sent or (waiting and not self._waiting)):
             counts["executed"] += 1
-            self._record(t, plan, executed=True)
+            self._record(t, plan, "executed")
         self._waiting = waiting
-        if input_interrupted:
+        if interruption is not None:
             self.interrupt()
 
-    def _record(self, t: float, plan: CliffPlanObservation, *, executed: bool) -> None:
-        examples = self._examples.setdefault((plan.action, executed), [])
+    def _record(
+        self, t: float, plan: CliffPlanObservation, outcome: str, *,
+        blocked_by: str | None = None, input_action: str | None = None,
+    ) -> None:
+        examples = self._examples.setdefault((input_action or plan.action, outcome), [])
         if len(examples) >= CLIFF_EXAMPLES_PER_KIND:
             self._omitted += 1
             return
         examples.append({
             "action": plan.action,
-            "executed": executed,
+            "executed": outcome == "executed",
+            "blocked_by": blocked_by,
+            "baseline_input": input_action,
             "at_ms": round((t - self._started_at) * 1000, 1),
             "route": plan.route[:LAMP_EXAMPLE_TEXT_LIMIT],
             "reason": plan.reason[:LAMP_EXAMPLE_TEXT_LIMIT],
@@ -350,6 +373,8 @@ class CliffPlanningStats:
             return None
         return {
             "actions": {action: counts.copy() for action, counts in self._actions.items()} if self._observed else None,
+            "baseline_inputs": self._baseline_inputs.copy() if self._observed else None,
+            "blocked": self._blocked.copy() if self._observed else None,
             "planner_error_frames": self._planner_error_frames,
             "read_error_frames": self._read_error_frames,
             "examples": sorted(
@@ -399,6 +424,14 @@ class LampRunStats:
         except Exception:
             self._disable()
 
+    def cliff_interrupted(
+        self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, reason: str,
+    ) -> None:
+        if plan is not None and plan.applied:
+            self._cliff.observe(
+                t, plan, decision, space_down=False, space_pressed=False, interruption=reason,
+            )
+
     def observe(
         self, tracked: TrackedState, decision: ActionDecision, space_pressed: bool, *,
         input_interrupted: bool, space_released: bool, space_down: bool, plan: LampPlanObservation | None,
@@ -411,7 +444,7 @@ class LampRunStats:
             else:
                 self._cliff.observe(
                     tracked.t, cliff_plan, decision, space_down=space_down,
-                    space_pressed=space_pressed, input_interrupted=input_interrupted,
+                    space_pressed=space_pressed, interruption=decision.reason if input_interrupted else None,
                 )
         reason = decision.reason
         if input_interrupted:

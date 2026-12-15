@@ -775,9 +775,13 @@ class BotRunner:
                         self._ctrl.release_all()
                     elif self._hk.stop_event.is_set():
                         self._ctrl.release_all()
+                        if lamps is not None:
+                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "stopped")
                         break
                     elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
                         self._ctrl.release_all()
+                        if lamps is not None:
+                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "batch_stopped")
                         continue
                     elif (
                         (
@@ -790,6 +794,8 @@ class BotRunner:
                         and not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         _interrupt_observation("focus_lost")
+                        if lamps is not None:
+                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "focus_lost")
                         cached_win = None
                         self._active_hwnd_box[0] = 0
                         continue
@@ -799,6 +805,8 @@ class BotRunner:
                             pause_count = current_pause_count
                             self._ctrl.release_all()
                             if batch is None or not batch.playing or run.active:
+                                if lamps is not None:
+                                    lamps.cliff_interrupted(ts.t, cliff_plan, dec, "paused")
                                 _interrupt_observation("paused")
                                 self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
                                 continue
