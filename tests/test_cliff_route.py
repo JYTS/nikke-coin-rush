@@ -7,6 +7,7 @@ from types import ModuleType
 
 import pytest
 
+from coinrush.bot import falling_relay
 from coinrush.bot.cliff_route import CliffPlan
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampFeature, LampSample
@@ -579,6 +580,80 @@ def test_falling_relay_reports_a_weak_cropped_window_without_pressing_space():
     assert plan.target_px == ts.valid_chandeliers[0].dist_px
 
 
+@pytest.mark.parametrize("lag, y, vy, hooks", [
+    (0.001, 373.0, 1225.0, True),
+    (0.150, 382.0, 1100.0, False),
+    (0.159, 382.0, 1100.0, False),
+])
+def test_falling_relay_respects_the_configured_input_delay(lag, y, vy, hooks):
+    base, active = _falling_policy(None), _falling_policy(True)
+    base._cfg.grapple_input_lag_s = active._cfg.grapple_input_lag_s = lag
+    for i in (0, 1):
+        ts = _falling_frame(i, y=y, vy=vy)
+        assert active.step(ts) == base.step(ts)
+
+    ts = _falling_frame(2, y=y, vy=vy)
+    assert base.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.step(ts).desired_space_down is hooks
+    plan = active.last_cliff_plan
+    if hooks:
+        assert plan.reason == "falling_relay_last_window" and plan.applied
+    else:
+        assert plan is None or not plan.applied
+
+
+def test_falling_relay_checks_height_at_the_exact_delay_and_does_not_repeat_boundary_samples(monkeypatch):
+    nominal_lag = 0.001
+    relay = falling_relay.FallingRelay(BotConfig(grapple_input_lag_s=nominal_lag), _REF)
+    lags = []
+
+    def contact_time(_cfg, _box, _x, _feet, _vy, _scroll, _hand, lag, _inset):
+        lags.append(lag)
+        # Both neighboring delays would hit safely. The nominal delay hits too low.
+        return 0.160 if lag == nominal_lag else 0.020
+
+    monkeypatch.setattr(falling_relay, "_contact_time", contact_time)
+    for i in range(3):
+        ts = _falling_frame(i)
+        relay.observe(ts, after_release=True, bank_visible=False)
+
+    assert relay.plan(ts) is None
+    assert sorted(lags) == pytest.approx([0.001, 0.001, 0.011, 0.011, 0.021, 0.021])
+
+
+@pytest.mark.parametrize("lag", [float("nan"), float("inf"), -float("inf"), -0.001, 0.160])
+def test_falling_relay_skips_invalid_delay_before_predicting_contact(lag, monkeypatch):
+    relay = falling_relay.FallingRelay(BotConfig(grapple_input_lag_s=lag), _REF)
+    monkeypatch.setattr(falling_relay, "_contact_time", _raise_planner_error)
+    for i in range(3):
+        ts = _falling_frame(i)
+        relay.observe(ts, after_release=True, bank_visible=False)
+
+    assert relay.plan(ts) is None
+
+
+@pytest.mark.parametrize("feet, velocities, distance, hooks", [
+    ((287, 321, 356), (1350, 1350, 1350), 390.0, True),
+    ((279, 321, 356), (1350, 1350, 1350), 390.0, False),
+    ((287, 317, 356), (1350, 1350, 1350), 390.0, False),
+    ((290, 315, 373), (900, 1100, 1390), 385.0, False),
+])
+def test_falling_relay_checks_each_raw_drop_before_capping_the_speed(feet, velocities, distance, hooks):
+    base, active = _falling_policy(None), _falling_policy(True)
+    for i, (y, vy) in enumerate(zip(feet, velocities, strict=True)):
+        source = _falling_frame(i, distance=distance)
+        ts = _frame(i, y, vy, -300.0, source.valid_chandeliers)
+        ts = replace(ts, vx_px_s=source.vx_px_s)
+        assert base.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+        assert active.step(ts).desired_space_down is (hooks and i == 2)
+
+    plan = active.last_cliff_plan
+    if hooks:
+        assert plan.reason == "falling_relay_last_window" and plan.applied
+    else:
+        assert plan is None or not plan.applied
+
+
 @pytest.mark.parametrize("guard", ["no_release", "cooldown", "visible_bank", "tracker_only", "no_outline_motion",
                                   "missed_pose", "shield", "laser", "rush", "observer_error"])
 def test_falling_relay_preserves_ordinary_control_when_evidence_is_inadequate(guard, monkeypatch):
@@ -606,7 +681,7 @@ def test_falling_relay_preserves_ordinary_control_when_evidence_is_inadequate(gu
     elif guard == "rush":
         frames[2] = replace(ts, perception=replace(p, is_rush=True))
     elif guard == "observer_error":
-        monkeypatch.setattr(active._falling_relay, "plan", _raise_planner_error)
+        monkeypatch.setattr(falling_relay, "_contact_time", _raise_planner_error)
 
     for prior in frames[:2]:
         assert active.step(prior) == base.step(prior)

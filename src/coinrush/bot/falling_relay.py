@@ -13,9 +13,11 @@ from coinrush.bot.laser_handoff import _contact_time
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.types import Chandelier
 
-_CLAW_DELAYS_S = (0.012, 0.022, 0.032, 0.042)
+_CLAW_DELAY_OFFSETS_S = (-0.010, 0.0, 0.010, 0.020)
+_MAX_INPUT_LAG_S = 0.160  # Same exclusive bound as BotConfig validation.
 _STEEP_CLAW = (45.0, 31.0, 1.19)
 _LAMP_INSET_PX = 2.0
+_DROP_MEASUREMENT_TOLERANCE_PX = 2.0
 
 
 @dataclass(frozen=True)
@@ -75,10 +77,22 @@ class FallingRelay:
             return None
 
         cfg = self._cfg
-        dt, span = current.t - previous.t, current.t - oldest.t
+        dt, previous_dt = current.t - previous.t, previous.t - oldest.t
+        terminal_vy = cfg.max_fall_vy_px_s
+        recent_drop = y - previous.y
+        # Check each raw segment before capping either velocity fit. The small
+        # pixel allowance covers quantized box centers at terminal speed.
+        if not (
+            0.0 < terminal_vy < math.inf
+            and previous.y - oldest.y <= terminal_vy * previous_dt + _DROP_MEASUREMENT_TOLERANCE_PX
+            and recent_drop <= terminal_vy * dt + _DROP_MEASUREMENT_TOLERANCE_PX
+        ):
+            return None
+
+        span = current.t - oldest.t
         half_gravity = 0.5 * cfg.gravity_px_s2
-        vy = min(cfg.max_fall_vy_px_s, (y - oldest.y) / span + half_gravity * span)
-        last_vy = min(cfg.max_fall_vy_px_s, (y - previous.y) / dt + half_gravity * dt)
+        vy = min(terminal_vy, (y - oldest.y) / span + half_gravity * span)
+        last_vy = min(terminal_vy, recent_drop / dt + half_gravity * dt)
         if not (vy >= 600.0 and abs(vy - last_vy) <= 140.0 and abs(vy - ts.vy_px_s) <= 245.0):
             return None
 
@@ -98,6 +112,14 @@ class FallingRelay:
 
     def _last_window(self, ts: TrackedState, lamp: Chandelier, y: float, vy: float, dt: float) -> CliffPlan | None:
         cfg, scroll = self._cfg, ts.vx_px_s
+        nominal_lag = cfg.grapple_input_lag_s
+        if not 0.0 <= nominal_lag < _MAX_INPUT_LAG_S:
+            return None
+
+        # Omit offsets outside the supported range so a boundary delay can
+        # contribute at most once per angle.
+        delays = tuple(lag for offset in _CLAW_DELAY_OFFSETS_S
+                       if 0.0 <= (lag := nominal_lag + offset) < _MAX_INPUT_LAG_S)
         gravity, terminal_vy = cfg.gravity_px_s2, cfg.max_fall_vy_px_s
         brake_y = min(549.0, ts.floor_y - 13.0)
         hands = ((cfg.grapple_hand_dx_px, cfg.grapple_hand_dy_px, 1.0), _STEEP_CLAW)
@@ -107,6 +129,7 @@ class FallingRelay:
             # Evaluate future inputs against the same visible pixels after scrolling.
             # Do not reconstruct the portion of a lamp beyond the screen.
             x = self._ref_x + scroll * wait
+
             def catches(hand: tuple[float, float, float], lag: float) -> bool:
                 contact = _contact_time(cfg, lamp.bbox, x, later_y, later_vy, scroll, hand, lag, _LAMP_INSET_PX)
                 if contact is None:
@@ -115,10 +138,12 @@ class FallingRelay:
                 return contact_y <= brake_y
 
             ordinary, steep = hands
-            return (tuple(lag for lag in _CLAW_DELAYS_S if catches(ordinary, lag)),
-                    tuple(lag for lag in _CLAW_DELAYS_S if catches(steep, lag)))
+            return (tuple(lag for lag in delays if catches(ordinary, lag)),
+                    tuple(lag for lag in delays if catches(steep, lag)))
 
         ordinary, steep = support(0.0)
+        if nominal_lag not in ordinary and nominal_lag not in steep:
+            return None
         if len(ordinary) + len(steep) < 3 or any(sum(map(len, support(wait))) >= 2 for wait in (dt, 2.0 * dt)):
             return None
 
@@ -126,7 +151,7 @@ class FallingRelay:
         # crop edge, an intersection that needs the longest delay alone
         # leaves too much uncertainty to send the input.
         clipped = lamp.bbox.x2 >= ts.obstacle_right_limit_x - 3
-        verified = not clipped or any(lag < _CLAW_DELAYS_S[-1] for lag in steep)
+        verified = not clipped or any(lag < delays[-1] for lag in steep)
         return CliffPlan(
             "hook" if verified else "baseline", "falling_relay",
             "falling_relay_last_window" if verified else "falling_relay_uncertain",
