@@ -93,6 +93,7 @@ class WorldConfig:
     max_episode_s: float = 135.0
     substep_max_s: float = 0.004
     swing_release_curve: SwingReleaseCurve | None = None
+    claw_slope: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -324,7 +325,7 @@ class SimWorld:
                 x_hand = float(vcfg.ref_player_x) + wcfg.hand_dx_px
                 dx_claw = wcfg.claw_vx_px_s * (self.extend_elapsed_s - wcfg.grapple_lag_s)
                 self.claw_screen_x = x_hand + dx_claw
-                self.claw_screen_y = (self.player_y - wcfg.hand_dy_px) - dx_claw
+                self.claw_screen_y = self.player_y - wcfg.hand_dy_px - wcfg.claw_slope * dx_claw
                 for ch in self._chandeliers:
                     cx1 = float(vcfg.ref_player_x) + (ch.world_x1 - self.world_x)
                     cx2 = float(vcfg.ref_player_x) + (ch.world_x2 - self.world_x)

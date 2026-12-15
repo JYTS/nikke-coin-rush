@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import argparse
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from itertools import product
+from random import Random
 
 import pytest
 
+from coinrush.bot.cliff_route import CliffPlan
 from coinrush.bot.config import BotConfig
-from coinrush.bot.policy import BotPolicy
+from coinrush.bot.laser_handoff import LaserHandoff
+from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, predict_ballistic_y
-from coinrush.sim.physics import SimChandelier, SimObstacle, SimWorld, WorldConfig
+from coinrush.sim.physics import NoiseProfile, SimChandelier, SimCliff, SimObstacle, SimWorld, WorldConfig
+from coinrush.vision.config import VisionConfig
+from coinrush.vision.types import FramePerception, GameState
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,10 @@ class HandoffResult:
     first_key_up: float | None
     next_lamp_visible_at_key_up: bool
     landed_in_gap: bool
+    decisions: tuple[ActionDecision, ...]
+    relay_plans: tuple[tuple[int, CliffPlan], ...]
+    pit_death: bool
+    rng_state: object | None
 
 
 def _run_handoff(
@@ -45,8 +56,14 @@ def _run_handoff(
     probe: str = "baseline",
     second_lamp: bool = True,
     landing_gap: bool = False,
+    cliff: bool = False,
+    planning: str | None = None,
+    steep_claw: bool = False,
+    noise_seed: int | None = None,
+    jitter_seed: int | None = None,
+    edit_perception: Callable[[int, FramePerception], FramePerception | None] | None = None,
 ) -> HandoffResult:
-    cfg = BotConfig(target_fps=fps, default_vx_px_s=speed, enable_human_jitter=False)
+    cfg = BotConfig(target_fps=fps, default_vx_px_s=speed, enable_human_jitter=jitter_seed is not None)
     step_s = 1.0 / fps
     probes = {
         "jump_earlier": ("obs_jump_ttc_s", cfg.obs_jump_ttc_s + step_s),
@@ -77,7 +94,7 @@ def _run_handoff(
     else:
         beams = (SimObstacle("laser", first_x - 212.0, second_x + 212.0, 539.0, 552.0),)
     world = SimWorld(
-        cliffs=(),
+        cliffs=(SimCliff(first_x + 250.0, second_x + 210.0),) if cliff else (),
         obstacles=beams,
         chandeliers=lamps,
         world_cfg=WorldConfig(
@@ -88,21 +105,44 @@ def _run_handoff(
             swing_detach_rel_x=detach_x,
             swing_launch_vy_px_s=launch_vy,
             max_episode_s=2.6,
+            claw_slope=1.19 if steep_claw else 1.0,
+            hand_dx_px=45.0 if steep_claw else 20.0,
+            hand_dy_px=31.0 if steep_claw else 25.0,
         ),
+        noise_cfg=NoiseProfile(enabled=noise_seed is not None),
+        noise_rng=Random(noise_seed),
     )
     tracker = PerceptionTracker(cfg)
-    policy = BotPolicy(cfg)
+    rng = Random(jitter_seed)
+    policy = BotPolicy(cfg, rng=rng)
+    if planning is not None:
+        policy.enable_lamp_planning(
+            VisionConfig(), active=planning in ("active", "release"),
+            strategy="release" if planning == "release" else "route",
+        )
     caught: set[int] = set()
+    decisions: list[ActionDecision] = []
+    relay_plans: list[tuple[int, CliffPlan]] = []
     first_detach = None
     first_key_up = None
     next_lamp_visible = False
     landed_in_gap = False
     while not world.done:
-        ts = tracker.update(world.t, world.observe())
-        decision = policy.step(ts)
-        if decision.reason == "grapple_release" and first_key_up is None:
-            first_key_up = world.t
-            next_lamp_visible = any(lamp.dist_px > 0.0 for lamp in ts.valid_chandeliers)
+        perception = world.observe()
+        if edit_perception is not None:
+            perception = edit_perception(len(decisions), perception)
+        if perception is None:
+            decision = decisions[-1] if decisions else ActionDecision(False, "IDLE", "hold_none")
+        else:
+            ts = tracker.update(world.t, perception)
+            decision = policy.step(ts)
+            plan = policy.last_cliff_plan
+            if plan is not None and plan.route == "laser_relay":
+                relay_plans.append((len(decisions), plan))
+            if decision.reason == "grapple_release" and first_key_up is None:
+                first_key_up = world.t
+                next_lamp_visible = any(lamp.dist_px > 0.0 for lamp in ts.valid_chandeliers)
+        decisions.append(decision)
         previous = world.attached_ch
         world.step(step_s, decision.desired_space_down)
         if world.attached_ch is not None:
@@ -124,6 +164,8 @@ def _run_handoff(
     return HandoffResult(
         frozenset(caught), world.grapples, world.damage_hits, world.grapple_whiffs,
         first_detach, first_key_up, next_lamp_visible, landed_in_gap,
+        tuple(decisions), tuple(relay_plans), bool(world.death_cause and world.death_cause.startswith("fell_in_cliff")),
+        rng.getstate() if jitter_seed is not None else None,
     )
 
 
@@ -238,14 +280,166 @@ def test_an_earlier_contact_window_depends_on_claw_pose_and_delay(
     assert steep == expected_steep
 
 
+_LATE_SECOND_HOOK = (754, 752, 30, .032, -95, -1000, -12)
+
+
+def test_only_active_mode_can_send_the_earlier_hook() -> None:
+    baseline = _run_handoff(*_LATE_SECOND_HOOK, jitter_seed=3)
+    shadow = _run_handoff(*_LATE_SECOND_HOOK, planning="shadow", jitter_seed=3)
+    assert replace(shadow, relay_plans=()) == baseline
+    (index, suggestion), = shadow.relay_plans
+    assert suggestion.action == "hook" and not suggestion.applied
+    assert not shadow.decisions[index].desired_space_down
+
+    active = _run_handoff(*_LATE_SECOND_HOOK, planning="active", jitter_seed=3)
+    assert active.decisions[:index] == baseline.decisions[:index]
+    assert active.relay_plans == ((index, replace(suggestion, applied=True)),)
+    assert active.decisions[index] == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.hits == active.whiffs == 0 and baseline.hits == 1
+    assert not _run_handoff(*_LATE_SECOND_HOOK, planning="release").relay_plans
+
+
+@pytest.mark.parametrize("geometry", ["landing_gap", "one_lamp", "cliff"])
+def test_relay_requires_the_same_continuous_beam_and_a_new_lamp(geometry: str) -> None:
+    options = dict(landing_gap=geometry == "landing_gap", second_lamp=geometry != "one_lamp", cliff=geometry == "cliff")
+    result = _run_handoff(*_LATE_SECOND_HOOK, planning="active", **options)
+    assert not result.relay_plans
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_player", "vertical_spike", "shield", "lamp_jump", "missing_beam", "missing_frame", "rush", "settlement",
+])
+def test_relay_abstains_when_a_window_frame_loses_visual_evidence(fault: str) -> None:
+    control = _run_handoff(*_LATE_SECOND_HOOK, planning="active")
+    (index, _), = control.relay_plans
+
+    def disrupt(frame: int, p: FramePerception) -> FramePerception | None:
+        if fault == "missing_frame" and frame == index - 1:
+            return None
+        if frame != index:
+            return p
+        if fault == "rush":
+            return replace(p, is_rush=True)
+        if fault == "settlement":
+            return replace(p, state=GameState.SETTLEMENT)
+        player = p.player
+        if fault == "missing_player":
+            return replace(p, player=replace(player, detected=False, bbox=None, feet_y=None))
+        if fault == "vertical_spike":
+            box = player.bbox
+            assert box is not None and player.feet_y is not None
+            box = replace(box, y1=box.y1 + 29, y2=box.y2 + 29)
+            return replace(p, player=replace(player, bbox=box, feet_y=player.feet_y + 29))
+        if fault == "shield":
+            return replace(p, player=replace(player, shielded=True))
+        if fault == "lamp_jump":
+            lamps = tuple(replace(ch, bbox=replace(ch.bbox, y1=ch.bbox.y1 + 15, y2=ch.bbox.y2 + 15))
+                          for ch in p.chandeliers)
+            return replace(p, chandeliers=lamps)
+        return replace(p, obstacles=())
+
+    result = _run_handoff(*_LATE_SECOND_HOOK, planning="active", edit_perception=disrupt)
+    assert not result.relay_plans
+
+
+@pytest.mark.parametrize(("method", "mode"), [
+    ("record_hook", "shadow"), ("observe_hold", "shadow"), ("observe_hold", "active"),
+    ("observe", "active"), ("reset", "active"),
+])
+def test_optional_relay_failure_preserves_the_baseline(monkeypatch, method: str, mode: str) -> None:
+    baseline = _run_handoff(*_LATE_SECOND_HOOK, jitter_seed=3)
+    shadow = _run_handoff(*_LATE_SECOND_HOOK, planning="shadow", jitter_seed=3)
+    (candidate, _), = shadow.relay_plans
+    failure_frame = {
+        "record_hook": next(i for i, dec in enumerate(baseline.decisions) if dec.reason == "grapple_chandelier"),
+        "observe_hold": next(i for i, dec in enumerate(baseline.decisions) if dec.reason == "grapple_release"),
+        "observe": candidate,
+        "reset": candidate,
+    }[method]
+    frame = -1
+
+    def record_frame(index: int, p: FramePerception) -> FramePerception:
+        nonlocal frame
+        frame = index
+        return p
+
+    original = getattr(LaserHandoff, method)
+
+    def fail_at_frame(self, *args, **kwargs):
+        if frame == failure_frame:
+            raise RuntimeError("synthetic laser analysis failure")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LaserHandoff, method, fail_at_frame)
+    result = _run_handoff(*_LATE_SECOND_HOOK, planning=mode, jitter_seed=3, edit_perception=record_frame)
+    assert replace(result, relay_plans=()) == baseline
+    (error_frame, plan), = result.relay_plans
+    assert error_frame == failure_frame and plan.reason == "planner_error" and not plan.applied
+
+
+def test_optional_relay_reset_failure_discards_the_observer(monkeypatch) -> None:
+    policy = BotPolicy()
+    policy.enable_lamp_planning(VisionConfig())
+
+    def fail(_self):
+        raise RuntimeError("synthetic laser analysis reset failure")
+
+    monkeypatch.setattr(LaserHandoff, "reset", fail)
+    policy.reset()
+    assert policy.last_cliff_plan is not None and policy.last_cliff_plan.reason == "planner_error"
+    policy.reset()
+    assert policy.last_cliff_plan is None
+
+
+@pytest.mark.parametrize("steep_claw", [False, True], ids=["shallow", "steep"])
+def test_calibrated_relay_reduces_hits_on_the_standard_grid(steep_claw: bool) -> None:
+    totals = _relay_audit(holdout=False, steep_claw=steep_claw, noise_seed=None)
+    assert totals["runs"] == 576 and totals["active_hits"] < totals["baseline_hits"]
+    assert totals["rescued"] > 0 and totals["interventions"] >= totals["rescued"]
+    assert all(totals[key] == 0 for key in ("new_hits", "new_whiffs", "new_falls", "changed_first"))
+
+
+def _handoff_cases(*, holdout: bool):
+    if holdout:
+        return product(
+            (725, 820, 910), (720, 760, 796, 825, 850), (36, 48, 55), (.016, .027, .039),
+            (-98, -115), (-895, -975), (6,),
+        )
+    return product(
+        (754, 865), (752, 778, 802), (30, 40, 60), (.012, .022, .032, .042),
+        (-95, -120), (-850, -1000), (-12, 12),
+    )
+
+
+def _relay_audit(*, holdout: bool, steep_claw: bool, noise_seed: int | None) -> Counter:
+    totals = Counter()
+    for params in _handoff_cases(holdout=holdout):
+        baseline = _run_handoff(*params, steep_claw=steep_claw, noise_seed=noise_seed)
+        active = _run_handoff(*params, planning="active", steep_claw=steep_claw, noise_seed=noise_seed)
+        totals.update({
+            "runs": 1,
+            "baseline_hits": baseline.hits,
+            "active_hits": active.hits,
+            "baseline_whiffs": baseline.whiffs,
+            "active_whiffs": active.whiffs,
+            "rescued": active.hits < baseline.hits,
+            "new_hits": active.hits > baseline.hits,
+            "new_whiffs": active.whiffs > baseline.whiffs,
+            "new_falls": active.pit_death and not baseline.pit_death,
+            "changed_first": (
+                active.first_detach != baseline.first_detach or active.first_key_up != baseline.first_key_up
+            ),
+            "interventions": sum(plan.applied for _, plan in active.relay_plans),
+        })
+    return totals
+
+
 def _print_timing_audit() -> None:
     # Use the same synthetic track for each probe and change only one input phase.
     names = ("baseline", "jump_earlier", "jump_later", "claw_earlier", "claw_later",
              "release_340ms", "release_430ms", "release_900ms")
     totals = {name: Counter() for name in names}
-    for params in product(
-        (754, 865), (752, 778, 802), (30, 40, 60), (.012, .022, .032, .042), (-95, -120), (-850, -1000), (-12, 12),
-    ):
+    for params in _handoff_cases(holdout=False):
         baseline = _run_handoff(*params)
         for name in names:
             result = baseline if name == "baseline" else _run_handoff(*params, probe=name)
@@ -264,4 +458,15 @@ def _print_timing_audit() -> None:
 
 
 if __name__ == "__main__":
-    _print_timing_audit()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relay", action="store_true", help="compare active second hooks with the baseline")
+    parser.add_argument("--holdout", action="store_true", help="use alternate spacings, timings and speeds")
+    parser.add_argument("--steep", action="store_true", help="simulate the steeper claw")
+    parser.add_argument("--noise-seed", type=int, help="enable repeatable noisy observations")
+    args = parser.parse_args()
+    if args.relay:
+        result = _relay_audit(holdout=args.holdout, steep_claw=args.steep, noise_seed=args.noise_seed)
+        print("\t".join(result))
+        print("\t".join(str(value) for value in result.values()))
+    else:
+        _print_timing_audit()

@@ -679,7 +679,7 @@ def _print_lamp_evidence(run_id: str, evidence: dict | None, *, suspected_fall: 
         for example in cliff["examples"]:
             print(f"    {cliff_planning_example_text(example)}")
         if cliff["omitted_examples"]:
-            print(f"    省略断崖样本 {cliff['omitted_examples']} 条")
+            print(f"    省略接灯路线样本 {cliff['omitted_examples']} 条")
     if evidence is None:
         print(f"  吊灯 {run_id} | 遭遇未知（无有效记录）{terminal}")
         return
@@ -1089,7 +1089,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
-    rep_p.add_argument("--lamps", action="store_true", help="显示吊灯证据、断崖起跳与出钩建议和执行，以及 RUSH 起跳记录")
+    rep_p.add_argument("--lamps", action="store_true", help="显示吊灯证据、接灯路线建议与实际执行，以及 RUSH 起跳记录")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
