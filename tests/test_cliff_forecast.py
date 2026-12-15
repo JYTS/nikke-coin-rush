@@ -108,6 +108,16 @@ def test_matching_a_periodic_coin_grid_across_frames_requires_disambiguation():
         assert result.speed_px_s == pytest.approx(980, abs=22)
 
 
+def test_ambiguous_coin_grid_cannot_renew_an_old_speed_after_the_edge_is_clipped():
+    periodic = tuple((320 + 38.6 * i, 430) for i in range(90))
+    times = [i * .064 for i in range(30)]
+    travel = [500 * t if t <= .64 else 320 + (t - .64) * (500 + 38.6 / .064) for t in times]
+    forecasts = replay(frame(t, travel=x, edge=690, coins=periodic, vx=800) for t, x in zip(times, travel))
+    assert forecasts[8].speed_trusted
+    assert forecasts[8].speed_px_s == pytest.approx(500, abs=20)
+    assert all(not result.speed_trusted and result.speed_px_s == 800 for result in forecasts[-5:])
+
+
 def test_render_steps_do_not_establish_a_second_trusted_pace():
     offsets = (0, 0, 0, -16, 0, 16, 0, 0, 16, 0, -16, 0)
     coins = tuple((400 + 38.6 * i, 355 if i % 7 in (0, 2) else 440) for i in range(100))
@@ -239,10 +249,11 @@ def test_confirmed_bank_survives_a_narrowing_visible_gap_near_landing():
     assert outputs[10].bank_px == 8
 
 
-def test_lamp_shape_cannot_validate_its_motion_against_a_conflicting_coin_pattern():
-    coins = tuple((360 + 38.6 * i, 399 if i % 5 in (0, 2) else 442) for i in range(45))
+@pytest.mark.parametrize("mixed_heights", [True, False])
+def test_lamp_shape_cannot_validate_its_motion_against_a_conflicting_coin_pattern(mixed_heights):
+    coins = tuple((360 + 38.6 * i, 399 if mixed_heights and i % 5 in (0, 2) else 442) for i in range(45))
     forecaster = CliffForecaster()
-    for i in range(6):
+    for i in range(9):
         ts = frame(i / 30, travel=980 * i / 30, edge=-300, lamps=(800 + round((980 - 600) * i / 30),),
                    coins=coins)
         forecast = forecaster.update(ts, LampHorizon())

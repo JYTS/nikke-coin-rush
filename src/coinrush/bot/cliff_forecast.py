@@ -75,6 +75,7 @@ class _Fit:
     speed: float
     samples: int
     spread: float
+    renew_prior: bool = True
 
 
 @dataclass(frozen=True)
@@ -137,13 +138,16 @@ def _pair_shifts(before: _Frame, now: _Frame) -> list[tuple[float, frozenset[str
     dt = now.t - before.t
     low, high = max(3.0, _MIN_SPEED * dt - 2), _MAX_SPEED * dt + 2
     votes = _landmark_shifts(before, now, low, high)
-    votes.extend((shift, "coin") for shift in _coin_shifts(before, now, low, high))
+    coins = _coin_shifts(before, now, low, high)
+    votes.extend((shift, "coin") for shift in coins)
     grouped = []
     for shift in sorted({shift for shift, _ in votes}):
         nearby = [(other, source) for other, source in votes if abs(other - shift) <= _POSITION_ERROR]
         sources = frozenset(source for _, source in nearby)
         reference = "floor" if "floor" in sources else "lamp" if "lamp" in sources else "coin"
         center = median(other for other, source in nearby if source == reference)
+        if len(coins) == 1 and "coin" in sources:
+            sources |= {"coin_unique"}
         vote = (center, sources)
         if vote not in grouped:
             grouped.append(vote)
@@ -172,56 +176,63 @@ def _fit_motion(frames: deque[_Frame], now: _Frame, prior: float | None) -> tupl
         return inliers
 
     fits = []
-    for dt, shifts in baselines:
-        for shift, _ in shifts:
-            speed = shift / dt
-            inliers = inliers_for(speed, _POSITION_ERROR)
-            if (len(inliers) < 2 or inliers[0][0] > _GROUND_MAX_GAP_S
-                    or inliers[-1][0] - inliers[0][0] < 0.012):
+    seeds = dict.fromkeys(round(shift / dt) for dt, shifts in baselines for shift, _ in shifts)
+    for speed in seeds:
+        inliers = inliers_for(speed, _POSITION_ERROR)
+        if (len(inliers) < 2 or inliers[0][0] > _GROUND_MAX_GAP_S
+                or inliers[-1][0] - inliers[0][0] < 0.012):
+            continue
+        fit = median(shift / age for age, shift, _ in inliers)
+        spread = max(abs(shift / age - fit) for age, shift, _ in inliers)
+        sources = Counter(source for _, _, modes in inliers for source in modes)
+        shared = sum("floor" in modes and ("lamp" in modes or "coin" in modes)
+                     or "lamp" in modes and "coin_unique" in modes for _, _, modes in inliers)
+        landmark = max(sources["floor"], sources["lamp"])
+        rank = (landmark >= 2, len(inliers), shared, sources["floor"],
+                sources["lamp"] + sources["floor"] + sources["coin"])
+        residual = median(abs(shift - fit * age) for age, shift, _ in inliers)
+        fits.append((rank, residual, sources, _Fit(fit, len(inliers), spread)))
+
+    raw = None
+    ambiguous = False
+    conflict = False
+    landmark_contradiction = False
+    if fits:
+        rank, _, sources, best = max(fits, key=lambda item: (item[0], -item[1]))
+        for other_rank, _, other_sources, other in fits:
+            if abs(other.speed - best.speed) <= 100:
                 continue
-            fit = median(shift / age for age, shift, _ in inliers)
-            spread = max(abs(shift / age - fit) for age, shift, _ in inliers)
-            sources = Counter(source for _, _, modes in inliers for source in modes)
-            shared = sum(len(modes) > 1 for _, _, modes in inliers)
-            landmark = max(sources["floor"], sources["lamp"])
-            rank = (landmark >= 2, len(inliers), shared, sources["floor"], sum(sources.values()))
-            residual = median(abs(shift - fit * age) for age, shift, _ in inliers)
-            fits.append((rank, residual, sources, _Fit(fit, len(inliers), spread)))
+            # Repeated false columns can agree with a lamp at harmonic
+            # intervals. Only distinct coin matches count as cross-evidence.
+            if max(rank[2], other_rank[2]) == 0 and not (sources["floor"] or other_sources["floor"]):
+                if ((sources["lamp"] >= 2 and other_sources["coin"] >= 2 and other_sources["coin_unique"])
+                        or (sources["coin"] >= 2 and sources["coin_unique"] and other_sources["lamp"] >= 2)):
+                    conflict = True
+            ambiguous |= other_rank == rank
+        if not (ambiguous or conflict) and (rank[0] or best.samples >= 3):
+            raw = _Fit(best.speed, best.samples, best.spread,
+                       renew_prior=rank[0] or bool(sources["coin_unique"]))
+            landmark_contradiction = (prior is not None and abs(raw.speed - prior) > 140
+                                      and (sources["floor"] >= 2 or rank[2] > 0))
 
     if prior is not None:
         # A render step can shift the newest sample for every time baseline.
-        # Retain a recent rate only while new long-baseline displacements
-        # continue to support it. Discard short-only agreement.
-        aligned = [item for item in inliers_for(prior, 10.0) if item[0] >= 0.055]
+        # Hold a recent rate through that noise only while fresh long lags
+        # still support it. Ambiguous coin peaks cannot renew that memory.
+        aligned = [item for item in inliers_for(prior, 10.0)
+                   if item[0] >= 0.055 and (not conflict or item[2] & {"floor", "coin"})]
         if (len(aligned) >= 2 and aligned[-1][0] >= 0.095
-                and aligned[-1][0] - aligned[0][0] >= 0.015):
+                and aligned[-1][0] - aligned[0][0] >= 0.015
+                and not landmark_contradiction):
             latest = median([prior, prior, *(shift / age for age, shift, _ in aligned[-2:])])
             spread = max(abs(shift / age - latest) for age, shift, _ in aligned)
-            coin_agreement = sum("coin" in modes for _, _, modes in aligned) >= 2
-            conflicting_lamp = any(
-                sources["lamp"] >= 2 and sources["floor"] == 0 and rank[2] == 0
-                and abs(other.speed - latest) > 140 for rank, _, sources, other in fits
-            )
-            if not (coin_agreement and conflicting_lamp):
-                return _Fit(latest, len(aligned), spread), False
-
-    if not fits:
-        return None, False
-    rank, _, sources, best = max(fits, key=lambda item: (item[0], -item[1]))
-    for other_rank, _, other_sources, other in fits:
-        if abs(other.speed - best.speed) <= 100:
-            continue
-        if other_rank == rank:
-            return None, bool(sources["lamp"] or other_sources["lamp"])
-        # One plausible moving contour cannot validate itself while a
-        # distinct coin pattern independently measures a different speed.
-        if rank[2] == other_rank[2] == 0 and not (sources["floor"] or other_sources["floor"]):
-            if ((sources["lamp"] >= 2 and other_sources["coin"] >= 2)
-                    or (sources["coin"] >= 2 and other_sources["lamp"] >= 2)):
-                return None, True
-    if (not rank[0] and best.samples < 3) or (prior is not None and abs(best.speed - prior) > 140):
-        return None, False
-    return best, False
+            valid_sources = {"floor", "coin_unique"} if conflict else {"floor", "lamp", "coin_unique"}
+            distinct = sum(bool(modes & valid_sources) for _, _, modes in aligned)
+            renew = distinct >= 2 or (raw is not None and abs(raw.speed - prior) <= 140 and raw.renew_prior)
+            return _Fit(latest, len(aligned), spread, renew_prior=renew), conflict
+        if raw is not None and abs(raw.speed - prior) > 140:
+            return None, False
+    return raw, conflict or (ambiguous and any(sources["lamp"] for _, _, sources, _ in fits))
 
 
 @dataclass
@@ -321,7 +332,7 @@ class CliffForecaster:
             if len(consistent) >= 2 and consistent[-1][0] - consistent[0][0] >= 0.023:
                 recent_rate = median(rate for _, rate in consistent)
         fit, motion_conflict = _fit_motion(self._frames, now, recent_rate)
-        if fit:
+        if fit and fit.renew_prior:
             self._rates.append((ts.t, fit.speed))
         self._frames.append(now)
 
