@@ -27,6 +27,7 @@ from coinrush.bot.flight_log import (
     lamp_omitted_encounters,
     lamp_planning_example_text,
     lamp_planning_text,
+    rush_planning_text,
     summarize_runs,
 )
 from coinrush.bot.lamp_flight import release_flight_metrics
@@ -711,9 +712,13 @@ def _print_lamp_report(summary: dict) -> None:
             record["run_dir"] or record["timestamp"], record["lamp_evidence"],
             suspected_fall=record["death_cause"] in ("fell_in_cliff", "fell_in_cliff_after_grapple"),
         )
+        print(f"    {rush_planning_text(record['rush_planning'])}")
     for observation in summary["unfinished_lamp_observations"]:
         label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
         _print_lamp_evidence(label, observation["lamp_evidence"])
+    for observation in summary["unfinished_rush_observations"]:
+        label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
+        print(f"  {label} | {rush_planning_text(observation['rush_planning'])}")
 
 
 def cmd_run_report(
@@ -1076,7 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
-    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯遭遇、松爪高度与通过证据")
+    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯证据与 RUSH 预测起跳记录")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")

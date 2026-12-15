@@ -11,8 +11,8 @@ import tkinter as tk
 from tkinter import ttk
 
 from coinrush.bot.auto_start import AUTO_START_ROUNDS
-from coinrush.bot.config import LAMP_PLANNING_LABELS, lamp_planning_mode
-from coinrush.bot.flight_log import is_ranked_run, lamp_planning_example_text, lamp_planning_text
+from coinrush.bot.config import LAMP_PLANNING_LABELS, RUSH_PLANNING_LABELS, lamp_planning_mode, rush_planning_mode
+from coinrush.bot.flight_log import is_ranked_run, lamp_planning_example_text, lamp_planning_text, rush_planning_text
 from coinrush.config import AppConfig
 from coinrush.gui_session import MANUAL_ROUNDS, GuiServices, RunRequest, WindowStatus
 
@@ -145,6 +145,7 @@ class Console:
         self.session_result = ""
         self.session_error = ""
         self.lamp_live_notes: list[str] = []
+        self.rush_live_notes: list[str] = []
         self.scale = float(root.tk.call("tk", "scaling")) / (96 / 72)
         self._style()
         root.title("COIN RUSH · 跑局控制台")
@@ -337,17 +338,12 @@ class Console:
         save = ttk.Checkbutton(run_row, text="保存局报", variable=self.save, style="Options.TCheckbutton")
         save.pack(side="left")
         self.option_widgets.append(save)
-        lamp_row = ttk.Frame(options, style="Panel.TFrame")
-        lamp_row.pack(fill="x", pady=(0, self.px(8)))
-        ttk.Label(lamp_row, text="接灯", width=6, style="Caption.TLabel").pack(side="left")
-        self.lamp_picker = ttk.Combobox(
-            lamp_row, values=tuple(LAMP_PLANNING_LABELS.values()), state="readonly",
-            width=16, style="Rounds.TCombobox",
+        self.lamp_picker = self._planning_picker(
+            options, "接灯", LAMP_PLANNING_LABELS, lamp_planning_mode(self.cfg.bot.lamp_planning),
         )
-        self.lamp_picker.set(LAMP_PLANNING_LABELS[lamp_planning_mode(self.cfg.bot.lamp_planning)])
-        self.lamp_picker.bind("<MouseWheel>", self._wheel_round_picker)
-        self.lamp_picker.pack(side="left")
-        self.option_widgets.append(self.lamp_picker)
+        self.rush_picker = self._planning_picker(
+            options, "RUSH预测", RUSH_PLANNING_LABELS, rush_planning_mode(self.cfg.bot.rush_planning),
+        )
         self.mode_hint = self._wrapped(options)
         self._mode_hint()
 
@@ -357,6 +353,7 @@ class Console:
         self.window_note = self._wrapped(live, pady=(self.px(5), 0))
         self.session_note = self._wrapped(live, style="Card.TLabel", pady=(self.px(5), 0))
         self.lamp_live = self._wrapped(live, pady=(self.px(5), 0))
+        self.rush_live = self._wrapped(live, pady=(self.px(5), 0))
         buttons = ttk.Frame(live, style="Panel.TFrame")
         buttons.pack(anchor="w", pady=(self.px(11), 0))
         self.start_button = ttk.Button(buttons, text="开始", style="Primary.TButton", command=self.start)
@@ -481,6 +478,19 @@ class Console:
         self.tabs.select(self.history_page)
         self.tree.selection_set(str(index))
         self.tree.see(str(index))
+
+    def _planning_picker(self, options, title, labels, mode) -> ttk.Combobox:
+        row = ttk.Frame(options, style="Panel.TFrame")
+        row.pack(fill="x", pady=(0, self.px(8)))
+        ttk.Label(row, text=title, width=9, style="Caption.TLabel").pack(side="left")
+        picker = ttk.Combobox(
+            row, values=tuple(labels.values()), state="readonly", width=16, style="Rounds.TCombobox",
+        )
+        picker.set(labels[mode])
+        picker.bind("<MouseWheel>", self._wheel_round_picker)
+        picker.pack(side="left")
+        self.option_widgets.append(picker)
+        return picker
 
     def _wheel_round_picker(self, event) -> str:
         self._wheel(event)
@@ -620,6 +630,7 @@ class Console:
         if planning is not None:
             for example in planning["examples"]:
                 detail += f"\n  {lamp_planning_example_text(example)}"
+        detail += f"\n{rush_planning_text(row.get('rush_planning'))}"
         if review:
             detail += f"\n复核原因　{review}"
         source = SOURCES.get(row.get("selected_source"))
@@ -632,9 +643,11 @@ class Console:
             return
         selected_label = self.lamp_picker.get()
         lamp_mode = next((mode for mode, label in LAMP_PLANNING_LABELS.items() if label == selected_label), "off")
+        rush_label = self.rush_picker.get()
+        rush_mode = next((mode for mode, label in RUSH_PLANNING_LABELS.items() if label == rush_label), "off")
         request = RunRequest(
             self.mode.get() == "auto", int(self.rounds.get()), self.save.get(), self.window.target,
-            lamp_planning=lamp_mode,
+            lamp_planning=lamp_mode, rush_planning=rush_mode,
         )
         try:
             self.controls = self.services.create_controls(request)
@@ -647,6 +660,8 @@ class Console:
         self.session_error = self.session_result = ""
         self.lamp_live_notes = [f"接灯 {LAMP_PLANNING_LABELS[lamp_mode]}"]
         self.lamp_live.configure(text=self.lamp_live_notes[0])
+        self.rush_live_notes = [f"RUSH预测 {RUSH_PLANNING_LABELS[rush_mode]}"]
+        self.rush_live.configure(text=self.rush_live_notes[0])
         self.session_note.configure(foreground=TEXT, text=(
             "切回游戏结算页，等待识别后开局。" if request.auto_start
             else f"切回游戏后按 {self.cfg.hotkeys.toggle.upper()} 开始。"
@@ -730,6 +745,14 @@ class Console:
                 self.lamp_live_notes.append(message.removeprefix("[接灯提示] "))
                 self.lamp_live.configure(text="\n".join(self.lamp_live_notes))
                 continue
+            elif message.startswith("[RUSH预测] "):
+                self.rush_live_notes[0] = f"RUSH预测 {message.removeprefix('[RUSH预测] ')}"
+                self.rush_live.configure(text="\n".join(self.rush_live_notes))
+                continue
+            elif message.startswith("[RUSH预测提示] "):
+                self.rush_live_notes.append(message.removeprefix("[RUSH预测提示] "))
+                self.rush_live.configure(text="\n".join(self.rush_live_notes))
+                continue
             if not self.session_error and not self.session_result:
                 self.session_note.configure(text=message, foreground=TEXT)
 
@@ -747,6 +770,9 @@ class Console:
             if self.lamp_live_notes:
                 self.lamp_live_notes[0] = f"上次{self.lamp_live_notes[0]}"
                 self.lamp_live.configure(text="\n".join(self.lamp_live_notes))
+            if self.rush_live_notes:
+                self.rush_live_notes[0] = f"上次{self.rush_live_notes[0]}"
+                self.rush_live.configure(text="\n".join(self.rush_live_notes))
             if not self.closing:
                 if self.history_job is None:
                     self.refresh()

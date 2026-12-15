@@ -92,14 +92,16 @@ def test_gui_manual_start_waits_for_hotkey(monkeypatch):
     services.run(manual, services.create_controls(manual), lambda _message: None)
     args, kwargs = calls[0]
     assert not args[1].auto_restart and args[1].save_run_logs
-    assert args[1].lamp_planning == "shadow"
+    assert args[1].lamp_planning == args[1].rush_planning == "shadow"
     assert not args[4].is_active
     assert kwargs["manual_limit"] == 2
 
-    experimental = replace(manual, lamp_planning="active")
+    experimental = replace(manual, rush_planning="active", save=False)
     services.run(experimental, services.create_controls(experimental), lambda _message: None)
-    assert calls[1][0][1].lamp_planning == "active"
-    assert cfg.bot.lamp_planning == "shadow"
+    bot = calls[1][0][1]
+    assert bot.rush_planning == "active" and bot.lamp_planning == "shadow"
+    assert not (bot.save_run_logs or bot.save_death_clip or bot.save_event_clips)
+    assert cfg.bot.rush_planning == "shadow"
 
 
 def test_settlement_queues_plain_refresh_and_discards_stale_recheck():
@@ -118,6 +120,7 @@ def test_settlement_queues_plain_refresh_and_discards_stale_recheck():
 
     ui = Console.__new__(Console)
     ui.lamp_live_notes = []
+    ui.rush_live_notes = []
     ui.run_job = run_job
     ui.history_job = history_job
     ui.history_refresh_pending = False
@@ -228,6 +231,11 @@ def test_history_shows_selected_lamp_counts_without_retaining_encounters(tmp_pat
             ],
         },
     }
+    meta["run_stats"]["rush_planning"] = {
+        "schema_version": 1, "mode": "active", "status": "ready",
+        "recommended_jumps": 3, "recommended_waits": 7, "jump_inputs": 4, "waits": 6,
+        "jump_interventions": 2, "wait_interventions": 3,
+    }
     meta_file.write_text(json.dumps(meta), encoding="utf-8")
     cfg = AppConfig()
     cfg.recording.dir = str(tmp_path)
@@ -244,6 +252,7 @@ def test_history_shows_selected_lamp_counts_without_retaining_encounters(tmp_pat
     ui._show_details()
     assert "吊灯" not in labels[-1]
     assert "接灯记录未知" in labels[-1]
+    assert "RUSH预测记录未知" in labels[-1]
     ui.tree.selection = lambda: (indices[folder.name],)
     ui._show_details()
     details, = [line for line in labels[-1].splitlines() if "吊灯" in line]
@@ -252,6 +261,8 @@ def test_history_shows_selected_lamp_counts_without_retaining_encounters(tmp_pat
     assert "确认通过 2 / 未确认 1" in details
     assert "动态接灯（实验） | 建议提前松手 2 次 | 成功发送 1 次" in labels[-1]
     assert "relay · visible_next_lamp · 目标 720 px" in labels[-1]
+    assert "RUSH预测实验" in labels[-1] and "实际 起跳 4 次 / 等待 6 段" in labels[-1]
+    assert "干预 起跳 2 次 / 等待 3 段" in labels[-1]
 
 
 def _until(root, predicate):
@@ -336,6 +347,9 @@ def _exercise_hidden_console(tmp_path, scale):
             seen.append(request)
             ready.set()
             report("Fake 后台已启动")
+            if request.rush_planning == "active":
+                report("[RUSH预测] RUSH预测实验")
+                report("[RUSH预测提示] Fake 降级提示")
             if controls.stop_event.wait(4):
                 stopped.set()
 
@@ -372,6 +386,9 @@ def _exercise_hidden_console(tmp_path, scale):
         manual_mode, auto_mode = ui.option_widgets[:2]
         picker = ui.round_picker
         lamp_picker = ui.lamp_picker
+        rush_picker = ui.rush_picker
+        assert rush_picker.get() == "仅评估" and rush_picker.instate(["readonly", "!disabled"])
+        assert rush_picker.cget("values") == ("关闭", "仅评估", "RUSH预测实验")
         assert lamp_picker.get() == "仅评估" and lamp_picker.instate(["readonly", "!disabled"])
         assert lamp_picker.cget("values") == ("原策略", "仅评估", "动态接灯（实验）")
         assert ui.mode.get() == "manual" and picker.get() == "1"
@@ -387,6 +404,9 @@ def _exercise_hidden_console(tmp_path, scale):
         canvas.yview_moveto(0)
         picker.event_generate("<MouseWheel>", delta=-120)
         assert picker.get() == "2" and canvas.yview()[0] > 0
+        canvas.yview_moveto(0)
+        rush_picker.event_generate("<MouseWheel>", delta=-120)
+        assert rush_picker.get() == "仅评估" and canvas.yview()[0] > 0
         manual_mode.invoke()
         assert picker.get() == "2"
         auto_mode.invoke()
@@ -410,11 +430,12 @@ def _exercise_hidden_console(tmp_path, scale):
         assert "无法启用热键" in ui.session_note.cget("text")
         cfg.hotkeys = configured_hotkeys
         lamp_picker.current(2)
+        rush_picker.current(2)
         ui.start_button.invoke()
         _until(root, ready.is_set)
         ui.start()
         assert len(seen) == 1 and seen[0].auto_start and seen[0].rounds == 20
-        assert seen[0].lamp_planning == "active"
+        assert seen[0].lamp_planning == seen[0].rush_planning == "active"
         assert all(widget.instate(["disabled"]) for widget in ui.option_widgets)
         assert ui.controls.is_active
         ui.toggle()
@@ -426,11 +447,15 @@ def _exercise_hidden_console(tmp_path, scale):
         assert picker.instate(["readonly", "!disabled"]) and picker.get() == "20"
         assert lamp_picker.instate(["readonly", "!disabled"])
         assert "上次接灯 动态接灯（实验）" in ui.lamp_live.cget("text")
+        assert rush_picker.instate(["readonly", "!disabled"])
+        assert "RUSH预测实验" in ui.rush_live.cget("text") and "Fake 降级提示" in ui.rush_live.cget("text")
         lamp_picker.current(0)
+        rush_picker.current(0)
         stopped.clear()
         ui.start_button.invoke()
         _until(root, lambda: len(seen) == 2)
-        assert seen[1].lamp_planning == "off" and cfg.bot.lamp_planning == "shadow"
+        assert seen[1].lamp_planning == seen[1].rush_planning == "off"
+        assert cfg.bot.lamp_planning == cfg.bot.rush_planning == "shadow"
     finally:
         ui.close()
         assert all(widget.instate(["disabled"]) for widget in ui.option_widgets)

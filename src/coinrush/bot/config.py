@@ -12,6 +12,12 @@ LAMP_PLANNING_LABELS: dict[LampPlanningMode, str] = {
     "shadow": "仅评估",
     "active": "动态接灯（实验）",
 }
+RushPlanningMode = Literal["off", "shadow", "active"]
+RUSH_PLANNING_LABELS: dict[RushPlanningMode, str] = {
+    "off": "关闭",
+    "shadow": "仅评估",
+    "active": "RUSH预测实验",
+}
 LAMP_EXAMPLES_PER_ACTION = 8
 LAMP_EXAMPLE_TEXT_LIMIT = 120
 
@@ -23,6 +29,11 @@ def lamp_planning_mode(value: object) -> LampPlanningMode:
     if value == "shadow":
         return "shadow"
     return "off"
+
+
+def rush_planning_mode(value: object) -> RushPlanningMode:
+    """Require an exact opt-in to RUSH prediction control."""
+    return lamp_planning_mode(value)
 
 
 @dataclass
@@ -86,3 +97,4 @@ class BotConfig:
     max_events_per_run: int = 8
     save_lamp_evidence: bool = True
     lamp_planning: LampPlanningMode = "shadow"
+    rush_planning: RushPlanningMode = "shadow"
