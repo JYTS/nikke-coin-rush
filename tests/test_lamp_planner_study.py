@@ -8,7 +8,7 @@ import pytest
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import ActionDecision
 from coinrush.bot.tracker import TrackedState
-from coinrush.cli import main
+from coinrush.cli import build_parser, main
 from coinrush.sim import lamp_routes as lab
 from coinrush.sim.physics import SimWorld, SwingReleaseCurve
 from coinrush.vision.config import VisionConfig
@@ -230,6 +230,13 @@ def test_cli_loads_explicit_library_only_for_dynamic(observed_policy, tmp_path, 
     report = json.loads(capsys.readouterr().out)
     assert report["lamp_library_samples"] == 0
     assert [inst.enables for inst in observed_policy.instances] == [[], [], [((), True)]] * 3
+
+
+@pytest.mark.parametrize("flag", ["--l", "--la"])
+def test_cli_preserves_launch_abbreviations(flag):
+    args = build_parser().parse_args(["lamp-routes", flag, "735"])
+    assert args.launch == 735
+    assert args.lamp_library is None
 
 
 @pytest.mark.parametrize("options", [

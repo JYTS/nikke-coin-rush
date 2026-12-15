@@ -1099,7 +1099,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
     lr_p.add_argument(
-        "--launch", type=int, choices=(*lamp_routes.LAUNCH_SPEEDS, lamp_routes.HEIGHT_STUDY_EXTRA_LAUNCH),
+        "--launch", "--la", "--l", type=int, choices=(*lamp_routes.LAUNCH_SPEEDS, lamp_routes.HEIGHT_STUDY_EXTRA_LAUNCH),
         help="仅运行指定的固定上抛速度，905 用于 --height-study 或 --planner-study",
     )
     lr_modes = lr_p.add_mutually_exclusive_group()
