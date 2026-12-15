@@ -12,7 +12,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-_MAX_FRAME_GAP_S = 0.060
+_MAX_FRAME_GAP_S = 0.060 + 1e-9  # Allow subtraction roundoff on microsecond capture timestamps.
 
 
 @dataclass(frozen=True)

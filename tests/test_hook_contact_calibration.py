@@ -75,14 +75,20 @@ def test_visible_extension_requires_ten_pixels(extension_px, confirmed):
 
 
 @pytest.mark.parametrize(
-    ("first_s", "second_s", "confirmed"),
-    [(0.030, 0.060, True), (0.450, 0.480, False), (0.030, 0.450, False)],
+    ("action_s", "first_s", "second_s", "confirmed"),
+    [
+        (0.0, 0.030, 0.060, True),
+        (0.0, 0.450, 0.480, False),
+        (0.0, 0.030, 0.450, False),
+        (1.0, 1.060000, 1.090, True),
+        (1.0, 1.060001, 1.090, False),
+    ],
 )
-def test_visibility_requires_short_capture_gaps(first_s, second_s, confirmed):
+def test_visibility_requires_short_capture_gaps(action_s, first_s, second_s, confirmed):
     a = RopeSegment((490, 405), (560, 321))
     b = RopeSegment((490, 405), (610, 261))
     result = first_visible_extension((
-        RopeFrame(10, 0.0, None),
+        RopeFrame(10, action_s, None),
         RopeFrame(11, first_s, a),
         RopeFrame(12, second_s, b),
     ))
