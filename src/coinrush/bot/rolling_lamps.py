@@ -85,9 +85,9 @@ class _CurrentHookHint(CliffActionHint):
         hint = self.current()
         return hint is not None and hint.matches(action)
 
-    def prefers_delay(self, action: CliffAction) -> bool:
+    def prefers_delay(self, lamp: Chandelier, delay: float) -> bool:
         hint = self.current()
-        return hint is not None and self.space_is_up() and hint.prefers_delay(action)
+        return hint is not None and self.space_is_up() and hint.prefers_delay(lamp, delay)
 
 
 class HistoricalHooks:
@@ -282,10 +282,12 @@ class HistoricalHooks:
                    and abs(lamp.anchor_y - hint.anchor_y) <= 12.0]
         if len(targets) != 1:
             return None
-        target_px = targets[0].dist_px
+        target = targets[0]
+        target_px = target.dist_px
         times = [(target_px - shot_px) / ts.vx_px_s for shot_px in hint.historical_shot_px]
         if min(times) < -_WINDOW_PAD_S or max(times) > _HORIZON_S:
             return None
         center = median(times)
         return CliffActionHint(target_px, max(0.0, center - _WINDOW_PAD_S),
-                               min(_HORIZON_S, center + _WINDOW_PAD_S), len(times), shot_times_s=tuple(times))
+                               min(_HORIZON_S, center + _WINDOW_PAD_S), len(times),
+                               shot_times_s=tuple(times), target_lamp=target)

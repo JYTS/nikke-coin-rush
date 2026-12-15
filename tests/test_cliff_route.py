@@ -8,7 +8,7 @@ from types import ModuleType
 import pytest
 
 from coinrush.bot import falling_relay
-from coinrush.bot.cliff_actions import CliffActionHint, CliffActionPlanner
+from coinrush.bot.cliff_actions import CliffAction, CliffActionHint, CliffActionPlanner
 from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_layout import LampFeature, LampSample
@@ -1370,22 +1370,44 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         assert active.last_cliff_action_plan is None
 
 
+def _relay_history_index(query, distances, *, unique_target=True, near_failure=False):
+    routes = [
+        ObservedRoute(
+            f"run-20261215-21595{i}", "cliff-001", "landed",
+            (RouteCheckpoint(0.10, replace(query, lamp_px=distance)),),
+            (RouteAction("hook", 0.10, query.feet_y, query.vy_px_s, distance, unique_visible_target=unique_target),
+             RouteAction("release", 0.50, 330, -250, None)),
+            RouteEvidence(("tail",), True, True, 0.8, 1.0, (0.10,), 0.9, (), "sustained_landing"),
+        ) for i, distance in enumerate(distances)
+    ]
+    if near_failure:
+        routes.append(replace(routes[0], route_id="cliff-002", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20261215-220000-2", outcome="fell"))
+    routes.append(replace(routes[0], run_id="run-20260231-220000", outcome="fell"))
+    return SuccessRouteIndex(tuple(routes))
+
+
 @pytest.mark.parametrize("history_case", [
-    "agreed", "insufficient", "near_failure", "ambiguous", "scene_change", "no_wide_spacing", "template_only",
+    "agreed", "tail_frame", "slow_frame", "insufficient", "near_failure", "ambiguous", "scene_change",
+    "no_wide_spacing", "template_only",
 ])
 def test_historical_hook_wait_changes_only_the_verified_active_key_edge(forecast, history_case):
-    speed, feet, target = 650.0, 380.0, 185.0
+    speed, feet, vy, target = 650.0, 355.0, -20.0, 170.0
+    previous_s = 0.016
+    next_s = {"tail_frame": 0.031, "slow_frame": 0.047}.get(history_case, previous_s)
     release_t = 0.115
     frames = [
-        replace(_frame(tick, feet + 1700 * offset**2, 3400 * offset,
+        replace(_frame(tick, feet + vy * offset + 1700 * offset**2, vy + 3400 * offset,
                        max(_VISION.playfield_x1 + 4 - _REF, edge - speed * offset),
-                       (_lamp(target - speed * offset),) if tick >= 8 else ()), vx_px_s=speed)
+                       (_lamp(target - speed * offset, 235),) if tick >= 8 else ()),
+                t=0.2 + offset, vx_px_s=speed)
         for tick, offset, edge in (
-            (7, -_DT, -22 if history_case == "scene_change" else -170),
+            (7, -previous_s, -22 if history_case == "scene_change" else -170),
             (8, 0.0, -170),
-            (9, _DT, -170),
+            (9, next_s, -170),
         )
     ]
+
     def build(ts):
         frame = _Forecast(speed_px_s=speed, visible=ts.valid_chandeliers, observed_lamps=2,
                           evidence_source="observed", spacing_px=(425, 435))
@@ -1399,21 +1421,12 @@ def test_historical_hook_wait_changes_only_the_verified_active_key_edge(forecast
     ts = frames[1]
     query = RouteQuery.from_tracked(ts, "relay", since_release_s=ts.t - release_t, vision=_VISION)
     assert query is not None
-    historical_distances = (168, 169, 170) if history_case != "insufficient" else (168, 170)
-    routes = [
-        ObservedRoute(
-            f"run-20261215-21595{i}", "cliff-001", "landed",
-            (RouteCheckpoint(0.10, replace(query, lamp_px=distance)),),
-            (RouteAction("hook", 0.10, feet, 0, distance, unique_visible_target=history_case != "ambiguous"),
-             RouteAction("release", 0.50, 330, -250, None)),
-            RouteEvidence(("tail",), True, True, 0.8, 1.0, (0.10,), 0.9, (), "sustained_landing"),
-        ) for i, distance in enumerate(historical_distances)
-    ]
-    if history_case == "near_failure":
-        routes.append(replace(routes[0], route_id="cliff-002", outcome="fell"))
-    routes.append(replace(routes[0], run_id="run-20261215-220000-2", outcome="fell"))
-    routes.append(replace(routes[0], run_id="run-20260231-220000", outcome="fell"))
-    index = SuccessRouteIndex(tuple(routes))
+    old_target = round(target - speed * previous_s)
+    historical_distances = (old_target - 1, old_target, old_target + 1)
+    if history_case == "insufficient":
+        historical_distances = historical_distances[:2]
+    index = _relay_history_index(query, historical_distances, unique_target=history_case != "ambiguous",
+                                 near_failure=history_case == "near_failure")
     cfg = BotConfig(dist_jitter_px=0.0)
     outcomes = {}
     for mode in ("off", "shadow", "active"):
@@ -1444,14 +1457,76 @@ def test_historical_hook_wait_changes_only_the_verified_active_key_edge(forecast
     off, shadow, active = (outcomes[mode] for mode in ("off", "shadow", "active"))
     assert off[0] == shadow[0] and off[2] == shadow[2]
     assert off[0][1].reason == "grapple_chandelier"
-    if history_case == "agreed":
+    if history_case in ("agreed", "tail_frame", "slow_frame"):
         assert not active[0][1].desired_space_down
         assert active[0][2].reason == "grapple_chandelier"
         assert shadow[1].reason == "historical_hook_wait"
         assert active[1] == replace(shadow[1], applied=True)
+        assert active[1].window_end_s == pytest.approx(0.050)
     else:
         assert active[0] == off[0]
         assert shadow[1].reason != "historical_hook_wait"
+
+
+def test_historical_wait_keeps_current_shot_when_fast_frame_overstates_remaining_window():
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    speed, feet, vy, dt = 650.0, 340.0, 250.0, 0.016
+    lamp = _lamp(165, 235)
+    ts = replace(_frame(8, feet, vy, -73, (lamp,)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(lamp,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (lamp,))
+    hook, _ = route.air_plan(frame, lamp, 0.0)
+    assert hook.reason == "hook_window_open"
+    usual = route._windows(frame, feet, vy, 0.0, (0.0, dt, 2 * dt))[0]
+    assert usual.start == 0.0 and usual.end == 2 * dt
+    assert route._safe_to_wait(frame, lamp, replace(usual, start=dt))
+    delayed_y, delayed_vy = route._fall(feet, vy, 0.050)
+    assert route._verified_contact(frame, delayed_y, delayed_vy, 0.050, speed=None) is None
+
+    hint = CliffActionHint(lamp.dist_px, 0.0, 0.04, 3, shot_times_s=(dt,) * 3, target_lamp=lamp)
+    planner = CliffActionPlanner(route, lambda *_: hint)
+    assert planner.historical_hook_wait(frame, lamp, since_release_s=0.1) is None
+
+
+@pytest.mark.parametrize("ordinary_distance", [165, 192])
+def test_historical_wait_checks_the_identity_of_the_ordinary_lamp(ordinary_distance):
+    route = CliffRoutePlanner(BotConfig(), _REF, -1080.0)
+    feet, vy, ordinary_top = (355.0, -20.0, 235) if ordinary_distance == 165 else (350.0, 20.0, 215)
+    speed, dt = 650.0, 0.025
+    historical = _lamp(165, 180)
+    ordinary = _lamp(ordinary_distance, ordinary_top)
+    ts = replace(_frame(8, feet, vy, -73, (historical, ordinary)), vx_px_s=speed)
+    forecast = _Forecast(speed_px_s=speed, spacing_px=(425, 435), evidence_source="observed",
+                         observed_lamps=2, visible=(ordinary,))
+    frame = _RouteFrame(ts, forecast, dt, feet, vy, (ordinary,))
+    hook, _ = route.air_plan(frame, ordinary, 0.0)
+    assert hook.reason == "hook_window_open"
+
+    priming = ts
+    if ordinary_distance == historical.dist_px:
+        # Lock the high lamp on an earlier frame before the two distances overlap.
+        priming = replace(_frame(8, feet, vy, -73, (_lamp(175.4, 180),)), t=ts.t - 0.016, vx_px_s=speed)
+    release_t = ts.t - 0.10
+    query = RouteQuery.from_tracked(priming, "relay", since_release_s=priming.t - release_t, vision=_VISION)
+    assert query is not None
+    history = HistoricalHooks(_VISION, _relay_history_index(query, (148, 149, 150)))
+    history.start_run("20261215-220000")
+    history.note_dispatch(release_t, ActionDecision(False, "AIRBORNE", "grapple_release"),
+                          space_pressed=False, space_released=True)
+    history.observe(priming)
+    if priming is not ts:
+        history.observe(ts)
+    hint = history(ts, "relay", ts.t - release_t)
+    assert hint.matches(CliffAction("hook", dt, dt, ordinary_distance))
+    assert hint.prefers_delay(historical, dt)
+    assert not hint.prefers_delay(ordinary, dt)
+
+    # The old distance-only comparison would have let this physically viable
+    # ordinary target wait even though the history refers to the other lamp.
+    distance_only = CliffActionHint(165, 0.0, 0.055, 3, shot_times_s=(dt,) * 3, target_lamp=ordinary)
+    assert CliffActionPlanner(route, lambda *_: distance_only).historical_hook_wait(frame, ordinary, 0.1)
+    assert CliffActionPlanner(route, history).historical_hook_wait(frame, ordinary, 0.1) is None
 
 
 @pytest.mark.parametrize(

@@ -38,13 +38,19 @@ if snapshot is not None:
 
 将数值库放在 `build/success-routes.json`。机器人在启用滚动策略后读取一次。缺库、坏库或开局时钟未确认时，由物理规划继续处理。实时查询以观察到的最后一个开局倒计时秒为截止时间，排除该秒及之后的记录。
 
-历史出钩帧必须能确认唯一可见目标。旧库缺少这项证据时可重新提取。三组独立成功均指向当前可见的同一盏灯、时间一致且附近无失败记录时，历史候选才可排序物理窗口。普通出钩目标在当前及接下来两帧均通过物理核验，且现有等待判据允许时，`active` 可以在同一次腾空中延后一帧。下一帧重新判断，`shadow` 记录这项建议。
+历史出钩帧必须能确认唯一可见目标。旧库缺少这项证据时可重新提取。三组独立成功均指向当前可见的同一盏灯、时间一致且附近无失败记录时，历史候选才可排序物理窗口。普通出钩目标必须与历史提示在当帧锁定的灯一致。验证窗口取 50 ms 与最近帧间隔两倍中的较大值，窗口内必须持续满足物理检查和等待判据。`active` 可以在同一次腾空中延后一帧，下一帧重新判断。`shadow` 记录这项建议。
 
-以下命令比较同一批只读帧上的原控制、影子评估、纯物理滚动及带历史提示的滚动。每个实验使用同样的随机种子与帧时钟。有独立核实的开局秒时，为该局传入 `--round-start 目录名=YYYYMMDD-HHMMSS`，并将截止秒设在开局秒或之前。目录名本身是落盘时间。开局时间缺失或无效的局只运行物理对照。通过 `--layouts` 提供的布局样本也按同一截止秒过滤。
+以下命令比较同一批只读帧上的原控制、影子评估、纯物理滚动及带历史提示的滚动。每个实验使用同样的随机种子与帧时钟。将截止秒设在独立核实的开局秒或之前。目录名本身是落盘时间。留空或传入无效开局时间时，该局只运行物理对照，并列入输出的 `physical_only_runs`。通过 `--layouts` 提供的布局样本也按同一截止秒过滤。
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path .\src).Path
-& 'D:\gemini-work\nikke-coin-rush\.venv\Scripts\python.exe' -B -X utf8 -m coinrush.bot.rolling_lamp_eval --index .\build\success-routes.json --before-group 20261215-220000 .\recordings\runs\run-20261215-221740
+$runDirectory = '.\recordings\runs\run-20261215-221740'
+$verifiedStart = Read-Host '输入已核实的开局秒 YYYYMMDD-HHMMSS，留空仅运行物理对照'
+$replayArgs = @('--index', '.\build\success-routes.json', '--before-group', '20261215-220000')
+if ($verifiedStart) {
+    $replayArgs += @('--round-start', "$(Split-Path -Leaf $runDirectory)=$verifiedStart")
+}
+& 'D:\gemini-work\nikke-coin-rush\.venv\Scripts\python.exe' -B -X utf8 -m coinrush.bot.rolling_lamp_eval @replayArgs $runDirectory
 ```
 
 ## 首版历史验证

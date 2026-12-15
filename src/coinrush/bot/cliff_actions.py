@@ -20,6 +20,10 @@ _SAMPLE_S = 0.040
 _MAX_SHOT_S = _HORIZON_S - 0.170  # Reserve the full claw simulation after a predicted input.
 _LANDING_CLEARANCE_PX = 18.0
 _MAX_RELEASE_PROJECTION_S = 0.425
+# A fast current frame does not bound the next frame's capture and inference.
+# Cover the 31 ms measured tail and a 50 ms stall before deferring a safe shot.
+_HOOK_WAIT_RESERVE_S = 0.050
+_HOOK_WAIT_SAMPLE_S = 0.008
 _MANUAL_BOOST_VY_PX_S = -150.0
 _RELEASE_VY_PAD_PX_S = 75.0
 # Manual release bounds from the fixed and height-based swing studies.
@@ -38,6 +42,7 @@ class CliffActionHint:
     window_end_s: float
     support: int
     shot_times_s: tuple[float, ...] = field(default=(), kw_only=True)
+    target_lamp: Chandelier | None = field(default=None, kw_only=True)
 
     def matches(self, action: CliffAction) -> bool:
         return (
@@ -48,10 +53,10 @@ class CliffActionHint:
             and self.window_start_s <= self.window_end_s
         )
 
-    def prefers_delay(self, action: CliffAction) -> bool:
-        delay = action.earliest_s
+    def prefers_delay(self, lamp: Chandelier, delay: float) -> bool:
         return (
-            self.matches(action) and len(self.shot_times_s) >= 3
+            self.target_lamp is lamp and self.matches(CliffAction("hook", delay, delay, lamp.dist_px))
+            and len(self.shot_times_s) >= 3
             and all(0.5 * delay < t <= 1.5 * delay for t in self.shot_times_s)
         )
 
@@ -221,19 +226,23 @@ class CliffActionPlanner:
             return None
         phase = "first_hook" if since_release_s is None else "relay"
         hint = self._hint_for(frame, phase, since_release_s)
-        if hint is None or not hint.prefers_delay(CliffAction("hook", dt, dt, lamp.dist_px)):
+        if hint is None or not hint.prefers_delay(lamp, dt):
             return None
         route = self._route
-        windows = route._windows(frame, frame.y, frame.vy, 0.0, (0.0, dt, 2 * dt))
+        reserve = max(2 * dt, _HOOK_WAIT_RESERVE_S)
+        samples = math.ceil(reserve / _HOOK_WAIT_SAMPLE_S)
+        step = reserve / samples
+        grid = (i * step for i in range(samples))
+        delays = tuple(sorted({*grid, dt, reserve}))
+        windows = route._windows(frame, frame.y, frame.vy, 0.0, delays, sample_s=step)
         if not windows:
             return None
         window = windows[0]
-        if window.lamp is not lamp or window.start != 0.0 or window.end < 2 * dt:
+        if window.lamp is not lamp or window.start != 0.0 or window.end < reserve:
             return None
-        delayed = replace(window, start=dt)
-        if not route._safe_to_wait(frame, lamp, delayed):
+        if not route._safe_to_wait(frame, lamp, replace(window, start=reserve)):
             return None
-        return route._window_plan(frame, "wait", "historical_hook_wait", delayed)
+        return route._window_plan(frame, "wait", "historical_hook_wait", replace(window, start=dt))
 
     def _relay(
         self, frame: _RouteFrame, center_y: float, delay: float, earliest: float, step: float,
