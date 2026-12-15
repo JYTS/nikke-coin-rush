@@ -1,6 +1,7 @@
 import json
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -54,6 +55,7 @@ def test_video_requires_contiguous_observed_landing():
     (route,), seen = _video_routes(frames, _CFG)
     assert seen == 1 and route.landing_at_s == 0.88
     assert route.confirmed_at_s >= 1.0
+    assert route.video_confirmed_s in {frame.t for frame in frames}
     assert _video_routes(frames[:22], _CFG)[0] == ()
     cut = replace(frames[20], perception=replace(frames[20].perception, state=GameState.LOADING))
     assert _video_routes([*frames[:20], cut, *frames[21:]], _CFG)[0] == ()
@@ -82,7 +84,7 @@ def test_visual_reference_has_one_source_and_no_recorded_actions(tmp_path):
 
 def test_same_video_query_waits_until_an_earlier_complete_route_is_observed():
     (route,), seen = _video_routes(_video_crossing(), _CFG)
-    later = replace(route, route_id="scene-002", video_start_s=8)
+    later = replace(route, route_id="scene-002", video_start_s=8, video_confirmed_s=8 + route.video_confirmed_s)
     library = VisualLibrary("visual-source-id", 30, 27, 27, seen, (route, later))
     point = next(pose for pose in route.poses if pose.feature is not None)
     with pytest.raises(ValueError, match="video timestamp"):
@@ -90,10 +92,27 @@ def test_same_video_query_waits_until_an_earlier_complete_route_is_observed():
     with pytest.raises(ValueError, match="source identity"):
         query_visual(library, point.feature, query_source_id="")
     assert query_visual(library, point.feature, query_source_id=library.source_id,
-                        query_at_s=route.confirmed_at_s).status == "fallback"
+                        query_at_s=route.video_confirmed_s).status == "fallback"
     references = query_visual(library, point.feature, query_source_id=library.source_id,
-                              query_at_s=route.confirmed_at_s + 0.04).references
+                              query_at_s=route.video_confirmed_s + 0.04).references
     assert [reference.route_id for reference in references] == [route.route_id]
+
+
+
+def test_same_video_confirmation_uses_absolute_pts_without_rounding(tmp_path):
+    (route,), seen = _video_routes(_video_crossing(), _CFG)
+    confirmation_pts = 38 / 30
+    route = replace(route, video_start_s=round(4 / 30, 4), confirmed_at_s=round(34 / 30, 4),
+                    video_confirmed_s=confirmation_pts)
+    library = VisualLibrary("one-video", 30, 39, 20, seen, (route,))
+    path = tmp_path / "visual.json"
+    path.write_text(json.dumps(_record(library)), encoding="utf-8")
+    loaded = load_visual_library(path)
+    point = next(pose for pose in route.poses if pose.feature is not None)
+    assert query_visual(loaded, point.feature, query_source_id=library.source_id,
+                        query_at_s=confirmation_pts).status == "fallback"
+    assert query_visual(loaded, point.feature, query_source_id=library.source_id,
+                        query_at_s=39 / 30).status == "weak_visual"
 
 
 class _FakeCapture:
@@ -125,19 +144,45 @@ def test_pts_jump_and_explicit_span_boundary_split_continuity():
         _verify_spans(False, ((1., 2.), (1.5, 3.)))
 
 
-@pytest.mark.parametrize("target", ["source_directory", "custom_archive"])
+@pytest.mark.parametrize("target", ["source_directory", "custom_archive", "named_archive"])
 def test_video_cli_protects_resolved_source_paths(tmp_path, monkeypatch, capsys, target):
-    archive = tmp_path / "external-archive"
+    archive = tmp_path / ("ReCoRdInGs" if target == "named_archive" else "external-archive")
     source = archive / "clips"
     source.mkdir(parents=True)
     video = source / "capture.mp4"
     video.touch()
     outdir = source if target == "source_directory" else archive
     output = outdir / "relative" / ".." / "routes.json"
-    archive_args = [] if target == "source_directory" else ["--archive-root", str(archive)]
+    archive_args = ["--archive-root", str(archive)] if target == "custom_archive" else []
     monkeypatch.setattr(sys, "argv", ["visual", str(video), "--continuous", *archive_args, "--output", str(output)])
     with pytest.raises(SystemExit) as error:
         main()
     assert error.value.code == 2
     assert "outside the source video directory" in capsys.readouterr().err
     assert not (outdir / "routes.json").exists()
+
+
+@pytest.mark.parametrize("named_alias", ["source", "output"])
+def test_video_cli_protects_lexical_recordings_ancestor(tmp_path, monkeypatch, capsys, named_alias):
+    archive = tmp_path / "physical-store"
+    clips = archive / "clips"
+    clips.mkdir(parents=True)
+    real_video = clips / "capture.mp4"
+    real_video.touch()
+    ancestor_alias = tmp_path / "recordings"
+    video = ancestor_alias / "clips" / real_video.name if named_alias == "source" else real_video
+    output = ancestor_alias / "routes.json" if named_alias == "output" else archive / "routes.json"
+    resolve = Path.resolve
+
+    def resolve_archive_alias(path, *args, **kwargs):
+        if path.is_relative_to(ancestor_alias):
+            path = archive / path.relative_to(ancestor_alias)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_archive_alias)
+    monkeypatch.setattr(sys, "argv", ["visual", str(video), "--continuous", "--output", str(output)])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert "outside the source video directory" in capsys.readouterr().err
+    assert not (archive / "routes.json").exists()

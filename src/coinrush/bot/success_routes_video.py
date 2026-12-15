@@ -27,7 +27,7 @@ from coinrush.vision.config import VisionConfig
 from coinrush.vision.detector import VisionDetector
 from coinrush.vision.types import GameState
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _MAX_NEIGHBORS = 3
 _MAX_LEAD_PX = 300
 _MAX_POSES = 96
@@ -51,6 +51,7 @@ class VisualRoute:
     video_start_s: float
     landing_at_s: float
     confirmed_at_s: float
+    video_confirmed_s: float
     obstacles: tuple[str, ...]
     poses: tuple[VisualPose, ...]
 
@@ -108,7 +109,7 @@ def query_visual(
     for route in library.routes:
         if same_source:
             assert query_at_s is not None
-            if round(route.video_start_s + route.confirmed_at_s, 4) >= round(query_at_s, 4):
+            if not route.video_confirmed_s < query_at_s:
                 continue
         best = None
         for pose in route.poses:
@@ -181,7 +182,7 @@ def _video_routes(states: Iterable[TrackedState | None], cfg: VisionConfig) -> t
             if any(pose.feature is not None for pose in poses):
                 routes.append(VisualRoute(
                     f"scene-{encounters:03}", round(start, 4), round(shore.landed - start, 4),
-                    round(t - start, 4), tuple(sorted(obstacles)), tuple(poses),
+                    round(t - start, 4), t, tuple(sorted(obstacles)), tuple(poses),
                 ))
             shore = start = None
         elif (not shore.on_gap and gap is None and p.has_ground_under_player) or len(poses) >= _MAX_POSES:
@@ -337,7 +338,13 @@ def main() -> None:
     source_path = args.video.resolve()
     protected = {source_path.parent, args.video.parent.resolve(), Path("recordings").resolve(),
                  *(root.resolve() for root in args.archive_root)}
-    if output is not None and any(output.is_relative_to(root) for root in protected):
+    for source in (args.video.absolute(), source_path):
+        protected.update(parent.resolve() for parent in source.parents if parent.name.casefold() == "recordings")
+    if output is not None and (
+        any(output.is_relative_to(root) for root in protected)
+        or any(parent.name.casefold() == "recordings" for path in (args.output.absolute(), output)
+               for parent in path.parents)
+    ):
         parser.error("the library must be outside the source video directory and recording archives")
     try:
         library = extract_visual_routes(source_path, continuous=args.continuous,
