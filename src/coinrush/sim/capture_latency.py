@@ -23,6 +23,9 @@ class _Frame:
     finished: float
     pixels: np.ndarray
 
+    def exceeds_age(self, consumed: float, max_age: float) -> bool:
+        return consumed - self.started > max_age
+
 
 class _Latest:
     """Hand off each captured frame at most once within the active generation."""
@@ -32,6 +35,8 @@ class _Latest:
         self._frame: _Frame | None = None
         self._generation = 0
         self._active = True
+        self.age_rejected = 0
+        self.timeouts = 0
 
     def begin(self) -> int | None:
         with self._condition:
@@ -60,14 +65,16 @@ class _Latest:
             while self._active and generation == self._generation:
                 now = perf_counter()
                 if now >= deadline:
+                    self.timeouts += 1
                     self._generation += 1
                     self._frame = None
                     self._condition.notify_all()
                     break
                 if self._frame is not None:
                     frame, self._frame = self._frame, None
-                    if now - frame.started <= max_age:
+                    if not frame.exceeds_age(now, max_age):
                         return frame, now
+                    self.age_rejected += 1
                 self._condition.wait(deadline - now)
         return None
 
@@ -118,7 +125,7 @@ def _compare(mode: str, capture_ms: float, render_fps: int) -> None:
     latest = _Latest()
     stop = Event()
     observations = []
-    timeouts = 0
+    sync_age_rejected = 0
 
     def grab(sequence: int) -> _Frame:
         delay_ms = max(4.0, capture_rng.normal(capture_ms, 2.0))
@@ -142,12 +149,14 @@ def _compare(mode: str, capture_ms: float, render_fps: int) -> None:
             while perf_counter() < origin + 3:
                 tick = perf_counter()
                 if producer is None:
-                    frame = grab(len(observations))
+                    frame = grab(len(observations) + sync_age_rejected)
                     consumed = perf_counter()
+                    if frame.exceeds_age(consumed, _MAX_AGE):
+                        sync_age_rejected += 1
+                        continue
                 else:
                     received = latest.take(_TIMEOUT, _MAX_AGE)
                     if received is None:
-                        timeouts += 1
                         continue
                     frame, consumed = received
                 work_ms = max(3.0, decision_rng.normal(8.5, 1.4))
@@ -165,12 +174,16 @@ def _compare(mode: str, capture_ms: float, render_fps: int) -> None:
                 if mode != "capture-paced":
                     _sleep_until(tick + _PERIOD)
         finally:
+            elapsed = perf_counter() - origin
             stop.set()
             latest.set_active(False)
             if producer is not None:
                 producer.result()
 
-    _summarize(mode, observations[5:], origin, render_fps, timeouts)
+    _summarize(
+        mode, observations, origin, render_fps, elapsed,
+        sync_age_rejected + latest.age_rejected, latest.timeouts,
+    )
 
 
 def _percentiles(seconds: list[float] | np.ndarray) -> str:
@@ -183,13 +196,18 @@ def _summarize(
     observations: list[_Observation],
     origin: float,
     render_fps: int,
+    elapsed: float,
+    age_rejected: int,
     timeouts: int,
 ) -> None:
-    if len(observations) < 2:
-        print(f"{mode} insufficient observations, timeouts={timeouts}")
+    totals = (
+        f"{mode} fps={len(observations) / elapsed:.1f} accepted={len(observations)} "
+        f"age_rejected={age_rejected} wait_timeouts={timeouts}"
+    )
+    if not observations:
+        print(f"{totals} no accepted decisions")
         return
     first, last = observations[0], observations[-1]
-    elapsed = last.decided - first.decided
     decisions = [sample.decided for sample in observations]
     capture_ids = {sample.sequence for sample in observations}
     first_by_presentation: dict[int, float] = {}
@@ -197,9 +215,9 @@ def _summarize(
         first_by_presentation.setdefault(
             sample.presentation, sample.decided - origin - sample.presentation / render_fps,
         )
+    interval = _percentiles(np.diff(decisions)) if len(decisions) > 1 else "n/a"
     print(
-        f"{mode} fps={(len(observations) - 1) / elapsed:.1f} "
-        f"decision_interval={_percentiles(np.diff(decisions))} "
+        f"{totals} decision_interval={interval} "
         f"start_to_consume={_percentiles([row.consumed - row.started for row in observations])} "
         f"end_to_consume={_percentiles([row.consumed - row.finished for row in observations])} "
         f"start_to_decision={_percentiles([row.decided - row.started for row in observations])} "
@@ -207,13 +225,12 @@ def _summarize(
         f"capture_repeat={len(observations) - len(capture_ids)} "
         f"capture_skip={last.sequence - first.sequence + 1 - len(capture_ids)} "
         f"present_repeat={len(observations) - len(first_by_presentation)} "
-        f"present_skip={last.presentation - first.presentation + 1 - len(first_by_presentation)} "
-        f"timeouts={timeouts}"
+        f"present_skip={last.presentation - first.presentation + 1 - len(first_by_presentation)}"
     )
 
 
 def main() -> None:
-    print("Synthetic timings in ms (P50/P95)")
+    print("Synthetic timings in ms (P50/P95 of accepted decisions)")
     for capture_ms, render_fps in ((10.7, 60), (13.5, 60), (13.5, 42)):
         print(f"capture={capture_ms:.1f} ms, source={render_fps} fps")
         for mode in ("sync", "consumer-paced", "capture-paced"):
