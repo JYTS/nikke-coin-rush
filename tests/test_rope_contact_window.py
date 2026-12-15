@@ -85,8 +85,12 @@ def test_projection_abstains_when_evidence_is_inadequate(change):
 
 def test_projection_abstains_on_retreat_or_excess_horizon():
     prev = extension(0.100, 590, 710, 635, 781)
-    retreat = extension(0.120, 600, 625, 622, 768)
-    extending = extension(0.120, 600, 739, 622, 768)
+    retreat = extension(0.120, 565, 690, 622, 768, idx=1)
+    extending = extension(0.120, 610, 739, 622, 768, idx=1)
+
+    default_window = project_contact(prev, extending)
+    assert default_window is not None
+    assert default_window.rope_s is not None
     assert project_contact(prev, retreat) is None
     assert project_contact(prev, extending, horizon_s=0.038) is None
 
