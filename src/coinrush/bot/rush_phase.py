@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from statistics import median
 
@@ -19,7 +20,6 @@ _SCAN_X1, _SCAN_X2 = 490, 895
 _GRID_TOLERANCE = 6.0
 _PHASE_BINS = round(_PITCH)
 _LAMP_X1 = VisionConfig().playfield_x1 + 4
-_LAMP_X2 = VisionConfig().playfield_x2 - 4
 
 # Four columns per letter, then a blank. The outside top coins of H
 # overlap the chandelier and can be absent from the detections.
@@ -34,7 +34,8 @@ _H_CENTER_COLUMN = 16.5
 _MIN_SPEED, _MAX_SPEED = 450.0, 1550.0
 _SPEED_PRIOR = 980.0
 _MIN_SPEED_SAMPLE_S = 0.024
-_SPEED_WINDOW_S = 0.14
+_SPEED_WINDOW_S = 0.68
+_RECENT_SPEED_WINDOW_S = 0.22
 _MAX_BRIDGE_S = 0.12
 _MAX_FRAME_GAP_S = 0.15
 _MIN_SUPPORT = 3
@@ -53,8 +54,8 @@ class RushPhase:
     source: str
 
 
-def _coin_grid(coins: tuple[Collectible, ...]) -> tuple[float, dict[int, int]] | None:
-    """Recover the shared horizontal lattice and the observed five-bit columns."""
+def _coin_grids(coins: tuple[Collectible, ...]) -> Iterator[tuple[float, dict[int, int]]]:
+    """Find distinct horizontal lattices and their observed five-bit columns."""
     points: list[tuple[float, int]] = []
     votes = [0] * _PHASE_BINS
     for coin in coins:
@@ -69,16 +70,31 @@ def _coin_grid(coins: tuple[Collectible, ...]) -> tuple[float, dict[int, int]] |
             points.append((x, 16 >> row))
             votes[round((x - _SCAN_X1) * _PHASE_BINS / _PITCH) % _PHASE_BINS] += 1
     if len(points) < 6:
-        return None
+        return
 
     scores = [4 * count for count in votes]
     for shift, weight in ((1, 3), (2, 2), (3, 1), (4, 1)):
         for i, score in enumerate(votes):
             scores[(i + shift) % _PHASE_BINS] += weight * score
             scores[(i - shift) % _PHASE_BINS] += weight * score
-    peak = max(range(_PHASE_BINS), key=scores.__getitem__)
-    origin = _SCAN_X1 + peak * _PITCH / _PHASE_BINS
+    excluded: set[int] = set()
+    for peak in sorted(range(_PHASE_BINS), key=scores.__getitem__, reverse=True):
+        if scores[peak] == 0:
+            break
+        if peak in excluded:
+            continue
+        # Suppress neighboring peaks from the same jittered grid. A separate
+        # dense overlay may have more coins than the usable letter lattice.
+        excluded.update((peak + shift) % _PHASE_BINS for shift in range(-9, 10))
+        origin = _SCAN_X1 + peak * _PITCH / _PHASE_BINS
+        grid = _fit_grid(points, origin)
+        if grid is not None:
+            yield grid
 
+
+def _fit_grid(
+    points: list[tuple[float, int]], origin: float,
+) -> tuple[float, dict[int, int]] | None:
     offsets = []
     for x, bit in points:
         column = round((x - origin) / _PITCH)
@@ -112,11 +128,7 @@ def _letter_score(
     return 12 - 2 * missing - 3 * extra
 
 
-def _match_coins(coins: tuple[Collectible, ...]) -> tuple[float, str] | None:
-    grid = _coin_grid(coins)
-    if grid is None:
-        return None
-    origin, masks = grid
+def _word_votes(origin: float, masks: dict[int, int]) -> dict[int, list[tuple[str, int]]]:
     first = math.ceil((_SCAN_X1 - origin) / _PITCH)
     last = math.floor((_SCAN_X2 - origin) / _PITCH)
     votes: dict[int, list[tuple[str, int]]] = {}
@@ -129,28 +141,40 @@ def _match_coins(coins: tuple[Collectible, ...]) -> tuple[float, str] | None:
             if score >= 4:
                 phase = (column - offset) % _PERIOD_COLUMNS
                 votes.setdefault(phase, []).append((letter, score))
-    if not votes:
+    return votes
+
+
+def _match_coins(coins: tuple[Collectible, ...]) -> tuple[float, str] | None:
+    candidates: list[tuple[int, float, str]] = []
+    for origin, masks in _coin_grids(coins):
+        for phase, votes in _word_votes(origin, masks).items():
+            score = sum(score for _, score in votes)
+            center = origin + (phase + _H_CENTER_COLUMN) * _PITCH
+            candidates.append((score, center, "".join(letter for letter, _ in votes)))
+    if not candidates:
         return None
 
-    ranked = sorted(votes, key=lambda phase: sum(score for _, score in votes[phase]), reverse=True)
-    best = votes[ranked[0]]
-    best_score = sum(score for _, score in best)
+    best_score, best_center, letters = max(candidates, key=lambda entry: entry[0])
     if best_score < 8:
         return None
-    if len(ranked) > 1 and best_score - sum(score for _, score in votes[ranked[1]]) < 3:
-        return None
+    for score, center, _ in candidates:
+        if best_score - score < 3:
+            separation = abs((center - best_center + _PERIOD / 2) % _PERIOD - _PERIOD / 2)
+            if separation > 2 * _GRID_TOLERANCE:
+                return None
+    return best_center, "coins:" + letters
 
-    center = origin + (ranked[0] + _H_CENTER_COLUMN) * _PITCH
-    return center, "coins:" + "".join(letter for letter, _ in best)
 
-
-def _front_lamp(lamps: tuple[Chandelier, ...], target_x: float) -> Chandelier | None:
+def _front_lamp(
+    lamps: tuple[Chandelier, ...], target_x: float, player_x: int, right_limit_x: int,
+) -> Chandelier | None:
     best = None
     error = 16.0
     for lamp in lamps:
         box = lamp.bbox
         if not (
-            _LAMP_X1 < box.x1 < box.x2 < _LAMP_X2
+            _LAMP_X1 < box.x1 < box.x2 < right_limit_x
+            and box.cx >= player_x
             and 105 <= box.w <= 165
             and 50 <= box.h <= 125
             and 195 <= box.y1 <= 290
@@ -163,6 +187,29 @@ def _front_lamp(lamps: tuple[Chandelier, ...], target_x: float) -> Chandelier | 
         if distance < error:
             best, error = lamp, distance
     return best
+
+
+def _fit_speed(samples: list[tuple[float, float]]) -> float:
+    """Fit position against capture time over distinct observed phases."""
+    last_t, last_x = samples[-1]
+    sum_t = sum_x = sum_tt = sum_tx = 0.0
+    for t, x in samples:
+        dt, dx = last_t - t, x - last_x
+        sum_t += dt
+        sum_x += dx
+        sum_tt += dt * dt
+        sum_tx += dt * dx
+    count = len(samples)
+    return (sum_tx - sum_t * sum_x / count) / (sum_tt - sum_t * sum_t / count)
+
+
+def _regularized_speed(measured: float, span: float) -> float:
+    # A short window can differ from the nominal rate by one rendered step.
+    # As the window grows, smaller but sustained travel differences matter.
+    uncertainty_px = max(5.0, 18.0 - 30.0 * max(0.0, span - _RECENT_SPEED_WINDOW_S))
+    drift_px = abs(measured - _SPEED_PRIOR) * span
+    confidence = min(1.0, max(0.0, drift_px / uncertainty_px - 1.0))
+    return _SPEED_PRIOR + (0.2 + 0.8 * confidence) * (measured - _SPEED_PRIOR)
 
 
 class RushPhaseTracker:
@@ -182,6 +229,40 @@ class RushPhaseTracker:
         self._samples.clear()
         self._support = 0
         self._speed: float | None = None
+        self._motion_speed: float | None = None
+
+    def _is_repeated_phase(self, center: float) -> bool:
+        if not self._samples:
+            return False
+        distance = (center - self._samples[-1][1] + _PERIOD / 2) % _PERIOD - _PERIOD / 2
+        return abs(distance) <= 2.0
+
+    def _update_speed(self, t: float) -> bool:
+        samples = list(self._samples)
+        span = t - samples[0][0]
+        if span < _MIN_SPEED_SAMPLE_S:
+            return True
+        measured = _fit_speed(samples)
+        if not _MIN_SPEED <= measured <= _MAX_SPEED:
+            # Permit a brief acquisition window for unevenly spaced rendered
+            # positions. There is no phase output until a valid rate is measured.
+            return self._speed is None and span < 0.10
+        if span >= 0.33:
+            recent = [sample for sample in samples if t - sample[0] <= _RECENT_SPEED_WINDOW_S]
+            recent_span = t - recent[0][0]
+            if len(recent) >= 3 and recent_span >= 0.16:
+                recent_speed = _fit_speed(recent)
+                if (
+                    _MIN_SPEED <= recent_speed <= _MAX_SPEED
+                    and abs(recent_speed - measured) * recent_span > 20.0
+                ):
+                    # A persistent change across several rendered steps warrants
+                    # starting the speed fit again from the recent motion.
+                    self._samples = deque(recent)
+                    span, measured = recent_span, recent_speed
+        self._motion_speed = measured
+        self._speed = _regularized_speed(measured, span)
+        return True
 
     def _observe(self, t: float, center: float) -> bool:
         if not self._samples:
@@ -191,24 +272,20 @@ class RushPhaseTracker:
 
         last_t, last_x = self._samples[-1]
         dt = t - last_t
-        expected_x = last_x - (self._speed or _SPEED_PRIOR) * dt
+        expected_x = last_x - (self._motion_speed or _SPEED_PRIOR) * dt
         center += round((expected_x - center) / _PERIOD) * _PERIOD
         displacement = last_x - center
-        if not _MIN_SPEED * dt - 4 <= displacement <= _MAX_SPEED * dt + 4:
+        if not _MIN_SPEED * dt - 6 <= displacement <= _MAX_SPEED * dt + 14:
             return False
-        if self._speed is not None and abs(center - expected_x) > 12 + 220 * dt:
+        if self._motion_speed is not None and abs(center - expected_x) > 18 + 220 * dt:
             return False
 
         while len(self._samples) > 1 and t - self._samples[0][0] > _SPEED_WINDOW_S:
             self._samples.popleft()
-        first_t, first_x = self._samples[0]
-        span = t - first_t
-        if span >= _MIN_SPEED_SAMPLE_S:
-            speed = (first_x - center) / span
-            if not _MIN_SPEED <= speed <= _MAX_SPEED:
-                return False
-            self._speed = speed
         self._samples.append((t, center))
+        if not self._update_speed(t):
+            self._samples.pop()
+            return False
         self._support += 1
         return True
 
@@ -234,13 +311,15 @@ class RushPhaseTracker:
 
         match = _match_coins(perception.collectibles)
         source = "coast"
-        if match is not None and self._observe(t, match[0]):
-            source = match[1]
-        elif self._speed is None or self._support < _MIN_SUPPORT:
-            # Only a locked phase may bridge missing or inconsistent frames.
-            self._clear_motion()
-            if match is not None:
-                self._observe(t, match[0])
+        repeated = match is not None and self._is_repeated_phase(match[0])
+        if not repeated:
+            if match is not None and self._observe(t, match[0]):
+                source = match[1]
+            elif self._speed is None or self._support < _MIN_SUPPORT:
+                # Only a locked phase may bridge missing or inconsistent frames.
+                self._clear_motion()
+                if match is not None:
+                    self._observe(t, match[0])
         if self._speed is None or self._support < _MIN_SUPPORT:
             return None
 
@@ -253,6 +332,11 @@ class RushPhaseTracker:
             period_px=_PERIOD,
             support=self._support,
             age_s=age,
-            visible_lamp=_front_lamp(ts.valid_chandeliers, self._ref_player_x + target_px),
+            visible_lamp=_front_lamp(
+                ts.valid_chandeliers,
+                self._ref_player_x + target_px,
+                self._ref_player_x,
+                ts.obstacle_right_limit_x,
+            ),
             source=source,
         )

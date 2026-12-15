@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -93,7 +94,7 @@ def _tracked(
     )
 
 
-@pytest.mark.parametrize(("fps", "speed"), [(15, 720), (24, 1140), (60, 980), (120, 1280)])
+@pytest.mark.parametrize(("fps", "speed"), [(15, 720), (24, 1140), (60, 980), (60, 1030), (120, 1280)])
 def test_tracks_full_cycles_at_different_frame_rates(fps: int, speed: int) -> None:
     tracker = RushPhaseTracker()
     outputs = []
@@ -110,7 +111,8 @@ def test_tracks_full_cycles_at_different_frame_rates(fps: int, speed: int) -> No
         error = (result.target_px - truth + _PERIOD / 2) % _PERIOD - _PERIOD / 2
         assert abs(error) < 9
         assert result.period_px == pytest.approx(773)
-        assert result.speed_px_s == pytest.approx(speed, abs=105)
+        if t >= 0.57:
+            assert result.speed_px_s == pytest.approx(speed, abs=22)
         assert result.support >= 3
         assert result.visible_lamp is None
     assert len(outputs) >= 0.85 * round(1.7 * fps)
@@ -316,14 +318,108 @@ def test_acquisition_requires_consecutive_direct_matches() -> None:
 def test_speed_recalibrates_from_the_scrolling_coins() -> None:
     tracker = RushPhaseTracker()
     x = 820.0
-    estimates = []
-    frames = 43
-    for frame in range(frames):
-        t = frame / 60
+    estimates = {}
+    for frame in range(145):
+        t = frame / 80
         result = tracker.update(_tracked(t, _word(x)))
         if result is not None:
-            estimates.append(result.speed_px_s)
-        x -= (720 + frame * 12) / 60
-    assert len(estimates) == frames - 2
-    assert estimates[0] == pytest.approx(730, abs=35)
-    assert estimates[-1] == pytest.approx(1160, abs=45)
+            estimates[frame] = result.speed_px_s
+        velocity = 980 if t < 0.5 else 1250 if t < 1.125 else 730
+        x -= velocity / 80
+
+    assert len(estimates) >= 140
+    assert estimates[38] == pytest.approx(980, abs=12)
+    assert estimates[72] == pytest.approx(1250, abs=45)
+    assert estimates[116] == pytest.approx(730, abs=40)
+    assert estimates[144] == pytest.approx(730, abs=12)
+
+
+def test_dense_offset_grid_does_not_hide_a_clean_u() -> None:
+    tracker = RushPhaseTracker()
+    for t in (0.0, 0.02, 0.04):
+        shift = 980 * t
+        u_x = 686 - shift
+        h_x = u_x + 11.5 * _PITCH
+        dense = tuple(
+            _coin(512.075 + column * _PITCH - shift, y)
+            for column in range(4)
+            for y in _ROWS
+        )
+        result = tracker.update(_tracked(t, _word(h_x, letters="U") + dense))
+    assert result is not None
+    assert result.source == "coins:U"
+    assert result.target_px == pytest.approx(h_x - 445, abs=3)
+    assert result.target_px > 600
+
+
+def test_lamp_is_clipped_at_the_actual_right_limit() -> None:
+    tracker = RushPhaseTracker()
+    for t in (0.0, 0.02, 0.042):
+        x = 847.16 - 980 * t
+        result = tracker.update(replace(_tracked(t, _word(x)), obstacle_right_limit_x=856))
+    assert result is not None
+
+    t = 0.06
+    x = 847.16 - 980 * t
+    lamp = _lamp(x, width=2 * (856 - round(x)) + 20)
+    clipped_box = replace(lamp.bbox, x2=856)
+    clipped = replace(lamp, bbox=clipped_box, anchor_x=clipped_box.cx)
+    tracked = _tracked(t, _word(x), (clipped,))
+    result = tracker.update(replace(tracked, obstacle_right_limit_x=856))
+    assert result is not None
+    assert 105 <= clipped.bbox.w <= 165
+    assert abs(clipped.bbox.cx - x) < 16
+    assert result.visible_lamp is None
+
+
+def test_lamp_behind_the_player_cannot_match_a_front_target() -> None:
+    tracker = RushPhaseTracker()
+    for t in (0.0, 0.02, 0.042):
+        x = 491.16 - 980 * t
+        behind = _lamp(440, width=120)
+        result = tracker.update(_tracked(t, _word(x), (behind,)))
+    assert result is not None
+    assert result.target_px == pytest.approx(5, abs=2)
+    assert result.visible_lamp is None
+
+
+def test_render_step_jitter_does_not_drive_short_window_speed_swings() -> None:
+    tracker = RushPhaseTracker()
+    stable = []
+    short_window = []
+    for frame in range(100):
+        t = frame / 50
+        x = 811 - 980 * math.floor((t + 1e-9) * 30) / 30
+        result = tracker.update(_tracked(t, _word(x)))
+        if result is None:
+            continue
+        stable.append(result.speed_px_s)
+        if result.age_s == 0:
+            expected = (x - 445) % _PERIOD
+            error = (result.target_px - expected + _PERIOD / 2) % _PERIOD - _PERIOD / 2
+            assert abs(error) < 3
+        if frame >= 7:
+            older_t = (frame - 7) / 50
+            older_x = 811 - 980 * math.floor((older_t + 1e-9) * 30) / 30
+            short_window.append((older_x - x) / (t - older_t))
+    assert len(stable) >= 94
+    assert max(abs(speed - 980) for speed in stable) < 45
+    assert max(stable) - min(stable) < 0.25 * (max(short_window) - min(short_window))
+
+
+def test_identical_frames_do_not_extend_a_locked_phase() -> None:
+    tracker = RushPhaseTracker()
+    for frame in range(6):
+        t = frame / 50
+        coins = _word(780 - 980 * t)
+        result = tracker.update(_tracked(t, coins))
+    assert result is not None
+    support = result.support
+
+    bridged = tracker.update(_tracked(0.12, coins))
+    assert bridged is not None
+    assert bridged.age_s == pytest.approx(0.02)
+    assert bridged.support == support
+    assert tracker.update(_tracked(0.23, coins)) is None
+    assert tracker.update(_tracked(0.25, coins)) is None
+    assert tracker.update(_tracked(0.27, coins)) is None
