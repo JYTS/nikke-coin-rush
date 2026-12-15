@@ -141,6 +141,23 @@ def test_large_prefix_group_comparison_covers_every_layout(monkeypatch):
     assert {pair["left_case"] for pair in pairs} | {pair["right_case"] for pair in pairs} == {case.name for case in cases}
     assert all(row["selected"]["space_up_frames"] for row in group["validation_results"])
 
+    replay = search._replay_frames
+
+    def divergent_replay(case, seed, timing):
+        frames = replay(case, seed, timing)
+        first, action = frames[0]
+        if case == cases[1]:
+            frames[0] = replace(first, t=first.t + 0.001), action
+        elif case == cases[2]:
+            frames[0] = first, not action
+        return frames
+
+    monkeypatch.setattr(search, "_replay_frames", divergent_replay)
+    _, pairs = search._compare_prefix_group(cases, (3401,), search._BASELINE)
+    mismatch, = [pair for pair in pairs if pair["first_action_mismatch_frame"] is not None]
+    assert mismatch["first_action_mismatch_frame"] == 0
+    assert {mismatch["left_case"], mismatch["right_case"]} == {cases[0].name, cases[2].name}
+
 
 def test_edges_and_substep_results_move_with_timing():
     case = next(case for case in search.DEFAULT_CASES if case.name == "shared-4")
