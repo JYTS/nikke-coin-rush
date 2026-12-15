@@ -1137,6 +1137,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
+    cs_p = sub.add_parser("cliff-search", help="离线搜索跨崖起跳、出钩和松手时机")
+    cs_p.add_argument("--cases-json", type=Path, help="加载 cliff-rebuild 输出的场景")
+    cs_p.add_argument("--case", action="append", help="按名称筛选场景，可重复指定")
+    cs_p.add_argument("--lamp-count", type=int, choices=range(2, 9), action="append", help="按灯数筛选，可重复指定")
+    cs_p.add_argument("--train-seed", type=int, action="append", help="训练种子，可重复指定")
+    cs_p.add_argument("--val-seed", type=int, action="append", help="留出验证种子，可重复指定")
+    cs_p.add_argument("--lamp-library", type=Path, help="为动态策略对照加载指定的历史样本库")
+    cs_p.add_argument("--json", action="store_true", help="输出逐场配对、接灯和前缀核验结果")
+
     rr_p = sub.add_parser("rush-routes", help="在固定合成 RUSH 段配对比较三种策略模式")
     rr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
     rr_p.add_argument("--json", action="store_true", help="输出可复现的配对结果和操作摘要")
@@ -1161,6 +1170,16 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     )
     if dpi_status is not None:
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
+
+    if args.command == "cliff-search":
+        from coinrush.sim.cliff_search import show
+
+        try:
+            return show(
+                args.cases_json, args.case, args.lamp_count, args.train_seed, args.val_seed, args.lamp_library, args.json,
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
 
     if args.command == "rush-routes":
         from coinrush.sim.rush_routes import RushPlannerUnavailableError, show_rush_routes
