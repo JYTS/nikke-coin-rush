@@ -89,18 +89,35 @@ def _number(value: object) -> float:
 class _BankTrack:
     offset: float
     since: float
-    first_x: int
+    first_full_gap: CliffSegment | None
+    last_full_gap: CliffSegment | None
     hits: int = 1
 
     def confirmed(self, t: float) -> bool:
         return self.hits >= 3 and t - self.since >= _GROUND_CONFIRM_S
 
-    def corroborated(self, t: float, bank_x: int) -> bool:
-        # Matching the bank through a measured scroll also verifies its
-        # position before the longer landing debounce has elapsed.
-        return self.hits >= 3 and (
-            self.confirmed(t) or self.first_x - bank_x >= _BANK_POSITION_TOLERANCE
-        )
+    def add(self, full_gap: CliffSegment | None) -> None:
+        self.hits += 1
+        first, previous = self.first_full_gap, self.last_full_gap
+        if first is None or previous is None:
+            return
+        if full_gap is not None:
+            entry_shift = previous.x1 - full_gap.x1
+            bank_shift = previous.x2 - full_gap.x2
+            width_change = abs((full_gap.x2 - full_gap.x1) - (first.x2 - first.x1))
+            if (entry_shift > 0 and bank_shift > 0
+                    and abs(entry_shift - bank_shift) <= _BANK_POSITION_TOLERANCE / 2
+                    and width_change <= _BANK_POSITION_TOLERANCE / 2):
+                self.last_full_gap = full_gap
+                return
+        self.first_full_gap = self.last_full_gap = None
+
+    def corroborated(self, t: float) -> bool:
+        if self.confirmed(t):
+            return True
+        first, last = self.first_full_gap, self.last_full_gap
+        return (self.hits >= 3 and first is not None and last is not None
+                and min(first.x1 - last.x1, first.x2 - last.x2) >= _BANK_POSITION_TOLERANCE)
 
 
 @dataclass(frozen=True)
@@ -178,16 +195,22 @@ class _CliffTimeline:
                 key=lambda item: abs(item.x1 - max(scene.edge, self._left)), default=None,
             )
             bank_x = self.verified_bank(scene.start, scene.edge)
-            crossed = False
-            if bank_x is not None:
-                if gap is not None and gap.x2 <= self._ref:
-                    crossed = p.has_ground_under_player and abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
-                elif gap is None or gap.x2 >= self._right:
-                    crossed = bank_x <= self._ref
             usable = (gap is not None and gap.x2 - gap.x1 >= 55
                       and _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player))
+            bank_behind = gap is not None and gap.x2 <= self._ref and p.has_ground_under_player
+            # A matching visible gap can contradict an old bank even on the
+            # frame when the projected bank passes the player.
+            if gap is not None and (
+                not (usable or bank_behind)
+                or (bank_x is not None and (gap.x2 >= self._right
+                                            or abs(bank_x - gap.x2) > _BANK_POSITION_TOLERANCE))
+            ):
+                self._forget_bank(scene)
+                scene.bank = None
+                bank_x = None
+            crossed = bank_x is not None and (bank_behind or (gap is None and bank_x <= self._ref))
             timed_out = (ts.t - scene.start) * 1000 > MAX_SCENE_MS
-            if timed_out or (gap is not None and not usable and not crossed):
+            if timed_out:
                 self._forget_bank(scene)
             if crossed or ts.t - scene.last_seen > _GROUND_CONFIRM_S or timed_out:
                 self._cliff = scene = None
@@ -247,15 +270,18 @@ class _CliffTimeline:
                 scene.bank = None
         offset = gap.x2 - scene.edge
         bank = scene.bank
+        full_gap = None if scene.left_clipped else gap
         if bank is None or abs(bank.offset - offset) > _BANK_POSITION_TOLERANCE:
             if bank is not None:
                 self._forget_bank(scene)
-            scene.bank = _BankTrack(offset, ts.t, gap.x2)
+            scene.bank = _BankTrack(offset, ts.t, full_gap, full_gap)
             return None
-        bank.hits += 1
-        if bank.corroborated(ts.t, gap.x2):
+        bank.add(full_gap)
+        if bank.corroborated(ts.t):
             self._bank_evidence = _BankEvidence(scene.start, scene.edge + self._travel,
                                                gap.x2 + self._travel, ts.t)
+        else:
+            self._forget_bank(scene)
         return float(gap.x2 - self._ref) if bank.confirmed(ts.t) else None
 
 
@@ -604,6 +630,7 @@ class _Scene:
     matches: _LayoutMatches | None = None
     layout_start: float | None = None
     archive_only: bool = False
+    record_unlit_inputs: bool = False
     scanning_cliff: bool = False
     open_right_x: int | None = None
     last_open_anchor_t: float | None = None
@@ -684,7 +711,9 @@ class LampObserver:
                     interrupted_by = "separate_cliff"
                 if interrupted_by is not None:
                     self._finish("crossed" if crossed else "interrupted", None if crossed else interrupted_by)
-                    scene = self._scene = self._start(ts, archive_only=archive_only)
+                    scene = self._scene = self._start(
+                        ts, archive_only=archive_only, record_unlit_inputs=interrupted_by == "separate_cliff",
+                    )
                     if scene is None:
                         return
                     crossed = self._terrain(scene, ts)
@@ -818,7 +847,9 @@ class LampObserver:
                                if self._release_flight is not None else None),
         }
 
-    def _start(self, ts: TrackedState, *, archive_only: bool = False) -> _Scene | None:
+    def _start(
+        self, ts: TrackedState, *, archive_only: bool = False, record_unlit_inputs: bool = False,
+    ) -> _Scene | None:
         p = ts.perception
         ref = self._vision.ref_player_x
         view = self.cliff_view
@@ -835,7 +866,8 @@ class LampObserver:
             return _Scene("cliff", ts.t, gap.x1, gap.x1 > self._left + 3,
                           entry_visible=(not archive_only and view is not None and view.saw_entry
                                          and gap.x1 >= ref + _CLIFF_ENTRY_LEAD),
-                          layout_start=view.start if view is not None else None, archive_only=archive_only)
+                          layout_start=view.start if view is not None else None, archive_only=archive_only,
+                          record_unlit_inputs=record_unlit_inputs)
         return None
 
     def _cliff_interruption(self, scene: _Scene, ts: TrackedState, dt: float) -> str | None:
@@ -1181,7 +1213,7 @@ class LampObserver:
             if not any(abs(lamp.offset - existing.offset) < _MIN_LAMP_SPACING for existing in lamps):
                 lamps.append(lamp)
                 candidates.append(lamp)
-        if not candidates:
+        if not candidates and not (scene.record_unlit_inputs and (scene.presses or scene.omitted_presses)):
             return None
         lamps.sort(key=lambda lamp: lamp.offset)
 
@@ -1201,7 +1233,8 @@ class LampObserver:
               and scene.kind == "cliff" and scene.feature is not None
               and first is scene.coin_lamp and len(candidates) == 1):
             observed = "single"
-        cutoff = scene.cutoff_t
+        cutoff = scene.cutoff_t if candidates else None
+        prediction_t = scene.prediction_t if candidates else None
         first_lamp_conflict = cutoff is not None and first is not scene.coin_lamp
         later = lamps[1] if len(lamps) >= 2 and not first_lamp_conflict else None
         actual_next_ms = None
@@ -1212,16 +1245,17 @@ class LampObserver:
             "expected_next_ms_range": None, "expected_next_px_range": None, "match_basis": None,
             "refusal": "terrain_unsupported" if scene.kind == "laser" else
                        "cutoff_unobserved" if scene.entry_visible else "entry_truncated",
-            **scene.recommendation,
+            **(scene.recommendation if candidates else {}),
             "actual_next_ms": actual_next_ms, "observed": observed, "outcome": outcome,
             "end_reason": reason, "origin_known": scene.origin_known, "entry_visible": scene.entry_visible,
             "complete_scan": complete_scan,
             "first_lamp_conflict": first_lamp_conflict,
-            "feature": None if scene.feature is None else scene.feature.record(),
+            "feature": scene.feature.record() if candidates and scene.feature is not None else None,
             "cutoff_ms": None if cutoff is None else self._ms(cutoff - scene.start_t),
-            "prediction_ms": None if scene.prediction_t is None else self._ms(scene.prediction_t - scene.start_t),
+            "prediction_ms": None if prediction_t is None else self._ms(prediction_t - scene.start_t),
             "open_cliff_bounds_version": _OPEN_CLIFF_BOUNDS_VERSION,
-            "open_cliff_checks": [[ms, span.min_px, span.visible_px] for ms, span in scene.open_checks],
+            "open_cliff_checks": ([[ms, span.min_px, span.visible_px] for ms, span in scene.open_checks]
+                                  if candidates else []),
             "next_offset_px": None if later is None else round(later.offset - first.offset, 2),
             "far_edge_px": None if scene.bank is None else round(scene.bank, 2),
             "lamps": [{"offset_px": round(lamp.offset, 2), "y": round(lamp.y, 2),
