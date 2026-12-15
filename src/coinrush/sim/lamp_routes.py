@@ -337,12 +337,14 @@ class _RoutePolicy:
             trace.frames.append((ts, decision))
         if decision.reason == "grapple_release":
             trace.release_frames.append(frame)
-        if (plan := self._policy.last_lamp_plan) is not None:
-            trace.plans.append(_PlanEvent(
-                frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
-            ))
-        if isinstance(trace, _HookTrace) and (cliff_plan := self._policy.last_cliff_plan) is not None:
-            trace.cliff_plans[frame] = {**asdict(cliff_plan), "frame": frame, "decision_reason": decision.reason}
+        if self._route == "dynamic" or self._route in _POLICY_ROUTES:
+            if (plan := self._policy.last_lamp_plan) is not None:
+                trace.plans.append(_PlanEvent(
+                    frame, plan.action, plan.route, plan.reason, plan.applied, plan.target_px, decision.reason,
+                ))
+        if isinstance(trace, _HookTrace) and self._route in ("shadow", "active", "rolling"):
+            if (cliff_plan := self._policy.last_cliff_plan) is not None:
+                trace.cliff_plans[frame] = {**asdict(cliff_plan), "frame": frame, "decision_reason": decision.reason}
 
     def step(self, ts: TrackedState) -> ActionDecision:
         self.reserved_this_frame = False
