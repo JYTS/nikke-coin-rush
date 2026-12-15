@@ -378,3 +378,15 @@ def test_interrupted_airborne_history_cannot_supply_a_hook_phase():
     assert first.evidence.end == "frame_gap"
     assert [a.kind for a in second.actions] == ["hook"]
     assert second.checkpoints == ()
+
+
+def test_a_next_boundary_can_reassociate_after_one_missing_sample():
+    frames = _crossing()
+    for i, distance in zip(range(17, 26), (285, None, 219, 186, 153, 120, 87, 54, 21), strict=True):
+        if distance is not None:
+            frame = frames[i]
+            next_edge = _CFG.ref_player_x + distance
+            frames[i] = replace(frame, p=replace(frame.p, cliffs=(*frame.p.cliffs, CliffSegment(next_edge, next_edge + 80))))
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    assert route.outcome == "landed"
+    assert route.evidence.landed_at_s == pytest.approx(0.88)

@@ -484,7 +484,7 @@ class _Shore:
         earliest_edge = previous_edge - max_travel
         if earliest_edge <= 0:
             return False
-        self.next_edge = t, earliest_edge
+        # Keep the last measurement so later observations can match across a short dropout.
         return True
 
     def confirmed(self, t: float) -> bool:
