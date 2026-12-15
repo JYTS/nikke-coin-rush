@@ -302,7 +302,7 @@ class CliffPlanningStats:
 
     def observe(
         self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, *,
-        space_down: bool, space_pressed: bool, interruption: str | None,
+        space_down: bool, space_pressed: bool, interruption: str | None, space_released: bool = False,
     ) -> None:
         if plan is None:
             self.interrupt()
@@ -335,6 +335,8 @@ class CliffPlanningStats:
         if applied and blocked_by is None:
             if action == "wait" and not decision.desired_space_down and space_down:
                 blocked_by = "release_failed"
+            elif action == "release" and (not space_released or decision.reason != "grapple_release"):
+                blocked_by = "release_failed"
             elif action == input_action and not space_pressed:
                 blocked_by = "space_held" if space_down else "input_failed"
         if applied and counts is not None and blocked_by is not None:
@@ -343,7 +345,9 @@ class CliffPlanningStats:
             self._record(t, plan, "blocked", blocked_by=blocked_by)
 
         waiting = applied and blocked_by is None and action == "wait" and not decision.desired_space_down
-        sent = applied and blocked_by is None and space_pressed and action == input_action
+        sent = applied and blocked_by is None and (
+            (space_pressed and action == input_action) or (action == "release" and space_released)
+        )
         if counts is not None and (sent or (waiting and not self._waiting)):
             counts["executed"] += 1
             self._record(t, plan, "executed")
@@ -393,10 +397,12 @@ class CliffPlanningStats:
     def summary(self) -> dict | None:
         if not self._observed and not self._read_error_frames:
             return None
+        actions = tuple(action for action in CLIFF_ACTIONS
+                        if action != "release" or self._actions[action]["suggested_frames"])
         return {
-            "actions": {action: counts.copy() for action, counts in self._actions.items()} if self._observed else None,
+            "actions": {action: self._actions[action].copy() for action in actions} if self._observed else None,
             "baseline_inputs": self._baseline_inputs.copy() if self._observed else None,
-            "blocked": self._blocked.copy() if self._observed else None,
+            "blocked": {action: self._blocked[action] for action in actions} if self._observed else None,
             "blocked_reasons": dict(self._blocked_reasons) if self._observed else None,
             "planner_error_frames": self._planner_error_frames,
             "read_error_frames": self._read_error_frames,
@@ -467,7 +473,8 @@ class LampRunStats:
             else:
                 self._cliff.observe(
                     tracked.t, cliff_plan, decision, space_down=space_down,
-                    space_pressed=space_pressed, interruption=decision.reason if input_interrupted else None,
+                    space_pressed=space_pressed, space_released=space_released,
+                    interruption=decision.reason if input_interrupted else None,
                 )
         reason = decision.reason
         if input_interrupted:

@@ -32,6 +32,39 @@ if snapshot is not None:
 
 查询截止时间使用局目录的本机时钟，排除截止秒内的所有局和之后的历史。每秒每种结果最多计一份支持，因此同秒重录不会提高成功票数。提示至多返回三条历史后续动作，时间相对于参考帧，并附到岸时间、是否接力、支持数及相似距离。单组成功或存在邻近失败返回 `uncertain`，仅有失败或缺少相似记录返回 `fallback`。两个以上独立成功组且附近无失败时返回 `advisory`。支持数是局部历史观察，样本缺少替代动作的反事实结果。当前入口为数值检索接口，由调用方自行处理既有规划与动作约束。
 
+## 在机器人中启用
+
+在本机配置的 `[bot]` 下设置 `lamp_strategy = "rolling"`。`lamp_planning = "shadow"` 只评估，`"active"` 允许执行已核验的末灯补救和历史择时，`"off"` 使用原控制。省略策略选项时使用 `route`。常规滚动只记录提前松钩建议。离线实验可显式调用 `enable_lamp_planning(..., strategy="rolling", active=True, experimental_rolling_shore_release=True)` 执行该建议。
+
+以下是同一批 32 组连续合成对照的各项合计。
+
+| 策略 | 接灯与 RUSH 模式 | 坠崖次数 | 受伤次数 | 总距离 |
+| --- | --- | ---: | ---: | ---: |
+| 原策略对照 | 均为 `shadow` | 24 | 10 | 51,735 m |
+| 滚动，执行提前松钩 | 均为 `active` | 25 | 9 | 52,931 m |
+| 滚动，提前松钩仅作建议 | 均为 `active` | 23 | 10 | 55,788 m |
+
+执行提前松钩相对原策略出现三组大幅距离回退，分别为 3,292→248 m、3,377→910 m 和 3,385→1,320 m。提前松钩仅作建议时，坠崖比执行版少 2 次、比原策略少 1 次，并保留原策略的全部成功案例。
+
+将数值库放在 `build/success-routes.json`。机器人在启用滚动策略后读取一次。缺库、坏库或开局时钟未确认时，由物理规划继续处理。实时查询以观察到的最后一个开局倒计时秒为截止时间，排除该秒及之后的记录。
+
+启用滚动策略后也可使用 [单局防护](GUARDED_SINGLE_RUN.md)，启动前核对包含策略数据的版本摘要和生效配置摘要。历史观察与策略决策共用单局防护的决策时限，RUSH 转场及挂钩续持期间的画面中断会清除历史提示，终态只保留结算读取。
+
+历史出钩帧必须能确认唯一可见目标。旧库缺少这项证据时可重新提取。三组独立成功均指向当前可见的同一盏灯、时间一致且附近无失败记录时，历史候选才可排序物理窗口。普通出钩目标必须与历史提示在当帧锁定的灯一致。验证窗口取 50 ms 与最近帧间隔两倍中的较大值，窗口内必须持续满足物理检查和等待判据。`active` 可以在同一次腾空中延后一帧，下一帧重新判断。`shadow` 记录这项建议。
+
+以下命令比较同一批只读帧上的原控制、影子评估、纯物理滚动及带历史提示的滚动。每个实验使用同样的随机种子与帧时钟。将截止秒设在独立核实的开局秒或之前。目录名本身是落盘时间。留空或传入无效开局时间时，该局只运行物理对照，并列入输出的 `physical_only_runs`。通过 `--layouts` 提供的布局样本也按同一截止秒过滤。
+
+```powershell
+$env:PYTHONPATH = (Resolve-Path .\src).Path
+$runDirectory = '.\recordings\runs\run-20261215-221740'
+$verifiedStart = Read-Host '输入已核实的开局秒 YYYYMMDD-HHMMSS，留空仅运行物理对照'
+$replayArgs = @('--index', '.\build\success-routes.json', '--before-group', '20261215-220000')
+if ($verifiedStart) {
+    $replayArgs += @('--round-start', "$(Split-Path -Leaf $runDirectory)=$verifiedStart")
+}
+& 'D:\gemini-work\nikke-coin-rush\.venv\Scripts\python.exe' -B -X utf8 -m coinrush.bot.rolling_lamp_eval @replayArgs $runDirectory
+```
+
 ## 首版历史验证
 
 全量档案包含 81 局和 273 个可读片段。按重叠合并后重放了 22,659 帧，合并了 3,092 个重复帧。74 局旧版尾段缺少竖直速度和最近灯距两列。

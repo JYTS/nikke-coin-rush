@@ -684,9 +684,11 @@ def _lamp_counts(evidence: dict | None) -> dict[str, int] | None:
     }
 
 
-CLIFF_ACTIONS = ("jump", "hook", "wait")
+CLIFF_ACTIONS = ("jump", "hook", "wait", "release")
 CLIFF_EXAMPLES_PER_KIND = 3
-_CLIFF_ACTION_LABELS = {"jump": "起跳", "hook": "出钩", "wait": "等待", "baseline": "沿用原策略"}
+_CLIFF_ACTION_LABELS = {
+    "jump": "起跳", "hook": "出钩", "wait": "等待", "release": "松钩", "baseline": "沿用原策略",
+}
 _CLIFF_ROUTE_LABELS = {"laser_relay": "连续激光接灯", "falling_relay": "急坠接力"}
 _CLIFF_REASON_LABELS = {
     "falling_relay_last_window": "确认最后出钩窗口",
@@ -695,6 +697,8 @@ _CLIFF_REASON_LABELS = {
     "falling_relay_descent_wait": "连续快速下落，等待远灯进入接触窗口",
     "falling_relay_descent_hook": "复核当前灯框后确认急坠出钩",
     "falling_relay_uncertain": "裁边灯的出钩证据不足",
+    "rolling_shore_release": "沿滚动规划提前松钩到岸",
+    "historical_hook_wait": "在已确认的出钩窗口内延后一帧",
 }
 _CLIFF_BLOCK_LABELS = {
     "focus_lost": "失焦", "paused": "暂停", "stopped": "停止", "batch_stopped": "批次停止",
@@ -718,10 +722,12 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
     if not isinstance(raw, dict):
         return None
     actions = raw.get("actions")
+    reported_actions = tuple(action for action in CLIFF_ACTIONS
+                             if action != "release" or isinstance(actions, dict) and action in actions)
     counts = None
     if isinstance(actions, dict):
         counts = {}
-        for action in CLIFF_ACTIONS:
+        for action in reported_actions:
             entry = actions.get(action)
             counts[action] = {
                 key: _opt_int(entry.get(key)) if isinstance(entry, dict) else None
@@ -772,7 +778,7 @@ def _cliff_planning(raw: object, *, brief: bool) -> dict | None:
     return {
         "actions": counts,
         "baseline_inputs": outcome_counts("baseline_inputs", ("jump", "hook")),
-        "blocked": outcome_counts("blocked", CLIFF_ACTIONS),
+        "blocked": outcome_counts("blocked", reported_actions),
         "blocked_reasons": outcome_counts("blocked_reasons", tuple(_CLIFF_BLOCK_LABELS)),
         "planner_error_frames": _opt_int(raw.get("planner_error_frames")),
         "read_error_frames": _opt_int(raw.get("read_error_frames")),
@@ -871,14 +877,17 @@ def cliff_planning_text(planning: dict | None) -> str:
     if cliff["actions"] is None:
         summary = "接灯路线记录未知"
     else:
+        release = (cliff["actions"].get("release") or {}).get("suggested_frames")
         suggested = " · ".join(
             f"{_CLIFF_ACTION_LABELS[action]} {count(action, 'suggested_frames')} / {count(action, 'suggested_episodes')}"
-            for action in CLIFF_ACTIONS
+            for action in CLIFF_ACTIONS if action != "release" or release
         )
         summary = (
             f"接灯路线建议（帧 / 段） {suggested} | 实际干预 起跳发送 {count('jump', 'executed')} 次 · "
             f"出钩发送 {count('hook', 'executed')} 次 · 主动等待 {count('wait', 'executed')} 段"
         )
+        if release:
+            summary += f" · 松钩发送 {count('release', 'executed')} 次"
         if baseline := cliff.get("baseline_inputs"):
             values = " · ".join(
                 f"{_CLIFF_ACTION_LABELS[action]} {value if value is not None else '未知'}"

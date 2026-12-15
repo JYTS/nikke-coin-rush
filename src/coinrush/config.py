@@ -8,7 +8,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from coinrush.bot.config import BotConfig, lamp_planning_mode, rush_planning_mode
+from coinrush.bot.config import BotConfig, lamp_planning_mode, lamp_strategy, rush_planning_mode
 from coinrush.vision.config import VisionConfig
 
 
@@ -374,6 +374,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     planning_mode = lamp_planning_mode(raw_lamp_planning)
     if raw_lamp_planning != planning_mode:
         logger.warning("无效的 bot.lamp_planning %r，使用原策略", raw_lamp_planning)
+    raw_lamp_strategy = bot_raw.get("lamp_strategy", bd.lamp_strategy)
+    strategy = lamp_strategy(raw_lamp_strategy)
+    if raw_lamp_strategy != strategy:
+        logger.warning("无效的 bot.lamp_strategy %r，使用 route", raw_lamp_strategy)
     raw_rush_planning = bot_raw.get("rush_planning", bd.rush_planning)
     rush_mode = rush_planning_mode(raw_rush_planning)
     if raw_rush_planning != rush_mode:
@@ -431,6 +435,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         save_death_clip=bool(bot_raw.get("save_death_clip", bd.save_death_clip)),
         save_lamp_evidence=bool(bot_raw.get("save_lamp_evidence", bd.save_lamp_evidence)),
         lamp_planning=planning_mode,
+        lamp_strategy=strategy,
         rush_planning=rush_mode,
         clip_seconds=float(bot_raw.get("clip_seconds", bd.clip_seconds)),
         auto_restart=bool(bot_raw.get("auto_restart", bd.auto_restart)),

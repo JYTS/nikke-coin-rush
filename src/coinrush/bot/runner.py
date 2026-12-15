@@ -6,6 +6,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, replace
+from datetime import datetime
 from functools import partial
 import logging
 from pathlib import Path
@@ -23,6 +24,7 @@ from coinrush.bot.config import (
     LAMP_PLANNING_LABELS,
     RUSH_PLANNING_LABELS,
     lamp_planning_mode,
+    lamp_strategy,
     rush_planning_mode,
 )
 from coinrush.bot.flight_log import (
@@ -38,6 +40,7 @@ from coinrush.bot.guarded_run import GuardedSingleRun, GuardedWork, GuardedWorkS
 from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence, is_low_cliff_player
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
+from coinrush.bot.rolling_lamps import HistoricalHooks, configure_lamp_policy, load_rolling_history
 from coinrush.bot.run_stats import (
     CliffPlanObservation,
     LampPlanningStats,
@@ -232,6 +235,7 @@ class BotRunner:
         out_root = Path(self._cfg.recording.dir)
         save_lamps = configured_save and bcfg.save_lamp_evidence
         planning_mode = lamp_planning_mode(bcfg.lamp_planning)
+        strategy = lamp_strategy(bcfg.lamp_strategy)
         self._report(f"[接灯] {LAMP_PLANNING_LABELS[planning_mode]}")
         if planning_mode != bcfg.lamp_planning:
             self._report("[接灯提示] 接灯模式配置无效，已使用原策略。")
@@ -269,6 +273,16 @@ class BotRunner:
             planning_status = "ready"
         elif planning_mode == "shadow":
             self._report("[接灯提示] 吊灯证据保存已关闭，本次使用原策略。")
+
+        history = None
+        if planning_status == "ready" and strategy == "rolling":
+            try:
+                history = load_rolling_history(vcfg)
+            except FileNotFoundError:
+                self._report("[接灯提示] 历史过崖库缺失，继续使用滚动物理规划。")
+            except (OSError, ValueError, OverflowError, RecursionError) as exc:
+                logger.warning("无法读取历史过崖库（%s）", exc)
+                self._report("[接灯提示] 历史过崖库无法读取，继续使用滚动物理规划。")
 
         rush_status: RushPlanningStatus = "off"
         rush_failure = None
@@ -326,6 +340,7 @@ class BotRunner:
         pending_settlement = False
         pending_settlement_t0 = 0.0
         last_settlement_canvas: np.ndarray | None = None
+        history_countdown: tuple[float, str] | None = None
         settlement_save_failed = False
         guarded_score_trusted = False
 
@@ -342,10 +357,9 @@ class BotRunner:
             while True:
                 if planning_status == "ready":
                     try:
-                        enable_lamp = getattr(self._policy, "enable_lamp_planning", None)
-                        if callable(enable_lamp):
-                            enable_lamp(vcfg, library, active=planning_mode == "active")
-                        else:
+                        if not configure_lamp_policy(
+                            self._policy, vcfg, library, mode=planning_mode, strategy=strategy, history=history,
+                        ):
                             planning_status = "unavailable"
                             self._report("[接灯提示] 当前策略缺少接灯规划接口，继续使用原策略。")
                     except Exception:
@@ -390,8 +404,12 @@ class BotRunner:
             _sync_rush_status()
 
         def _reset_control() -> None:
+            nonlocal history_countdown
             self._ctrl.release_all()
             self._tracker.reset()
+            if history is not None:
+                history.interrupt()
+                history_countdown = None
             try:
                 self._policy.reset()
             except Exception:
@@ -406,7 +424,11 @@ class BotRunner:
 
         def _reset_run() -> None:
             nonlocal run, pending_settlement, pending_settlement_t0, last_settlement_canvas
+            nonlocal history_countdown
             run = _new_run()
+            if history is not None:
+                history.start_run(None)
+                history_countdown = None
             pending_settlement = False
             pending_settlement_t0 = 0.0
             last_settlement_canvas = None
@@ -615,6 +637,22 @@ class BotRunner:
                     next_start_observed = None
                 _reset_run()
 
+        def _guarded_work_stopped() -> bool:
+            return self._hk.stop_event.is_set() or (
+                guarded is not None and guarded.stop_reason(time.perf_counter()) is not None
+            )
+
+        def _step_with_history(
+            observer: HistoricalHooks, tracked: TrackedState, step: Callable[[], ActionDecision], *,
+            starts_round: bool, cutoff: str | None,
+        ) -> ActionDecision:
+            if starts_round:
+                observer.start_run(cutoff)
+            observer.observe(tracked)
+            if guarded is not None and _guarded_work_stopped():
+                raise GuardedWorkStopped
+            return step()
+
         _configure_planners()
         run = _new_run()
         end_reason = "stopped"
@@ -623,7 +661,7 @@ class BotRunner:
         if guarded is not None and self._guarded_focus_ok is not None:
             work = GuardedWork(
                 self._capture.close_thread,
-                lambda: self._hk.stop_event.is_set() or guarded.stop_reason(time.perf_counter()) is not None,
+                _guarded_work_stopped,
                 guarded.abort,
             )
             monitor = guarded.watch_input(
@@ -810,6 +848,14 @@ class BotRunner:
                                 clock=time.perf_counter,
                             )
                         if not frame_allowed:
+                            if guarded is not None and history is not None:
+                                # A guarded countdown never reaches the policy. Its wall-clock
+                                # second is usable only after the single-run guard confirms play.
+                                history.interrupt()
+                                if not was_playing and guarded.armed and perc.state == GameState.COUNTDOWN:
+                                    history_countdown = now_t, datetime.now().strftime("%Y%m%d-%H%M%S")
+                                elif not was_playing:
+                                    history_countdown = None
                             if guarded is not None and guarded.keep_grapple:
                                 if (
                                     self._hk.stop_event.is_set() or not self._hk.is_active
@@ -887,6 +933,8 @@ class BotRunner:
                             if self._report_to_ui is not None:
                                 self._report_to_ui(f"[运行中] 第 {batch.completed_runs + 1}/{batch.max_runs} 局已开局。")
                         if guarded is not None and perc.state == GameState.SETTLEMENT and run.active:
+                            if history is not None:
+                                history.interrupt()
                             self._ctrl.release_all()
                             pending_settlement = True
                             last_settlement_canvas = canvas.copy()
@@ -920,8 +968,13 @@ class BotRunner:
                             _reset_run()
                         elif lamps is not None and repeated_countdown:
                             _submit_unsettled_observation("new_countdown")
+                        if history is not None:
+                            # The last observed countdown second is a conservative
+                            # cutoff even if confirming the opening takes extra frames.
+                            history_countdown = now_t, datetime.now().strftime("%Y%m%d-%H%M%S")
                     elif perc.state in (GameState.LOADING, GameState.SETTLEMENT):
                         next_start_observed = None
+                        history_countdown = None
 
                     # Time the tracking, policy and dispatch path only for actual SPACE input samples.
                     decision_t0 = (
@@ -933,9 +986,21 @@ class BotRunner:
                     horizon_failed = False
                     planning_scope = "both"
                     try:
-                        dec: ActionDecision = (
-                            self._policy.step(ts) if work is None else work.call(partial(self._policy.step, ts), "策略决策")
-                        )
+                        step = partial(self._policy.step, ts)
+                        if history is not None and planning_status == "ready":
+                            starts_round = last_frame_playing and not run.active
+                            cutoff = None
+                            if starts_round:
+                                observed = opening_countdown_t is not None or next_start_observed is True
+                                known_start = (
+                                    observed and perc.player.detected and (perc.hp_ratio or 0.0) >= 0.80
+                                    and history_countdown is not None
+                                    and now_t - history_countdown[0] <= COUNTDOWN_MAX_GAP_S
+                                )
+                                cutoff = history_countdown[1] if known_start else None
+                                history_countdown = None
+                            step = partial(_step_with_history, history, ts, step, starts_round=starts_round, cutoff=cutoff)
+                        dec: ActionDecision = step() if work is None else work.call(step, "策略决策")
                         planning_scope = "lamp"
                         if planning_status == "ready":
                             horizon_failed = getattr(self._policy, "lamp_horizon_failed", False)
@@ -1007,6 +1072,8 @@ class BotRunner:
                         or not guarded.can_send_input(time.perf_counter())
                     ):
                         self._ctrl.release_all()
+                        if lamps is not None:
+                            lamps.cliff_interrupted(ts.t, cliff_plan, dec, "stopped")
                         guarded.abort("输入前复核失败或收到暂停指令")
                         break
                     elif batch is not None and batch.stop_reason(time.perf_counter()) is not None:
@@ -1066,6 +1133,11 @@ class BotRunner:
                         guarded.record_space_dispatch(
                             time.perf_counter(), grappling=dec.state == "GRAPPLING", down=actual_down,
                             pressed=input_sent and actual_down,
+                        )
+                    if history is not None and planning_status == "ready" and frame_interruption is None:
+                        history.note_dispatch(
+                            ts.t, dec, space_pressed=input_sent and actual_down,
+                            space_released=input_sent and not actual_down,
                         )
                     if perc.state != GameState.PLAYING:
                         if run.rush_planning is not None:

@@ -18,7 +18,9 @@ from coinrush.bot.guarded_grapple import GrappleContact
 from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.guarded_run import GuardedRestartMouse, GuardedSingleRun
 from coinrush.bot.guarded_vision import GuardedSceneEvidence
+from coinrush.bot.rolling_lamps import HistoricalHooks
 from coinrush.bot.runner import BotRunner
+from coinrush.bot.success_routes import SuccessRouteIndex
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
 from coinrush.humanizer import Humanizer
@@ -186,13 +188,14 @@ def run_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         on_decision=None, fail_key_down_at=None, guarded_seconds=None, expected_code=0,
         restart_delay_s=0.2, cursor_on_target=True, real_save=False, verify_before_click=None,
         fail_first_mouse_release=False, before_work=None, blocked_stage=None, fail_key_up=False, ocr_backend=None,
-        on_mouse_move=None, after_run=None,
+        on_mouse_move=None, after_run=None, rolling=False,
     ):
         cfg = AppConfig()
         cfg.recording.dir = str(tmp_path)
         cfg.bot = BotConfig(
             max_runs=max_runs, auto_restart=automatic, restart_delay_s=restart_delay_s,
             enable_human_jitter=False, save_run_logs=save_logs, save_death_clip=False,
+            lamp_strategy="rolling" if rolling else "route", lamp_planning="active" if rolling else "shadow",
         )
         hk = HotkeyListener(initially_active=True)
         game = ScriptedGame(steps, hk, start_t)
@@ -327,6 +330,94 @@ def _guarded_opening():
     return [Step(advance=0.125)] * 3 + [
         Step("countdown", advance=0.125), Step("fresh", advance=0.125),
     ]
+
+
+@pytest.mark.parametrize("guarded_seconds", [None, 15])
+def test_rolling_active_uses_the_runner_guard_without_replaying_inputs(run_batch, monkeypatch, guarded_seconds):
+    decisions, history_threads, starts, configured = [], set(), [], []
+    configure = runner_module.configure_lamp_policy
+
+    class HistoryProbe(HistoricalHooks):
+        def start_run(self, cutoff):
+            starts.append(cutoff)
+            super().start_run(cutoff)
+
+        def observe(self, ts):
+            history_threads.add(get_ident())
+            super().observe(ts)
+
+    def configure_active(policy, *args, **kwargs):
+        enabled = configure(policy, *args, **kwargs)
+        configured.append((enabled and policy._cliff_actions is not None, kwargs["mode"], kwargs["strategy"]))
+        return enabled
+
+    def record_decision(game, decision):
+        decisions.append((game.index, get_ident()))
+        return decision
+
+    monkeypatch.setattr(runner_module, "load_rolling_history",
+                        lambda vision: HistoryProbe(vision, SuccessRouteIndex(())))
+    monkeypatch.setattr(runner_module, "configure_lamp_policy", configure_active)
+    if guarded_seconds is None:
+        steps = [*_guarded_opening(), Step(advance=0.125), Step("fresh", advance=0.125)]
+        allowed_presses = {4}
+    else:
+        steps = [
+            *_guarded_opening(), Step("rush_flash", advance=0.125), *([Step("rush_a", advance=0.125)] * 3),
+            Step("rush_exit_flash", advance=0.125), *([Step("fresh", advance=0.125)] * 3),
+            Step(advance=0.125), Step("fresh", advance=0.125),
+        ]
+        allowed_presses = {4, 8, 12}
+    game, mouse, _, saved = run_batch(
+        steps, guarded_seconds=guarded_seconds, save_logs=True, rolling=True, on_decision=record_decision,
+        expected_code=0 if guarded_seconds is None else 3,
+    )
+    assert configured == [(True, "active", "rolling")]
+    assert sum(stamp is not None for stamp in starts) == 1
+    assert history_threads == {thread for _, thread in decisions} == game.capture_threads
+    assert (get_ident() in history_threads) == (guarded_seconds is None)
+    presses = [index for index, up in game.key_frames if not up]
+    assert presses[0] == 4 and presses[-1] == (4 if guarded_seconds is None else 12)
+    assert set(presses) <= allowed_presses
+    assert game.key_frames[-1][1] is True
+    assert len(mouse.moves) == len(saved) == 1
+    assert saved[0]["start_observed"] is True
+
+
+def test_guarded_rolling_discards_a_late_history_observation(run_batch, monkeypatch, capsys):
+    entered, unblock = Event(), Event()
+    decisions = []
+
+    class BlockingHistory(HistoricalHooks):
+        def observe(self, ts):
+            if ts.t >= 0.625:
+                entered.set()
+                unblock.wait(2.0)
+            super().observe(ts)
+
+    def record_decision(game, decision):
+        decisions.append(game.index)
+        return decision
+
+    def finish_worker(game):
+        try:
+            assert entered.is_set()
+            assert decisions == [4]
+            assert game.key_frames == [(4, False), (5, True)]
+        finally:
+            unblock.set()
+            assert game.capture_closed.wait(1.0)
+
+    monkeypatch.setattr(runner_module, "load_rolling_history",
+                        lambda vision: BlockingHistory(vision, SuccessRouteIndex(())))
+    game, _, _, saved = run_batch(
+        [*_guarded_opening(), Step("fresh", advance=0.125), Step("fresh", advance=0.125)],
+        guarded_seconds=15, rolling=True, expected_code=1, on_decision=record_decision, after_run=finish_worker,
+    )
+    assert decisions == [4]
+    assert game.key_frames == [(4, False), (5, True)]
+    assert not saved
+    assert "策略决策超时" in capsys.readouterr().out
 
 
 def test_guarded_save(run_batch, tmp_path, capsys):
@@ -604,8 +695,23 @@ def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, m
     assert len(list(tmp_path.glob("runs/*/settlement.png"))) == (1 if last_screen == "settle" else 0)
 
 
-@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost", "slow_frame"])
+@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost", "slow_frame", "rolling_settle"])
 def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run_batch, monkeypatch, outcome):
+    rolling = outcome == "rolling_settle"
+    game_in_progress = None
+    history_interrupts = []
+    if rolling:
+        outcome = "settle"
+
+        class HistoryProbe(HistoricalHooks):
+            def interrupt(self):
+                if game_in_progress is not None:
+                    history_interrupts.append(game_in_progress.index)
+                super().interrupt()
+
+        monkeypatch.setattr(runner_module, "load_rolling_history",
+                            lambda vision: HistoryProbe(vision, SuccessRouteIndex(())))
+
     def swing_evidence(_canvas, perc, *_args, **_kwargs):
         contact = None
         if perc.player.detected or outcome != "missing_wire":
@@ -613,6 +719,8 @@ def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run
         return GuardedSceneEvidence(full_hud=True, grapple_contact=contact)
 
     def grapple_decision(game, decision):
+        nonlocal game_in_progress
+        game_in_progress = game
         hold = game.index <= 5
         return replace(decision, desired_space_down=hold, state="GRAPPLING" if hold else "AIRBORNE")
 
@@ -629,12 +737,15 @@ def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run
             Step("fresh", foreground=outcome != "focus_lost", advance=0.0625), Step(advance=0.0625),
         ],
         guarded_seconds=15, expected_code=3 if outcome == "settle" else 1, on_decision=grapple_decision,
+        rolling=rolling,
         before_work=delay_bridge if outcome == "slow_frame" else None,
         blocked_stage="inference" if outcome == "slow_frame" else None,
     )
     assert game.key_frames == [(4, False), (6 if outcome in ("missing_wire", "slow_frame") else 7, True)]
     assert len(mouse.moves) == 1
     assert bool(saved) == (outcome == "settle")
+    if rolling:
+        assert 6 in history_interrupts
 
 
 def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
-from coinrush.bot.cliff_route import _MIN_FRAME_S
+from coinrush.bot.cliff_route import _MIN_FRAME_S, _Window
 from coinrush.bot.lamp_planner import _CENTER_TO_FEET_PX, _release_pose
 from coinrush.bot.laser_handoff import _STEEP_CLAW, _contact_time
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
@@ -23,6 +23,10 @@ _SAMPLE_S = 0.040
 _MAX_SHOT_S = _HORIZON_S - 0.170  # Reserve the full claw simulation after a predicted input.
 _LANDING_CLEARANCE_PX = 18.0
 _MAX_RELEASE_PROJECTION_S = 0.425
+# A fast current frame does not bound the next frame's capture and inference.
+# Cover the 31 ms measured tail and a 50 ms stall before deferring a safe shot.
+_HOOK_WAIT_RESERVE_S = 0.050
+_HOOK_WAIT_SAMPLE_S = 0.008
 _MANUAL_BOOST_VY_PX_S = -150.0
 _RELEASE_VY_PAD_PX_S = 75.0
 # Manual release bounds from the fixed and height-based swing studies.
@@ -51,6 +55,8 @@ class CliffActionHint:
     window_start_s: float
     window_end_s: float
     support: int
+    shot_times_s: tuple[float, ...] = field(default=(), kw_only=True)
+    target_lamp: Chandelier | None = field(default=None, kw_only=True)
 
     def matches(self, action: CliffAction) -> bool:
         return (
@@ -59,6 +65,13 @@ class CliffActionHint:
             and 0.0 <= self.window_start_s <= action.latest_s
             and action.earliest_s <= self.window_end_s <= _HORIZON_S
             and self.window_start_s <= self.window_end_s
+        )
+
+    def prefers_delay(self, lamp: Chandelier, delay: float) -> bool:
+        return (
+            self.target_lamp is lamp and self.matches(CliffAction("hook", delay, delay, lamp.dist_px))
+            and len(self.shot_times_s) >= 3
+            and all(0.5 * delay < t <= 1.5 * delay for t in self.shot_times_s)
         )
 
 
@@ -321,6 +334,35 @@ class CliffActionPlanner:
                 options.append(CliffActionPlan((release, relay)))
         return self._select(frame, options, "relay", None)
 
+    def historical_hook_wait(
+        self, frame: _RouteFrame, lamp: Chandelier, since_release_s: float | None,
+    ) -> CliffPlan | None:
+        """Choose a single-frame delay within a stable window for the ordinary target."""
+        p = frame.ts.perception
+        dt = frame.frame_s
+        if (self._lookup is None or frame.wait_only or not frame.forecast.speed_trusted
+                or frame.forecast.evidence_source != "observed" or frame.forecast.observed_lamps < 2
+                or not 0.0 < dt <= 0.034 or p.is_rush or p.obstacles or p.player.shielded
+                or lamp not in p.chandeliers or lamp not in frame.ts.valid_chandeliers):
+            return None
+        phase = "first_hook" if since_release_s is None else "relay"
+        hint = self._hint_for(frame, phase, since_release_s)
+        if hint is None or not hint.prefers_delay(lamp, dt):
+            return None
+        route = self._route
+        reserve = max(2 * dt, _HOOK_WAIT_RESERVE_S)
+        samples = math.ceil(reserve / _HOOK_WAIT_SAMPLE_S)
+        step = reserve / samples
+        grid = (i * step for i in range(samples))
+        delays = tuple(sorted({*grid, dt, reserve}))
+        for delay in delays:
+            y, vy = route._fall(frame.y, frame.vy, delay)
+            if route._verified_contact(frame, y, vy, delay, speed=None) is not lamp:
+                return None
+        if not route._safe_to_wait(frame, lamp, _Window(lamp, reserve, reserve)):
+            return None
+        return route._window_plan(frame, "wait", "historical_hook_wait", _Window(lamp, dt, reserve))
+
     def _relay(
         self, frame: _RouteFrame, center_y: float, delay: float, earliest: float, step: float,
     ) -> CliffAction | None:
@@ -444,6 +486,16 @@ class CliffActionPlanner:
     ) -> CliffActionPlan | None:
         if len(options) < 2 or self._lookup is None:
             return options[0] if options else None
+        hint = self._hint_for(frame, phase, since_release_s)
+        if hint is not None:
+            for plan in options:
+                if hint.matches(plan.actions[-1]):
+                    return plan
+        return options[0]
+
+    def _hint_for(
+        self, frame: _RouteFrame, phase: CliffActionPhase, since_release_s: float | None,
+    ) -> CliffActionHint | None:
         now = frame.ts.t
         if self._lookup_phase != phase or self._lookup_at is None or not 0.0 <= now - self._lookup_at < 0.1:
             self._lookup_phase, self._lookup_at = phase, now
@@ -452,13 +504,11 @@ class CliffActionPlanner:
             except Exception:
                 self._hint = None
         hint = self._hint
-        if isinstance(hint, CliffActionHint):
-            age = now - self._lookup_at
-            hint = replace(
-                hint, target_px=hint.target_px - frame.forecast.speed_px_s * age,
-                window_start_s=max(0.0, hint.window_start_s - age), window_end_s=hint.window_end_s - age,
-            )
-            for plan in options:
-                if hint.matches(plan.actions[-1]):
-                    return plan
-        return options[0]
+        if not isinstance(hint, CliffActionHint):
+            return None
+        age = now - self._lookup_at
+        return replace(
+            hint, target_px=hint.target_px - frame.forecast.speed_px_s * age,
+            window_start_s=max(0.0, hint.window_start_s - age), window_end_s=hint.window_end_s - age,
+            shot_times_s=tuple(t - age for t in hint.shot_times_s),
+        )

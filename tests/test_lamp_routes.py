@@ -50,18 +50,18 @@ def test_legacy_baseline_and_real_landing() -> None:
 
 
 @pytest.mark.parametrize("launch_speed", (520, 735, 810))
-def test_standard_simulation_applies_rolling_only_on_a_safe_shore(launch_speed: int) -> None:
+def test_standard_rolling_simulation_only_observes_shore_release(launch_speed: int) -> None:
     case = replace(_case("tight-39"), offsets_px=(0, 260), speed_px_s=510)
     ordinary = lab.simulate(case, launch_speed, 2, "active")
     rolling = lab.simulate(case, launch_speed, 2, "rolling")
     trace = lab._HookTrace()
 
     assert lab._simulate(case, launch_speed, 2, "rolling", trace=trace) == rolling
-    assert ordinary.outcome == rolling.outcome == "landed"
+    assert ordinary == rolling and rolling.outcome == "landed"
     assert ordinary.damage_hits == rolling.damage_hits == 0
     assert rolling.grapple_frames == ordinary.grapple_frames
-    applied = [plan for plan in trace.cliff_plans.values() if plan["reason"] == "rolling_shore_release"]
-    assert len(applied) == 1 and applied[0]["applied"] and applied[0]["decision_reason"] == "grapple_release"
+    proposals = [plan for plan in trace.cliff_plans.values() if plan["reason"] == "rolling_shore_release"]
+    assert proposals and all(not plan["applied"] and plan["decision_reason"] == "grapple_hold" for plan in proposals)
 
 
 def test_rolling_terminal_last_chance_catches_the_visible_last_lamp() -> None:
