@@ -78,6 +78,7 @@ class BotPolicy:
         self._lamp_horizon: LampHorizonTracker | None = None
         self._lamp_planner: LampPlanner | None = None
         self._lamp_planning_active = False
+        self._experimental_rolling_shore_release = False
         self._lamp_horizon_failed = False
         self._last_lamp_plan: LampPlan | None = None
         self._cliff_forecaster: CliffForecaster | None = None
@@ -100,12 +101,13 @@ class BotPolicy:
         active: bool = False,
         strategy: str = "route",
         action_lookup: CliffActionLookup | None = None,
+        experimental_rolling_shore_release: bool = False,
     ) -> None:
         """Evaluate lamp routes with an optional rolling action forecast.
 
         The rolling strategy accepts a causal lookup to rank verified
-        windows. In active mode it can release early to a confirmed shore
-        or rescue a short landing with a close, visible relay.
+        windows. Active mode can rescue a short landing with a close visible
+        relay. Early shore release is available as an explicit offline experiment.
         """
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
@@ -128,6 +130,7 @@ class BotPolicy:
         self._laser_handoff = (LaserHandoff(self._cfg, self._ref_x, _GROUND_JUMP_VY_PX_S)
                                if forecaster is not None else None)
         self._lamp_planning_active = active
+        self._experimental_rolling_shore_release = experimental_rolling_shore_release
         self._lamp_horizon_failed = False
         self._last_lamp_plan = None
         self._last_cliff_plan = None
@@ -949,7 +952,7 @@ class BotPolicy:
                 and rolling.actions[0].kind == "release" and rolling.actions[0].earliest_s == 0.0
                 and rolling.actions[-1].kind == "land"
             )
-            rolling_release = rolling_shore and self._lamp_planning_active
+            rolling_release = rolling_shore and self._lamp_planning_active and self._experimental_rolling_shore_release
             if rolling_shore:
                 self._last_cliff_action_plan = replace(rolling, applied=rolling_release)
                 self._last_cliff_plan = CliffPlan(

@@ -135,6 +135,18 @@ def test_rolling_release_counts_only_observed_space_up_and_keeps_block_examples(
     assert summary["blocked_reasons"] == {"release_failed": 1, "focus_lost": 1}
 
 
+def test_observed_rolling_shore_release_is_not_credited_for_a_later_ordinary_release():
+    stats = CliffPlanningStats("active", 1.0)
+    proposal = CliffPlan("release", "shore", "rolling_shore_release")
+    stats.observe(1.2, proposal, ActionDecision(True, "GRAPPLING", "grapple_hold"),
+                  space_down=True, space_pressed=False, interruption=None)
+    stats.observe(1.3, None, ActionDecision(False, "AIRBORNE", "grapple_release"),
+                  space_down=False, space_pressed=False, space_released=True, interruption=None)
+    assert stats.summary()["actions"]["release"] == {
+        "suggested_frames": 1, "suggested_episodes": 1, "executed": 0,
+    }
+
+
 @pytest.mark.parametrize(("value", "strategy"), [("", "route"), ('"rolling"', "rolling"), ('"ROLLING"', "route")])
 def test_rolling_strategy_requires_explicit_config(tmp_path, value, strategy):
     config = tmp_path / "bot.toml"

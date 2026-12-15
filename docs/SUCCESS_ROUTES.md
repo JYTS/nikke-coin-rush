@@ -34,7 +34,9 @@ if snapshot is not None:
 
 ## 在机器人中启用
 
-在本机配置的 `[bot]` 下设置 `lamp_strategy = "rolling"`。`lamp_planning = "shadow"` 只评估，`"active"` 允许滚动物理规划在对岸落点有充分余量时提前松钩，`"off"` 使用原控制。省略策略选项时使用 `route`。
+在本机配置的 `[bot]` 下设置 `lamp_strategy = "rolling"`。`lamp_planning = "shadow"` 只评估，`"active"` 允许执行已核验的末灯补救和历史择时，`"off"` 使用原控制。省略策略选项时使用 `route`。常规滚动只记录提前松钩建议。离线实验可显式调用 `enable_lamp_planning(..., strategy="rolling", active=True, experimental_rolling_shore_release=True)` 执行该建议。
+
+32 组连续合成对照中，执行提前松钩时出现三组大幅距离回退，分别为 3,292→248 m、3,377→910 m 和 3,385→1,320 m。仅关闭提前松钩后，坠崖次数从 24 降到 23，原成功案例损失为 0，受伤次数持平，总距离从 51,735 m 增至 55,788 m。
 
 将数值库放在 `build/success-routes.json`。机器人在启用滚动策略后读取一次。缺库、坏库或开局时钟未确认时，由物理规划继续处理。实时查询以观察到的最后一个开局倒计时秒为截止时间，排除该秒及之后的记录。
 

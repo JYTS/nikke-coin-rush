@@ -1422,13 +1422,14 @@ def test_rolling_terminal_relay_hooks_before_the_lamp_leaves_eligible_range():
 
 
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])
-def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
+def test_rolling_release_requires_an_explicit_experiment_and_a_confirmed_safe_shore(shore):
     speed = 510.0
     cfg = BotConfig(default_vx_px_s=speed, enable_human_jitter=False)
-    route, shadow, active = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(3)]
+    route, shadow, active, experiment = [BotPolicy(cfg, rng=random.Random(0)) for _ in range(4)]
     route.enable_lamp_planning(_VISION, active=True)
     shadow.enable_lamp_planning(_VISION, strategy="rolling")
     active.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    experiment.enable_lamp_planning(_VISION, strategy="rolling", active=True, experimental_rolling_shore_release=True)
     for tick in range(11):
         t = tick * _DT
         feet = 414.0 + 310.0 * min(t, 0.1) - 260.0 * max(0.0, t - 0.1)
@@ -1452,7 +1453,8 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         ))
         ordinary = route.step(frame)
         assert shadow.step(frame) == ordinary
-        decision = active.step(frame)
+        assert active.step(frame) == ordinary
+        decision = experiment.step(frame)
         if tick == 0:
             assert ordinary.reason == "grapple_chandelier"
         elif tick < 10:
@@ -1466,12 +1468,14 @@ def test_rolling_release_requires_active_mode_and_a_confirmed_safe_shore(shore):
         assert [action.kind for action in planned.actions] == ["release", "land"]
         assert planned.actions[0].earliest_s == 0.0
         assert 0.0 < planned.actions[1].earliest_s <= planned.actions[1].latest_s <= planned.horizon_s
-        assert active.last_cliff_action_plan == replace(planned, applied=True)
-        assert active.last_cliff_plan.reason == "rolling_shore_release"
-        assert shadow.last_cliff_plan == replace(active.last_cliff_plan, applied=False)
+        assert experiment.last_cliff_action_plan == replace(planned, applied=True)
+        assert experiment.last_cliff_plan.reason == "rolling_shore_release"
+        assert active.last_cliff_action_plan == planned
+        assert active.last_cliff_plan == shadow.last_cliff_plan == replace(experiment.last_cliff_plan, applied=False)
     else:
         assert decision == ordinary
         assert active.last_cliff_action_plan is None
+        assert experiment.last_cliff_action_plan is None
 
 
 def _relay_history_index(query, distances, *, unique_target=True, near_failure=False):
