@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from coinrush.bot.config import BotConfig
 from coinrush.bot.rush_phase import (
     RushPhase,
     RushPhaseTracker,
@@ -33,6 +34,9 @@ _MIN_FORMATION_GOLD = 6
 _UPPER_COIN_Y = 312.0  # The letter top row at y=322 permits 10 px of vision error.
 _FORMATION_BOTTOM_Y = 486.0
 _UPPER_APPROACH_S = 0.32
+_TOUCHDOWN_MARGIN_PX = 6.0
+_TOUCHDOWN_FALL_MARGIN_PX_S = 60.0
+_TOUCHDOWN_CLAW_SLOPE = 1.19  # Upper estimate from the visible claw calibration.
 
 RushStrategy = Literal["coins", "cadence"]
 RushCoinBand = Literal["upper", "letters"]
@@ -70,6 +74,7 @@ class RushPlanner:
         self._calibrate_until: float | None = None
         self._last_t: float | None = None
         self._unwrapped_h: tuple[float, float] | None = None
+        self._last_air_sample: TrackedState | None = None
 
     def begin(self, t: float) -> None:
         self._calibrate_until = t + _ENTRY_CALIBRATION_S if math.isfinite(t) else -math.inf
@@ -164,6 +169,85 @@ class RushPlanner:
         if letters >= _MIN_FORMATION_GOLD:
             return "letters"
         return None
+
+    def touchdown_deadline(
+        self, ts: TrackedState, phase: RushPhase | None, coin_band: RushCoinBand | None, cfg: BotConfig,
+    ) -> float | None:
+        """Estimate the latest plausible time before this descent reaches flat ground."""
+        previous = self._last_air_sample
+        self._last_air_sample = None
+        p = ts.perception
+        player, feet_y = p.player, ts.eff_feet_y
+        box = player.bbox
+        if (
+            self._strategy != "coins" or not p.is_rush or p.rush_ending
+            or not p.has_ground_under_player or p.cliffs or p.obstacles or p.next_cliff_dist_px is not None
+            or ts.grounded or player.on_ground or not player.detected or box is None
+            or player.feet_y is None or feet_y is None
+            or not all(math.isfinite(v) for v in (ts.t, feet_y, player.feet_y, ts.vy_px_s, ts.floor_y))
+            or not (16 <= box.w <= 85 and 22 <= box.h <= 90 and abs(box.cx - self._ref_x) <= 45)
+            or abs(feet_y - player.feet_y) > 3.0 or abs(feet_y - box.y2) > 6.0 or feet_y >= ts.floor_y
+        ):
+            return None
+        self._last_air_sample = ts
+        if previous is None or coin_band != "letters" or phase is None or not phase.source.startswith("coins:"):
+            return None
+
+        dt = ts.t - previous.t
+        if not 0.008 <= dt <= 0.070 or previous.vy_px_s < 400.0 or previous.floor_y != ts.floor_y:
+            return None
+        # These observations were validated before retaining the previous sample.
+        assert previous.perception.player.bbox is not None and previous.eff_feet_y is not None
+        center_delta = box.cy - previous.perception.player.bbox.cy
+        center_vy = center_delta / dt
+        if (
+            center_vy < 400.0 or abs(center_vy - ts.vy_px_s) > 250.0
+            or abs(center_vy - previous.vy_px_s) > 250.0 + cfg.gravity_px_s2 * dt
+            or abs(feet_y - previous.eff_feet_y - center_delta) > 12.0
+        ):
+            return None
+
+        # Favor a higher initial pose, slower descent and lower floor to give
+        # the existing emergency shot more time. The descent caps at terminal speed.
+        start_y = min(feet_y, box.cy + 27.5) - _TOUCHDOWN_MARGIN_PX
+        distance = ts.floor_y + _TOUCHDOWN_MARGIN_PX - start_y
+        gravity, terminal = cfg.gravity_px_s2, cfg.max_fall_vy_px_s
+        if not (gravity > 0.0 and terminal > 0.0):
+            return None
+        vy = min(terminal, min(center_vy, ts.vy_px_s) - _TOUCHDOWN_FALL_MARGIN_PX_S)
+        until_terminal_s = (terminal - vy) / gravity
+        distance_to_terminal = 0.5 * (vy + terminal) * until_terminal_s
+        if distance >= distance_to_terminal:
+            return until_terminal_s + (distance - distance_to_terminal) / terminal
+        return 2.0 * distance / (vy + math.sqrt(vy * vy + 2.0 * gravity * distance))
+
+    def lamp_after_touchdown(
+        self, ts: TrackedState, phase: RushPhase, lamp: Chandelier, cfg: BotConfig, deadline_s: float, frame_s: float,
+    ) -> bool:
+        """Reject only when a confirmed lamp lies beyond the best-case claw travel."""
+        if lamp != phase.visible_lamp:
+            return False
+        lag_s = max(0.0, cfg.grapple_input_lag_s - min(0.008, frame_s / 4.0))
+        if deadline_s <= lag_s:
+            return True
+
+        travel_px = cfg.grapple_claw_vx_px_s * (deadline_s - lag_s)
+        margin = _TOUCHDOWN_MARGIN_PX
+        # The lamp and claw move towards each other. Use the near edge of the
+        # whole box, and the faster of the two available scroll estimates.
+        scroll = max(ts.vx_px_s, phase.speed_px_s)
+        hand_x = self._ref_x + cfg.grapple_hand_dx_px
+        if hand_x + travel_px + scroll * deadline_s < lamp.bbox.x1 - margin:
+            return True
+
+        # Claw rise is faster than terminal fall, so the tip reaches its
+        # highest point relative to the lamp just before landing.
+        rise_px_s = _TOUCHDOWN_CLAW_SLOPE * cfg.grapple_claw_vx_px_s
+        if rise_px_s <= cfg.max_fall_vy_px_s:
+            return False
+        tip_y = ts.floor_y - margin - cfg.grapple_hand_dy_px - _TOUCHDOWN_CLAW_SLOPE * travel_px
+        catch_bottom_y = lamp.bbox.y1 + 0.65 * lamp.bbox.h + margin
+        return tip_y > catch_bottom_y
 
     def ground_plan(
         self, ts: TrackedState, phase: RushPhase | None, *,

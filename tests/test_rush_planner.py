@@ -6,10 +6,11 @@ from dataclasses import replace
 import pytest
 
 from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_planner import _ray_intercepts_chandelier
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.rush_planner import RushPlanner
 from coinrush.bot.tracker import TrackedState
-from coinrush.vision.types import BBox, GameState
+from coinrush.vision.types import BBox, CliffSegment, GameState, Obstacle
 from tests.test_rush_phase import _coin, _lamp, _tracked, _word
 
 _PLAYER_X = 445
@@ -30,6 +31,12 @@ def _airborne(ts: TrackedState) -> TrackedState:
     p = ts.perception
     player = replace(p.player, bbox=BBox(425, 360, 465, 420), feet_y=420.0, on_ground=False)
     return replace(ts, perception=replace(p, player=player), grounded=False, eff_feet_y=420.0)
+
+
+def _descending(ts: TrackedState, feet_y: int, vy: float) -> TrackedState:
+    p = ts.perception
+    player = replace(p.player, bbox=BBox(425, feet_y - 55, 465, feet_y), feet_y=float(feet_y), on_ground=False)
+    return replace(ts, perception=replace(p, player=player), grounded=False, eff_feet_y=float(feet_y), vy_px_s=vy)
 
 
 @pytest.mark.parametrize("fps", [24, 40, 60])
@@ -309,16 +316,111 @@ def test_coin_strategy_only_stays_low_when_visible_coins_support_it(monkeypatch,
         assert active.last_rush_plan is None
 
 
-def test_coin_strategy_preserves_an_existing_emergency_grapple(monkeypatch) -> None:
-    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: False)
+def test_coin_strategy_preserves_an_existing_emergency_grapple() -> None:
     active = _policy()
     active.enable_rush_planning(active=True)
-    for t, feet, vy in ((0.0, 354.0, 650.0), (0.025, 370.0, 730.0), (0.05, 390.0, 820.0)):
-        ts = _airborne(_tracked(t, _word(715 - _SPEED * t)))
-        assert not active.step(replace(ts, eff_feet_y=feet, vy_px_s=vy)).desired_space_down
-    x = 715 - _SPEED * 0.075
-    ts = _airborne(_tracked(0.075, _word(x), (_lamp(x),)))
-    assert active.step(replace(ts, eff_feet_y=415.0, vy_px_s=900.0)).reason == "grapple_chandelier"
+    for t, feet, vy in ((0.0, 298, 865.0), (0.025, 321, 940.0), (0.05, 347, 1030.0)):
+        ts = _descending(_tracked(t, _word(778 - _SPEED * t)), feet, vy)
+        assert not active.step(ts).desired_space_down
+    x = 778 - _SPEED * 0.075
+    lamp = _lamp(x, y=285, height=70)
+    ts = _descending(_tracked(0.075, _word(x), (lamp,)), 375, 1110.0)
+    assert _ray_intercepts_chandelier(375, 1152.5, ts.vx_px_s, _PLAYER_X, lamp, BotConfig(), 535)
+    assert active.step(ts).reason == "grapple_chandelier"
+    assert active.last_rush_plan is None
+
+
+def test_coin_strategy_skips_emergency_grapple_that_would_land_first() -> None:
+    active, shadow, baseline = _policy(), _policy(), _policy()
+    active.enable_rush_planning(active=True)
+    shadow.enable_rush_planning()
+    steps = ((0.0, 420, 700.0), (0.025, 439, 780.0), (0.05, 461, 870.0))
+    for t, feet, vy in steps:
+        ts = _descending(_tracked(t, _word(733 - _SPEED * t)), feet, vy)
+        assert active.step(ts) == shadow.step(ts) == baseline.step(ts)
+
+    t = 0.075
+    x = 733 - _SPEED * t
+    shot = _descending(_tracked(t, _word(x), (_lamp(x),)), 485, 950.0)
+    assert not active.step(shot).desired_space_down
+    baseline_shot = baseline.step(shot)
+    assert baseline_shot.reason == "grapple_chandelier" and baseline_shot.desired_space_down
+    assert shadow.step(shot) == baseline_shot
+    assert baseline.last_rush_plan is None
+    plan = active.last_rush_plan
+    assert plan is not None and plan.action == "wait" and plan.reason == "phase_lamp_after_touchdown"
+    assert plan.applied and shadow.last_rush_plan == replace(plan, applied=False)
+
+    # The shadow recommendation must not preempt the existing hold or release.
+    follow = _descending(_tracked(0.10, _word(733 - _SPEED * 0.10)), 510, 1030.0)
+    assert shadow.step(follow) == baseline.step(follow)
+    assert shadow.last_rush_plan is None
+    assert not active.step(follow).desired_space_down
+    landed = _tracked(0.75, ending=True)
+    release = baseline.step(landed)
+    assert release.reason == "grapple_release" and not release.desired_space_down
+    assert shadow.step(landed) == release
+
+
+@pytest.mark.parametrize(("lamp_y", "input_lag", "skip"), [
+    (220, 0.022, True),
+    (270, 0.022, False),
+    (270, 0.045, True),
+])
+def test_touchdown_guard_uses_lamp_height_and_input_delay(lamp_y: int, input_lag: float, skip: bool) -> None:
+    policy = BotPolicy(BotConfig(enable_human_jitter=False, grapple_input_lag_s=input_lag))
+    policy.enable_rush_planning(active=True)
+    for t, feet, vy in ((0.0, 390, 680.0), (0.025, 409, 760.0), (0.05, 429, 840.0)):
+        t_frame = _descending(_tracked(t, _word(733 - _SPEED * t)), feet, vy)
+        assert not policy.step(t_frame).desired_space_down
+    x = 733 - _SPEED * 0.075
+    shot = _descending(_tracked(0.075, _word(x), (_lamp(x, y=lamp_y),)), 452, 920.0)
+    assert policy.step(shot).desired_space_down is not skip
+    assert (policy.last_rush_plan is not None) is skip
+
+
+@pytest.mark.parametrize("scene", [
+    "upper", "missing_phase", "coasting_phase", "bad_previous_box", "box_jump",
+    "no_ground", "obstacle", "cliff", "cliff_distance", "ending", "outside_rush",
+    "cadence", "clipped_lamp", "no_baseline_target",
+])
+def test_touchdown_guard_defers_to_existing_safety_and_aim(monkeypatch, scene: str) -> None:
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: False)
+    baseline, active = _policy(), _policy()
+    active.enable_rush_planning(active=True, strategy="cadence" if scene == "cadence" else "coins")
+    for t, feet, vy in ((0.0, 420, 700.0), (0.025, 439, 780.0), (0.05, 461, 870.0)):
+        coins = () if scene == "missing_phase" else _word(733 - _SPEED * t)
+        ts = _descending(_tracked(t, coins, is_rush=scene != "outside_rush"), feet, vy)
+        if t == 0.05 and scene == "bad_previous_box":
+            p = ts.perception
+            ts = replace(ts, perception=replace(p, player=replace(p.player, bbox=None)))
+        assert active.step(ts) == baseline.step(ts)
+
+    x = 733 - _SPEED * 0.075
+    coins = _word(x)
+    if scene == "upper":
+        coins += tuple(_coin(cx, 268) for cx in (550, 596, 643))
+    if scene in ("missing_phase", "coasting_phase"):
+        coins = tuple(_coin(cx, 410) for cx in (505, 530, 552, 589, 653, 760))
+    lamp = _lamp(x, height=47, y=285) if scene == "clipped_lamp" else _lamp(x)
+    if scene == "no_baseline_target":
+        lamp = _lamp(x + 150)
+    frame = _tracked(0.075, coins, (lamp,), ending=scene == "ending", is_rush=scene != "outside_rush")
+    shot = _descending(frame, 485, 950.0)
+    p = shot.perception
+    if scene == "box_jump":
+        shot = replace(shot, perception=replace(p, player=replace(p.player, bbox=BBox(425, 450, 465, 485))))
+    if scene == "no_ground":
+        shot = replace(shot, perception=replace(p, has_ground_under_player=False))
+    if scene == "obstacle":
+        shot = replace(shot, perception=replace(p, obstacles=(Obstacle("table", BBox(650, 500, 730, 562), 205),)))
+    if scene == "cliff":
+        shot = replace(shot, perception=replace(p, cliffs=(CliffSegment(600, 750),)))
+    if scene == "cliff_distance":
+        shot = replace(shot, perception=replace(p, next_cliff_dist_px=150.0))
+    action = baseline.step(shot)
+    assert action.desired_space_down is (scene not in ("ending", "no_baseline_target"))
+    assert active.step(shot) == action
     assert active.last_rush_plan is None
 
 

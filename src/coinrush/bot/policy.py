@@ -461,6 +461,7 @@ class BotPolicy:
         rush_planner = self._rush_planner if p.is_rush else None
         rush_phase = None
         rush_coin_band = None
+        rush_touchdown_s = None
         rush_aim_ok = True
         verified_rush_fall = False
         if p.is_rush:
@@ -468,6 +469,7 @@ class BotPolicy:
                 try:
                     rush_phase = rush_planner.observe(ts)
                     rush_coin_band = rush_planner.coin_band(ts, rush_phase)
+                    rush_touchdown_s = rush_planner.touchdown_deadline(ts, rush_phase, rush_coin_band, cfg)
                 except Exception:
                     # Optional perception must not interrupt tap or grapple release.
                     rush_planner.reset()
@@ -841,6 +843,7 @@ class BotPolicy:
                     )
                     baseline_lamp = None
                     stayed_with_coins = False
+                    lamp_after_touchdown = False
                     for ch in ts.valid_chandeliers:
                         if ts.eff_feet_y <= ch.anchor_y - 30.0 and ch.dist_px < 65.0 and eff_vy < 600.0:
                             continue
@@ -912,10 +915,18 @@ class BotPolicy:
                             if rush_coin_band == "letters" and not emergency_target:
                                 stayed_with_coins = True
                                 continue
+                            if (
+                                emergency_target and rush_touchdown_s is not None and rush_phase is not None
+                                and rush_planner.lamp_after_touchdown(ts, rush_phase, ch, cfg, rush_touchdown_s, dt)
+                            ):
+                                lamp_after_touchdown = True
+                                continue
                             aimed_lamp = ch
                             break
                     if rush_phase is not None and baseline_lamp is not None and aimed_lamp is None:
                         reason = "phase_stay_with_coins" if stayed_with_coins else "phase_lamp_conflict"
+                        if lamp_after_touchdown:
+                            reason = "phase_lamp_after_touchdown"
                         self._last_rush_plan = RushPlan.from_phase(
                             rush_phase, "wait", reason, applied=self._rush_planning_active,
                         )
