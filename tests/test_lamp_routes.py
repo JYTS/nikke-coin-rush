@@ -12,6 +12,7 @@ from coinrush.bot.config import BotConfig
 from coinrush.bot.tracker import TrackedState
 from coinrush.cli import main
 from coinrush.sim import lamp_routes as lab
+from coinrush.sim.lamp_hook_study import HOOK_CASES
 from coinrush.sim.physics import SimChandelier, SimWorld, SwingReleaseCurve, WorldConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, Obstacle, PlayerState
 
@@ -63,12 +64,12 @@ def test_standard_simulation_applies_rolling_only_on_a_safe_shore(launch_speed: 
     assert len(applied) == 1 and applied[0]["applied"] and applied[0]["decision_reason"] == "grapple_release"
 
 
-@pytest.mark.parametrize(("case", "seed"), [(_case("a-39"), 19), (lab.LONG_PREFIX_CASE, 2401)], ids=["a-39", "long-3"])
-def test_rolling_terminal_relay_catches_the_visible_last_lamp(case: lab.RouteCase, seed: int) -> None:
-    curve = SwingReleaseCurve(gravity_px_s2=4400.0, apex_feet_y_px=252.5)
+def test_rolling_terminal_last_chance_catches_the_visible_last_lamp() -> None:
+    case = next(case for case in HOOK_CASES if case.name == "unknown-3")
+    curve = SwingReleaseCurve(gravity_px_s2=3500.0, apex_feet_y_px=262.5)
     ordinary_trace, rolling_trace = lab._HookTrace(frames=[]), lab._HookTrace(frames=[])
-    ordinary = lab._simulate(case, None, seed, "active", curve, trace=ordinary_trace)
-    rolling = lab._simulate(case, None, seed, "rolling", curve, trace=rolling_trace)
+    ordinary = lab._simulate(case, None, 19, "active", curve, trace=ordinary_trace)
+    rolling = lab._simulate(case, None, 19, "rolling", curve, trace=rolling_trace)
 
     assert ordinary.outcome == "fell_in_cliff_after_grapple"
     assert rolling.outcome == "landed"
@@ -80,7 +81,7 @@ def test_rolling_terminal_relay_catches_the_visible_last_lamp(case: lab.RouteCas
     assert rolling_trace.frame_randomness[:frame] == ordinary_trace.frame_randomness[:frame]
     assert rolling_trace.frame_randomness[frame][:3] == ordinary_trace.frame_randomness[frame][:3]
     proposal = rolling_trace.cliff_plans[frame]
-    assert proposal["reason"] == "rolling_terminal_relay"
+    assert proposal["reason"] == "rolling_terminal_last_chance"
     assert proposal["applied"]
     assert proposal["target_px"] in {lamp.dist_px for lamp in rolling_trace.frames[frame][0].perception.chandeliers}
 

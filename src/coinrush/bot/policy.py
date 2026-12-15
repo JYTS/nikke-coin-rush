@@ -1221,10 +1221,10 @@ class BotPolicy:
                     terminal_relay is not None and landing_plan is not None
                     and route_target is None and not has_target_ch and not route_wait_suggested
                 ):
-                    action_plan, target = terminal_relay
+                    action_plan, target, relay_reason = terminal_relay
                     self._last_cliff_action_plan = action_plan
                     self._last_cliff_plan = replace(
-                        landing_plan, action="hook", route="relay", reason="rolling_terminal_relay",
+                        landing_plan, action="hook", route="relay", reason=relay_reason,
                         target_px=target.dist_px, window_start_s=0.0, window_end_s=0.0,
                     )
                     route_target = target
@@ -1258,7 +1258,7 @@ class BotPolicy:
                     if worth and has_target_ch and not route_wait:
                         if added_hook:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
-                            if terminal_relay is not None and self._last_cliff_plan.reason == "rolling_terminal_relay":
+                            if terminal_relay is not None and self._last_cliff_action_plan is terminal_relay[0]:
                                 self._last_cliff_action_plan = replace(terminal_relay[0], applied=True)
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t

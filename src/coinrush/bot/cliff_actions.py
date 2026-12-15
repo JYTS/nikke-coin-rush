@@ -29,7 +29,9 @@ _FIXED_BOOST_PX_S = (0.85 * 520.0, 0.85 * 810.0)
 _HEIGHT_BOOSTS = ((3500.0, 235.0), (4400.0, 225.0))
 _TERMINAL_LAG_OFFSETS_S = (-0.010, 0.0, 0.010, 0.020)
 _TERMINAL_CONTACT_LIMIT_S = 0.085
+_TERMINAL_LAMP_INSET_PX = 2.0
 _ACTION = Literal["jump", "hook", "release", "land"]
+_TerminalRelayReason = Literal["rolling_terminal_relay", "rolling_terminal_last_chance"]
 CliffActionPhase = Literal["approach", "first_hook", "relay"]
 
 
@@ -160,7 +162,7 @@ class CliffActionPlanner:
 
     def terminal_relay(
         self, frame: _LandingFrame, landing: CliffPlan, ready_s: float,
-    ) -> tuple[CliffActionPlan, Chandelier] | None:
+    ) -> tuple[CliffActionPlan, Chandelier, _TerminalRelayReason] | None:
         """Check whether the last visible lamp can still rescue a short landing."""
         ts, flight = frame.ts, frame.flight
         bank, speed = frame.forecast.bank_px, frame.forecast.speed_px_s
@@ -184,40 +186,56 @@ class CliffActionPlanner:
                 or any(lamp.dist_px + 40.0 < other.dist_px < bank for other in ts.valid_chandeliers)
             ):
                 continue
-            if self._terminal_contact(frame, flight, lamp, fast_speed):
-                hook = CliffAction("hook", 0.0, 0.0, lamp.dist_px)
-                return CliffActionPlan((hook,)), lamp
+            support = min(self._terminal_support(frame, flight, lamp, fast_speed))
+            reason: _TerminalRelayReason
+            if support == 4:
+                reason = "rolling_terminal_relay"
+            elif support >= 2 and all(
+                self._terminal_window_closes(frame, near) for near in frame.lamps if near.dist_px <= 112.0
+            ):
+                reason = "rolling_terminal_last_chance"
+            else:
+                continue
+            hook = CliffAction("hook", 0.0, 0.0, lamp.dist_px)
+            return CliffActionPlan((hook,)), lamp, reason
         return None
 
-    def _terminal_contact(
+    def _terminal_support(
         self, frame: _LandingFrame, flight: FlightEstimate, lamp: Chandelier, fast_speed: float,
-    ) -> bool:
+    ) -> tuple[int, ...]:
+        """Count pose and scroll trajectories spanning every delay for each claw shape."""
         route = self._route
         cfg = replace(route._cfg, gravity_px_s2=flight.gravity_px_s2)
         slow_speed = route._slow_speed(frame.forecast.speed_px_s)
         ordinary = (cfg.grapple_hand_dx_px, cfg.grapple_hand_dy_px, 1.0)
-        # A one-frame bridge from the flight fit has a wider height band.
-        height_pad = 4.0 if flight.observation_age_s == 0.0 else 6.0
         delays = tuple(max(0.0, cfg.grapple_input_lag_s + offset) for offset in _TERMINAL_LAG_OFFSETS_S)
-        support = tuple(
-            tuple(
-                sum(
-                    (contact := _contact_time(
-                        cfg, lamp.bbox, route._ref_x, flight.feet_y + sign * height_pad,
-                        flight.vy_px_s + sign * 60.0, scroll, hand, lag, 2.0,
-                    )) is not None and contact <= _TERMINAL_CONTACT_LIMIT_S
-                    for scroll in (slow_speed, fast_speed) for sign in (-1, 1)
-                )
+        height_pad = 4.0 if flight.observation_age_s == 0.0 else 6.0
+
+        def covers_delays(hand: tuple[float, float, float], scroll: float, sign: int) -> bool:
+            return all(
+                (contact := _contact_time(
+                    cfg, lamp.bbox, route._ref_x, flight.feet_y + sign * height_pad,
+                    flight.vy_px_s + sign * 60.0, scroll, hand, lag, _TERMINAL_LAMP_INSET_PX,
+                )) is not None and contact <= _TERMINAL_CONTACT_LIMIT_S
                 for lag in delays
             )
+
+        return tuple(
+            sum(covers_delays(hand, scroll, sign) for scroll in (slow_speed, fast_speed) for sign in (-1, 1))
             for hand in (ordinary, _STEEP_CLAW)
         )
-        # Across the nominal and late inputs, one claw shape must support
-        # the entire band. Each shape must also be plausible on its own.
-        return (
-            all(max(counts) == 4 for counts in tuple(zip(*support))[1:])
-            and all(max(counts) >= 3 for counts in support)
-        )
+
+    def _terminal_window_closes(self, frame: _LandingFrame, lamp: Chandelier) -> bool:
+        route = self._route
+        cfg = route._cfg
+        slow_scroll = route._slow_speed(frame.forecast.speed_px_s)
+        next_frame_s = 0.75 * frame.frame_s
+        late_input_s = max(0.0, cfg.grapple_input_lag_s + _TERMINAL_LAG_OFFSETS_S[-1])
+        forward_hand_x = route._ref_x + max(cfg.grapple_hand_dx_px, _STEEP_CLAW[0])
+        visible_right_x = lamp.bbox.x2 - 0.12 * lamp.bbox.w - _TERMINAL_LAMP_INSET_PX
+        # Even with a faster frame and slower scroll, this claw would start
+        # beyond the lamp at the late input bound, regardless of body pose.
+        return forward_hand_x + slow_scroll * (next_frame_s + late_input_s) > visible_right_x
 
     def hold_plan(
         self, frame: _RouteFrame, baseline_wait_s: float, jump_ready_s: float,

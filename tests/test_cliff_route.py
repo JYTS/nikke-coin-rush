@@ -1314,14 +1314,26 @@ def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
         assert policy.last_cliff_action_plan is None
 
 
-@pytest.mark.parametrize("guard", [None, "cooldown", "stale", "prediction", "later_lamp", "ordinary_window", "shore"])
-def test_rolling_terminal_relay_requires_visible_unreserved_window(guard):
+@pytest.mark.parametrize("guard", [
+    None, "cooldown", "stale", "prediction", "later_lamp", "ordinary_window", "shore",
+    "late_steep_claw", "better_next_frame", "last_chance",
+])
+def test_rolling_terminal_relay_checks_each_claw_across_delays_and_preserves_later_windows(guard):
     speed, bank = 786.0, 253.0
-    lamp = _lamp(33.0)
-    ts = _frame(10, 288.0, 513.0, -180.0, (lamp,))
+    lamp, y, vy = _lamp(33.0), 295.0, 513.0
+    dt, gravity = _DT, 3447.0
+    if guard == "late_steep_claw":
+        # The steep claw launches beyond this lamp at the late input bound.
+        lamp, y, vy = _lamp(23.0, 285), 350.0, 250.0
+    elif guard == "last_chance":
+        y, dt = 288.0, 0.030
+    elif guard == "better_next_frame":
+        lamp, y, vy = _lamp(48.0), 288.0, 559.0
+        speed, bank, dt, gravity = 866.0, 268.0, 0.023, 4400.0
+    ts = _frame(10, y, vy, -180.0, (lamp,))
     ts = replace(ts, vx_px_s=speed)
     prediction = _Forecast(speed_px_s=speed, bank_px=bank, open_cliff=False, visible=(lamp,))
-    flight = FlightEstimate(288.0, 513.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    flight = FlightEstimate(y, vy, True, 6, "free_flight", gravity, 1350.0, ts.floor_y, 0.0, 0.1)
     landing = CliffPlan("baseline", "unknown", "landing_margin_short")
     ready_s = 0.0
     if guard == "cooldown":
@@ -1337,15 +1349,22 @@ def test_rolling_terminal_relay_requires_visible_unreserved_window(guard):
     elif guard == "shore":
         prediction = replace(prediction, bank_px=170.0)
     planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
-    frame = _LandingFrame(ts, prediction, flight, None, (lamp,), _DT)
+    frame = _LandingFrame(ts, prediction, flight, None, (lamp,), dt)
+    fast_speed = planner._route._fast_speed(speed)
+    if guard == "late_steep_claw":
+        assert planner._terminal_support(frame, flight, lamp, fast_speed) == (4, 0)
+    if guard == "better_next_frame":
+        assert 2 <= min(planner._terminal_support(frame, flight, lamp, fast_speed)) < 4
+        assert not planner._terminal_window_closes(frame, lamp)
     recommendation = planner.terminal_relay(frame, landing, ready_s)
-    if guard is not None:
+    if guard not in (None, "last_chance"):
         assert recommendation is None
     else:
-        plan, target = recommendation
+        plan, target, reason = recommendation
         assert target is lamp
         hook, = plan.actions
         assert hook.kind == "hook" and hook.earliest_s == hook.latest_s == 0.0
+        assert reason == ("rolling_terminal_last_chance" if guard == "last_chance" else "rolling_terminal_relay")
 
 
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])

@@ -26,4 +26,6 @@
 
 ## 滚动规划的末灯接力
 
-使用 `enable_lamp_planning(vision, library, strategy="rolling", active=True)` 启用末灯短钩。已看见对岸且自由飞行明显够不到时，策略用连续体心拟合复核当前画面的最后一盏近灯。发爪前会检查冷却、灯的可见轮廓、两种爪角，以及高度、下落速度、滚动速度和输入延迟的扰动。普通钩和已识别的下一帧短钩窗口优先。成功发出该帧短钩时，`last_cliff_plan.reason` 为 `rolling_terminal_relay`。
+使用 `enable_lamp_planning(vision, library, strategy="rolling", active=True)` 启用末灯短钩。已看见对岸且自由飞行明显够不到时，策略用连续体心拟合复核当前画面的最后一盏近灯。普通钩和已识别的下一帧短钩窗口优先。普通爪和陡爪分别检查，每个姿态和滚速组合都要在从提前 10 ms 到延后 20 ms 的各个延迟点命中，才计为一条可用轨迹。
+
+`rolling_terminal_relay` 表示两种爪形各通过四条轨迹。若每种爪形至少通过两条，且即使用当前帧间隔的 75% 估计下一帧、按较慢速度滚动，伸手较远的爪形在最迟延迟下仍会越过所有近灯的可抓右缘，才允许 `rolling_terminal_last_chance`。两种原因都记录在 `last_cliff_plan.reason`。
