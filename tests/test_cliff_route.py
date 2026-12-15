@@ -705,6 +705,100 @@ def test_falling_relay_keeps_a_current_ordinary_grapple(monkeypatch):
     assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "planner_error"
 
 
+def _relay_after_high_release(policy):
+    first = replace(_frame(0, 420.0, 0.0, -35.0, (_lamp(225.0),)), vx_px_s=780.0)
+    release = replace(_frame(24, 312.0, -650.0, -300.0, ()), vx_px_s=780.0)
+    assert policy.step(first) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert policy.step(release) == ActionDecision(False, "AIRBORNE", "grapple_release")
+
+
+def _high_relay_frame(tick, y, vy, *, distance=344.0):
+    speed = 780.0
+    lamp = _lamp(distance + speed * (36 - tick) * _DT)
+    lamp = replace(lamp, anchor_x=lamp.bbox.cx, dist_px=lamp.bbox.cx - _REF)
+    return replace(_frame(tick, y, vy, -300.0, (lamp,)), vx_px_s=speed)
+
+
+def _approach_distant_relay(policy):
+    _relay_after_high_release(policy)
+    for tick, feet in enumerate((275, 274, 295, 298), start=32):
+        assert policy.step(_high_relay_frame(tick, feet, 250.0)) == ActionDecision(False, "AIRBORNE", "hold_none")
+
+
+@pytest.mark.parametrize("next_y, next_vy", [(363, 930.0), (363, 300.0), (352, 300.0)])
+def test_active_rechecks_a_distant_relay_after_a_single_impossible_drop(next_y, next_vy):
+    base, shadow, active = _policy(), _policy(active=False), _policy(active=True)
+    for policy in (base, shadow, active):
+        _approach_distant_relay(policy)
+
+    ts = _high_relay_frame(36, 343, 1200.0)
+    assert base.step(ts) == shadow.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.last_cliff_plan == replace(shadow.last_cliff_plan, applied=True)
+    assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
+
+    ts = _high_relay_frame(37, next_y, next_vy)
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    if next_vy == 300.0:
+        assert active.last_cliff_plan.reason == "falling_relay_rechecked_hook"
+        assert active.last_cliff_plan.applied
+    paused = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
+    assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+
+
+@pytest.mark.parametrize("scene", ["consistent_drop", "repeated_spike", "visible_bank", "laser", "rescue_distance"])
+def test_rechecking_a_distant_relay_preserves_other_ordinary_hooks(scene):
+    base, active = _policy(), _policy(active=True)
+    for policy in (base, active):
+        _relay_after_high_release(policy)
+    poses = {
+        "consistent_drop": (275, 281, 295, 316),
+        "repeated_spike": (275, 274, 260, 298),
+    }.get(scene, (275, 274, 295, 298))
+    distance = 320.0 if scene == "rescue_distance" else 344.0
+    for tick, feet in enumerate(poses, start=32):
+        ts = _high_relay_frame(tick, feet, 250.0, distance=distance)
+        assert active.step(ts) == base.step(ts) == ActionDecision(False, "AIRBORNE", "hold_none")
+
+    ts = _high_relay_frame(36, 364 if scene == "rescue_distance" else 343, 1200.0, distance=distance)
+    if scene == "visible_bank":
+        gap = CliffSegment(_REF - 65, _RIGHT - 25)
+        ts = replace(ts, perception=replace(ts.perception, cliffs=(gap,)))
+    elif scene == "laser":
+        laser = Obstacle("laser", BBox(_REF - 20, 530, _REF + 175, 552), -20.0)
+        ts = replace(ts, perception=replace(ts.perception, obstacles=(laser,)))
+    assert active.step(ts) == base.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "falling_relay_recheck_drop"
+
+
+@pytest.mark.parametrize("reason", ["late", "pose_jump", "pose_above_window", "lamp_changed", "bank", "laser", "paused"])
+def test_relay_recheck_expires_without_matching_observations(reason):
+    active = _policy(active=True)
+    _approach_distant_relay(active)
+    assert active.step(_high_relay_frame(36, 343, 1200.0)) == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert active.last_cliff_plan.reason == "falling_relay_recheck_drop"
+
+    y = {"pose_jump": 399, "pose_above_window": 344}.get(reason, 363)
+    ts = _high_relay_frame(37, y, 300.0,
+                           distance=370.0 if reason == "lamp_changed" else 344.0)
+    if reason == "late":
+        ts = replace(ts, t=ts.t + 0.015)
+    elif reason == "bank":
+        ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(_REF - 65, _RIGHT - 25),)))
+    elif reason == "laser":
+        laser = Obstacle("laser", BBox(_REF - 20, 530, _REF + 175, 552), -20.0)
+        ts = replace(ts, perception=replace(ts.perception, obstacles=(laser,)))
+    elif reason == "paused":
+        ts = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
+
+    assert not active.step(ts).desired_space_down
+    assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "falling_relay_rechecked_hook"
+
+    following = _high_relay_frame(38, 380, 300.0)
+    active.step(following)
+    assert active.last_cliff_plan is None or active.last_cliff_plan.reason != "falling_relay_rechecked_hook"
+
+
 @pytest.mark.parametrize("start, fitted", [(3, True), (6, False)])
 def test_terminal_short_hook_uses_current_lamp_and_standard_input_state(forecast, start, fitted):
     forecast(_terminal_forecast)

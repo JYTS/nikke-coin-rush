@@ -1072,6 +1072,7 @@ class BotPolicy:
                 else:
                     has_target_ch = False
                 route_wait_suggested = False
+                relay_wait = None
                 route_target = None
                 if route_frame is not None and height_ok:
                     try:
@@ -1093,18 +1094,26 @@ class BotPolicy:
                         route_target = landing_target
 
                 if (
-                    not has_target_ch and route_target is None and landing_plan is None
+                    route_target is None and landing_plan is None and not route_wait_suggested
                     and not laser_handoff and not over_laser and height_ok
                     and self._state == "AIRBORNE" and self._falling_relay is not None
                     and (self._last_cliff_plan is None or self._last_cliff_plan.reason != "planner_error")
                 ):
                     try:
-                        relay = self._falling_relay.plan(ts)
+                        if not has_target_ch:
+                            relay = self._falling_relay.rechecked_hook(ts) or self._falling_relay.plan(ts)
+                            if relay is not None:
+                                self._last_cliff_plan, route_target = relay
+                        elif (
+                            aimed_lamp is not None and fast_fall_near_cliff and aimed_lamp.dist_px > emergency_hi
+                            and (self._last_cliff_plan is None or self._last_cliff_plan.action == "baseline")
+                        ):
+                            wait = self._falling_relay.recheck_drop(ts, aimed_lamp)
+                            if wait is not None:
+                                self._last_cliff_plan, relay_wait = wait
+                                route_wait_suggested = True
                     except Exception:
                         self._reset_cliff_route(report_error=True)
-                    else:
-                        if relay is not None:
-                            self._last_cliff_plan, route_target = relay
 
                 route_wait = self._lamp_planning_active and route_wait_suggested
                 added_hook = self._lamp_planning_active and route_target is not None
@@ -1129,6 +1138,8 @@ class BotPolicy:
                     )
                     if worth and route_wait:
                         self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
+                        if relay_wait is not None:
+                            self._falling_relay.arm_recheck(relay_wait)
                     if worth and not route_wait:
                         if added_hook:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)

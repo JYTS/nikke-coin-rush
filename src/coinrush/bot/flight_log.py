@@ -666,6 +666,8 @@ _CLIFF_ACTION_LABELS = {"jump": "起跳", "hook": "出钩", "wait": "等待", "b
 _CLIFF_ROUTE_LABELS = {"laser_relay": "连续激光接灯", "falling_relay": "急坠接力"}
 _CLIFF_REASON_LABELS = {
     "falling_relay_last_window": "确认最后出钩窗口",
+    "falling_relay_recheck_drop": "下落测量突变，等一帧复核远灯",
+    "falling_relay_rechecked_hook": "复核下一帧后确认出钩",
     "falling_relay_uncertain": "裁边灯的出钩证据不足",
 }
 _CLIFF_BLOCK_LABELS = {
