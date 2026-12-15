@@ -28,7 +28,7 @@ if snapshot is not None:
     matches = index.query(snapshot, before_group="20261215-221740")
 ```
 
-`approach` 查询时角色在地面且崖沿在前方 220 px 内。`first_hook` 和 `relay` 用于空中查询，`relay` 须提供距上一次松钩的时间。历史空中参考点取已记录的出钩帧，候选仅用于比较当时可见的姿态和后续动作。距离依据当前滚速、脚底位置和竖直速度、崖沿、灯距、可见灯间距与岸距、币阵和障碍。当前画面之外的几何保持未知。
+`approach` 查询时角色在地面且崖沿在前方 220 px 内。`first_hook` 和 `relay` 用于空中查询，`relay` 须提供距上一次松钩的时间。历史空中参考点取已记录的出钩帧，候选仅用于比较当时可见的姿态和后续动作。连续腾空跨过岸段时保留上次松钩的绝对时间，落地、重新起跳或记录中断时清除。距离依据当前滚速、脚底位置和竖直速度、崖沿、灯距、可见灯间距与岸距、币阵和障碍。当前画面之外的几何保持未知。
 
 查询截止时间使用局目录的本机时钟，排除截止秒内的所有局和之后的历史。每秒每种结果最多计一份支持，因此同秒重录不会提高成功票数。提示至多返回三条历史后续动作，时间相对于参考帧，并附到岸时间、是否接力、支持数及相似距离。单组成功或存在邻近失败返回 `uncertain`，仅有失败或缺少相似记录返回 `fallback`。两个以上独立成功组且附近无失败时返回 `advisory`。支持数是局部历史观察，样本缺少替代动作的反事实结果。当前入口为数值检索接口，由调用方自行处理既有规划与动作约束。
 
@@ -45,12 +45,12 @@ if snapshot is not None:
 
 ## 本地录像的画面参考
 
-录像入口独立生成 `video_visual` 数值库。默认去掉顶部超出 16:9 的区域，再归一化至 1280×720。窗口标题栏高度不同的文件可用 `--top-crop-px` 指定。提取按文件报告帧率计算时间。
+录像入口独立生成 `video_visual` 数值库。默认去掉顶部超出 16:9 的区域，再归一化至 1280×720。窗口标题栏高度不同的文件可用 `--top-crop-px` 指定。只对核实过的连续画面提取路线。整段未剪辑可用 `--continuous` 确认，其他素材用可重复的 `--trusted-span` 指定连续区间。时间使用解码器提供的画面显示时间戳，区间边界及时间跳跃均结束当前轨迹。
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path .\src).Path
 $video = 'C:\path\to\local-recording.mp4'
-& 'D:\gemini-work\nikke-coin-rush\.venv\Scripts\python.exe' -B -X utf8 -m coinrush.bot.success_routes_video $video --output "$env:TEMP\coinrush-visual-routes.json"
+& 'D:\gemini-work\nikke-coin-rush\.venv\Scripts\python.exe' -B -X utf8 -m coinrush.bot.success_routes_video $video --trusted-span 35.8 59.8 --trusted-span 80.2 101.6 --output "$env:TEMP\coinrush-visual-routes.json"
 ```
 
 ```python
@@ -58,9 +58,10 @@ from pathlib import Path
 from coinrush.bot.success_routes_video import load_visual_library, query_visual
 
 visual = load_visual_library(Path(r"C:\Users\me\AppData\Local\Temp\coinrush-visual-routes.json"))
-matches = query_visual(visual, snapshot)
+matches = query_visual(visual, snapshot, query_source_id=current_run_id)
+prior_frames = query_visual(visual, video_snapshot, query_source_id=visual.source_id, query_at_s=video_pts_s)
 ```
 
-画面路线以同段岸缘通过角色及持续落地为核验条件。`query_visual` 用当前地面或空中姿态查找相似画面，返回原片时间、到岸间隔和后续可见姿态。录像只提供视觉相似性，出钩、松手及接力输入时刻未知。单个录像文件经过哈希标识，同一文件中的多个相似片段合计一个视觉来源。结果保持 `weak_visual`，历史索引的成功和失败支持数由局记录独立计算。
+画面路线以同段岸缘通过角色及持续落地为核验条件。`query_visual` 用当前地面或空中姿态查找相似画面，返回原片时间、到岸间隔和后续可见姿态。录像只提供视觉相似性，出钩、松手及接力输入时刻未知。单个录像文件经过哈希标识，同一文件中的多个相似片段合计一个视觉来源。同源检索只返回在查询时间之前完成落地确认的路线。输出路径须在源视频目录和录制归档之外，自定义归档根可用 `--archive-root` 声明。结果保持 `weak_visual`，历史索引的成功和失败支持数由局记录独立计算。
 
-实测自动裁去顶部 19 px 标题栏，完整解码 6,757 帧，分析 3,379 帧，在 32 个候选遭遇片段中提取 11 条有持续落地证据的画面路线。158 个可检索姿态包括 12 个地面接近姿态和 146 个空中姿态。约 158.87 秒的空中姿态可检索到约 47.00 秒和 85.27 秒的片内参考。该结果属于同一录像内的可见轨迹对照。
+实测自动裁去顶部 19 px 标题栏，完整解码 6,757 帧，在 35.8–59.8、80.2–101.6、151.9–162.8 和 196.8–204.8 秒四个核对区间分析 964 帧。20 个候选遭遇中有 11 条具备持续落地证据。129 个可检索姿态包括 11 个地面姿态和 118 个空中姿态。以 158.867 秒的空中姿态为同源查询，返回约 47.000 秒和 85.267 秒的参考，且对应路线均在查询前完成落地确认。
