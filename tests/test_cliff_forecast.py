@@ -397,16 +397,19 @@ def test_open_cliff_recheck_cannot_skip_an_interrupted_observation(interruption)
     horizon = LampHorizonTracker(VISION, library)
     observer = LampObserver(VISION, library)
     coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
-    for i in range(23):
-        ts = frame(i / 30, travel=24 * i, edge=700, lamps=(first,), coins=coins, vx=720)
-        if i == 20:
+    for i in range(34):
+        ts = frame(i / 30, travel=24 * i, edge=700, lamps=() if i == 24 else (first,), coins=coins, vx=720)
+        if i in (20, 23):
             if interruption == "gap_missing":
                 ts = replace(ts, perception=replace(ts.perception, cliffs=()))
             else:
                 ts = replace(ts, perception=replace(ts.perception, has_ground_under_player=True))
         result = horizon.update(ts)
         observer.observe(ts, "", False)
-        expected = (725, 725) if i == 22 else None
+        expected = (725, 725) if i == 22 or 27 <= i <= 31 else None
         direct = observer.cliff_spacing()
         assert (direct[1] if direct else None) == expected
         assert result.spacing_px == expected
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(733.33)

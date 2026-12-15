@@ -18,7 +18,8 @@ from coinrush.bot.flight_log import _csv_only_meta
 from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.lamp_layout import (
     MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, MAX_SCENE_MS, SCHEMA_VERSION,
-    LampFeature, LampObserver, LampSample, _MAX_OPEN_CHECK_S, _MAX_OPEN_CHECKS, _OpenCliffSpan, _match_layout,
+    LampFeature, LampObserver, LampSample, _CLIPPED_EDGE_ERROR_PX, _MAX_OPEN_CHECK_S, _MAX_OPEN_CHECKS,
+    _OPEN_CLIFF_BOUNDS_VERSION, _OpenCliffSpan, _match_layout,
 )
 from coinrush.bot.tracker import PerceptionTracker
 from coinrush.vision.config import VisionConfig
@@ -183,7 +184,9 @@ def _sample(run_id: str, row: dict) -> LampSample | None:
 
 def _open_cliff_checks(row: dict) -> tuple[tuple[float, _OpenCliffSpan], ...]:
     checks = row.get("open_cliff_checks")
-    if not isinstance(checks, list) or len(checks) > _MAX_OPEN_CHECKS:
+    version = row.get("open_cliff_bounds_version", 1)
+    if (type(version) is not int or version not in (1, _OPEN_CLIFF_BOUNDS_VERSION)
+            or not isinstance(checks, list) or len(checks) > _MAX_OPEN_CHECKS):
         return ()
     readings = []
     cutoff = row["cutoff_ms"]
@@ -203,7 +206,12 @@ def _open_cliff_checks(row: dict) -> tuple[tuple[float, _OpenCliffSpan], ...]:
         visible_px = check[2]
         if not px <= visible_px <= 10_000:
             return ()
-        readings.append((ms, _OpenCliffSpan(px, visible_px)))
+        if version == 1:
+            # Old triples did not identify left-clipped sightings.
+            px -= _CLIPPED_EDGE_ERROR_PX
+            visible_px += _CLIPPED_EDGE_ERROR_PX
+        if px > 0:
+            readings.append((ms, _OpenCliffSpan(px, visible_px)))
     return tuple(readings)
 
 

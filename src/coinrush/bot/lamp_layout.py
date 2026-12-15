@@ -33,6 +33,8 @@ _MIN_FULL_LAMP_WIDTH = 120
 _MAX_FULL_LAMP_WIDTH = 165
 _MIN_LAMP_SPACING = 105.0
 _LAMP_ANCHOR_TOLERANCE = 24.0
+_CLIPPED_EDGE_ERROR_PX = _LAMP_ANCHOR_TOLERANCE
+_OPEN_CLIFF_BOUNDS_VERSION = 2
 _PREDICTION_DISTANCE = 275.0
 _MAX_FRAME_GAP = 0.15
 _MAX_OPEN_CHECK_S = 0.70
@@ -411,7 +413,9 @@ class _Scene:
     cutoff_t: float | None = None
     matches: _LayoutMatches | None = None
     open_right_x: int | None = None
+    last_open_anchor_t: float | None = None
     last_open_reading: tuple[float, _OpenCliffSpan] | None = None
+    live_open_reading: tuple[float, float] | None = None
     open_checks: list[tuple[float, _OpenCliffSpan]] = field(default_factory=list)
     recommendation: dict = field(default_factory=dict)
     prediction_t: float | None = None
@@ -507,6 +511,7 @@ class LampObserver:
         if self._scene is not None:
             self._scene.open_right_x = None
             self._scene.last_open_reading = None
+            self._scene.live_open_reading = None
 
     def cliff_spacing(self) -> tuple[float, tuple[float, float], int] | None:
         """Read an active first-to-second match as first offset, spacing interval and run count."""
@@ -514,7 +519,7 @@ class LampObserver:
         if (scene is None or self._last_t is None or scene.feature is None
                 or scene.recommendation.get("prediction") != "multi"):
             return None
-        if scene.prediction_t != scene.cutoff_t and scene.open_right_x is None:
+        if scene.prediction_t != scene.cutoff_t and scene.live_open_reading is None:
             return None
         first = min(scene.lamps, key=lambda lamp: lamp.offset)
         if first is not scene.coin_lamp or self._has_later_lamp(scene, first, self._last_t):
@@ -740,6 +745,7 @@ class LampObserver:
         coins = frozenset(coin for coin, count in coin_hits.items() if count >= 2 and coin[1:] in visible)
         scene.feature = LampFeature(round(first.offset, 2), round(first.y, 2), visible, coins)
         scene.cutoff_t = ts.t
+        scene.last_open_anchor_t = first.last_anchor_t
         if self._has_later_lamp(scene, first):
             scene.recommendation = {"refusal": "next_already_visible"}
         elif not scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING):
@@ -760,37 +766,50 @@ class LampObserver:
 
     def _open_cliff_span(self, first: _Lamp, right: int) -> _OpenCliffSpan | None:
         box = first.anchor_box
-        if box is None or box.x2 >= self._right - 3:
+        if box is None or not first.anchor_continued or box.x2 >= self._right - 3:
             return None
         if box.x1 > self._left + 3:
             distance = right - box.cx
             return _OpenCliffSpan(distance, distance)
-        if (not first.full_width_confirmed or not first.anchor_continued
+        if (not first.full_width_confirmed
                 or abs(first.last_anchor_x - first.offset) > _LAMP_ANCHOR_TOLERANCE
                 or not _LAMP_WIDTH / 2 <= box.w <= _MAX_FULL_LAMP_WIDTH):
             return None
         # The same track previously verified the full-width interval. A
         # reacquired contour must establish continuity before its edge counts.
         distance_to_edge = right - box.x2
-        return _OpenCliffSpan(distance_to_edge + max(box.w, _MIN_FULL_LAMP_WIDTH) / 2,
-                              distance_to_edge + _MAX_FULL_LAMP_WIDTH / 2)
+        return _OpenCliffSpan(
+            distance_to_edge + max(box.w, _MIN_FULL_LAMP_WIDTH) / 2 - _CLIPPED_EDGE_ERROR_PX,
+            distance_to_edge + _MAX_FULL_LAMP_WIDTH / 2 + _CLIPPED_EDGE_ERROR_PX,
+        )
 
     def _recheck_open_cliff(self, scene: _Scene, ts: TrackedState) -> None:
         first = scene.coin_lamp
-        if (scene.matches is None or scene.cutoff_t is None or first is None
-                or ts.t - scene.cutoff_t > _MAX_OPEN_CHECK_S
-                or (self._release_flight is None
-                    and (scene.prediction_t is not None or scene.matches.basis != "coin_grid"))):
+        if scene.matches is None or scene.cutoff_t is None or first is None:
             return
+        late = scene.prediction_t is not None and scene.prediction_t != scene.cutoff_t
+        if not late and (ts.t - scene.cutoff_t > _MAX_OPEN_CHECK_S
+                         or (self._release_flight is None
+                             and (scene.prediction_t is not None or scene.matches.basis != "coin_grid"))):
+            return
+
+        active, scene.live_open_reading = scene.live_open_reading, None
+        previous, scene.last_open_reading = scene.last_open_reading, None
         if (self._has_later_lamp(scene, first, ts.t) or any(lamp.offset < first.offset for lamp in scene.lamps)
-                or first.last_anchor_t != ts.t or scene.open_right_x is None
-                or ts.perception.player.shielded):
-            scene.last_open_reading = None
+                or scene.open_right_x is None or ts.perception.player.shielded):
             return
-        current = self._open_cliff_span(first, scene.open_right_x)
-        previous = scene.last_open_reading
-        scene.last_open_reading = (ts.t, current) if current is not None else None
-        if current is None or previous is None or ts.t - previous[0] > _GROUND_MAX_GAP_S:
+        current = None
+        if first.last_anchor_t == ts.t:
+            last_anchor, scene.last_open_anchor_t = scene.last_open_anchor_t, ts.t
+            if last_anchor is None or ts.t - last_anchor > _GROUND_MAX_GAP_S or not first.anchor_continued:
+                return
+            current = self._open_cliff_span(first, scene.open_right_x)
+        if current is None:
+            self._carry_open_cliff(scene, first, ts, active)
+            return
+
+        scene.last_open_reading = (ts.t, current)
+        if previous is None or ts.t - previous[0] > _GROUND_MAX_GAP_S:
             return
         last = previous[1]
         dt = ts.t - previous[0]
@@ -798,18 +817,48 @@ class LampObserver:
         if not 0 < shift <= max(ts.vx_px_s, 0) * dt + _GEOMETRY_TOLERANCE:
             return
 
-        # The smaller lower bound rejects short banks using both sightings.
-        # The current upper bound protects lamps that could already be in view.
+        # Reject short banks with both sightings and use the current visibility
+        # ceiling for the candidate second lamp.
         span = _OpenCliffSpan(min(last.min_px, current.min_px), current.visible_px)
-        if (len(scene.open_checks) >= _MAX_OPEN_CHECKS or
-                (scene.open_checks and span.min_px < scene.open_checks[-1][1].min_px + _OPEN_CHECK_STEP_PX)):
+        capture = (
+            (not late or self._release_flight is not None)
+            and ts.t - scene.cutoff_t <= _MAX_OPEN_CHECK_S
+            and len(scene.open_checks) < _MAX_OPEN_CHECKS
+            and (not scene.open_checks or span.min_px >= scene.open_checks[-1][1].min_px + _OPEN_CHECK_STEP_PX)
+        )
+        if capture:
+            scene.open_checks.append((self._ms(ts.t - scene.start_t), span))
+        if late:
+            lo, hi = scene.recommendation["expected_next_px_range"]
+            if lo <= span.visible_px:
+                return
+            candidate = scene.matches.predict(span)
+            if candidate["prediction"] == "multi":
+                new_lo, new_hi = candidate["expected_next_px_range"]
+                if lo <= new_lo <= new_hi <= hi:
+                    scene.live_open_reading = (ts.t, span.visible_px)
             return
-        scene.open_checks.append((self._ms(ts.t - scene.start_t), span))
-        if scene.prediction_t is None:
+
+        if capture and scene.prediction_t is None:
             result = scene.matches.predict(span)
             if result["prediction"] == "multi":
                 scene.recommendation = result
                 scene.prediction_t = ts.t
+                scene.live_open_reading = (ts.t, span.visible_px)
+
+    def _carry_open_cliff(
+        self, scene: _Scene, first: _Lamp, ts: TrackedState, active: tuple[float, float] | None,
+    ) -> None:
+        # Only an uninterrupted, already valid estimate can outlive its anchor.
+        box = first.anchor_box
+        if (active is None or box is None or box.x1 > self._left + 3
+                or ts.t - active[0] > _GROUND_MAX_GAP_S):
+            return
+        if first.last_t == ts.t and (first.last_anchor_t != ts.t or box.w >= _LAMP_WIDTH / 2):
+            return
+        upper = active[1] + max(ts.vx_px_s, 0) * (ts.t - active[0]) + _GEOMETRY_TOLERANCE
+        if upper < scene.recommendation["expected_next_px_range"][0]:
+            scene.live_open_reading = (ts.t, upper)
 
     def _finish(self, outcome: str, reason: str | None) -> None:
         if self._scene is not None and self._release_flight is not None:
@@ -865,6 +914,7 @@ class LampObserver:
             "feature": None if scene.feature is None else scene.feature.record(),
             "cutoff_ms": None if cutoff is None else self._ms(cutoff - scene.start_t),
             "prediction_ms": None if scene.prediction_t is None else self._ms(scene.prediction_t - scene.start_t),
+            "open_cliff_bounds_version": _OPEN_CLIFF_BOUNDS_VERSION,
             "open_cliff_checks": [[ms, span.min_px, span.visible_px] for ms, span in scene.open_checks],
             "next_offset_px": None if later is None else round(later.offset - first.offset, 2),
             "far_edge_px": None if scene.bank is None else round(scene.bank, 2),

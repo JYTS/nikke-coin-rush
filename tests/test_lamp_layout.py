@@ -675,6 +675,7 @@ def test_saved_open_span_is_required_and_late_prediction_keeps_its_actual_lead()
         "cutoff_ms": 100, "actual_next_ms": 700, "far_edge_px": 1800,
     }
     assert lamp_eval._reevaluate(row, (*singles, *multi))["prediction"] == "unknown"
+    row["open_cliff_bounds_version"] = 2
     row["open_cliff_checks"] = [[143, 270, 294], [220, 320, 344]]
     scored = lamp_eval._reevaluate(row, (*singles, *multi))
     assert scored["match_basis"] == "open_cliff_span"
@@ -779,7 +780,7 @@ def test_left_clipped_first_lamp_bounds_the_visible_span(spacing_px, narrow_cont
     pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
     feature = LampFeature(235, 310, cells, pattern)
     multi = tuple(replace(sample(str(i), feature=feature), next_px=spacing_px) for i in range(3))
-    single = replace(sample("s", "single", feature), bank_tail_px=435 if hidden else 451)
+    single = replace(sample("s", "single", feature), bank_tail_px=410 if hidden else 430)
     observer = LampObserver(VisionConfig(), (*multi, single))
     for i in range(24):
         edge = 690 - 24 * i
@@ -802,7 +803,49 @@ def test_left_clipped_first_lamp_bounds_the_visible_span(spacing_px, narrow_cont
     if narrow_contour:
         assert row["open_cliff_checks"][-1][0] < 690
     elif hidden:
-        assert row["open_cliff_checks"][-1] == [660, 475, 520.5]
+        assert row["open_cliff_checks"][-1] == [660, 451, 544.5]
     else:
-        assert row["open_cliff_checks"][-1] == [690, 498, 544.5]
+        assert row["open_cliff_checks"][-1] == [690, 474, 568.5]
     assert lamp_eval._reevaluate(row, (*multi, single))["prediction"] == row["prediction"]
+
+
+@pytest.mark.parametrize("deformation", ["short_right_edge", "height_jump"])
+def test_deformed_anchor_cannot_create_open_cliff_prediction(deformation):
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(235, 310, cells, pattern)
+    multi = tuple(replace(sample(str(i), feature=feature), next_px=720) for i in range(3))
+    clipped = deformation == "short_right_edge"
+    single = replace(sample("s", "single", feature), bank_tail_px=433 if clipped else 250)
+    observer = LampObserver(VisionConfig(), (*multi, single))
+    for i in range(22 if clipped else 17):
+        edge = 690 - 24 * i + (20 if i == 21 else 0)
+        x = edge + 235
+        coins = tuple(Collectible("gold_coin", BBox(round(x + col * 19.35) - 8, 507,
+                                                   round(x + col * 19.35) + 8, 523))
+                      for _, col, _ in pattern)
+        ts = frame(i * .03, edge, 1800, (x,), coins=coins)
+        if (clipped and i >= 20) or (not clipped and i >= 14):
+            [lamp] = ts.valid_chandeliers
+            box = (replace(lamp.bbox, x2=lamp.bbox.x2 - 20) if clipped
+                   else replace(lamp.bbox, y2=lamp.bbox.y2 + 20))
+            lamp = replace(lamp, bbox=box)
+            ts = replace(ts, valid_chandeliers=(lamp,), perception=replace(ts.perception, chandeliers=(lamp,)))
+        send(observer, ts)
+        if not clipped and i in (14, 15):
+            assert observer.cliff_spacing() is None
+            [pending] = observer.summary()["encounters"]
+            assert pending["prediction_ms"] is None
+        if not clipped and i == 16:
+            assert observer.cliff_spacing() == (235, (720, 720), 3)
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == (None if clipped else 480)
+    assert lamp_eval._reevaluate(row, (*multi, single))["prediction_ms"] == row["prediction_ms"]
+    if clipped:
+        assert observer.cliff_spacing() is None
+
+    if clipped:
+        legacy = {k: v for k, v in row.items() if k != "open_cliff_bounds_version"}
+        legacy["open_cliff_checks"] = [[630, 473, 496.5]]
+        assert lamp_eval._reevaluate(legacy, (*multi, single))["prediction"] == "unknown"
