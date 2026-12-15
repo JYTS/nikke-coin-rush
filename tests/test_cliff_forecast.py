@@ -133,15 +133,19 @@ def test_render_steps_do_not_establish_a_second_trusted_pace():
     assert all(forecast.speed_px_s == 770 for forecast in forecasts if forecast and not forecast.speed_trusted)
 
 
-def test_historical_spacing_proposes_only_the_second_lamp():
+@pytest.mark.parametrize("support", [2, 9])
+def test_historical_spacing_proposes_only_the_second_lamp(support):
     forecaster, horizon = CliffForecaster(), LampHorizonTracker(VISION)
     for i in range(7):
         ts = frame(i * .033, travel=i * .033 * 980, lamps=(780,))
         seen = horizon.update(ts)
-        result = forecaster.update(ts, replace(seen, spacing_px=(421, 458), support=9))
+        result = forecaster.update(ts, replace(seen, spacing_px=(421, 458), support=support))
     assert result.first_px == 80
+    if support < 3:
+        assert result.spacing_px is None and result.upcoming_px == () and result.support == 0
+        return
     assert result.spacing_px == (421, 458)
-    assert result.support == 9
+    assert result.support == support
     assert len(result.upcoming_px) == 1
     assert result.upcoming_px[0] == pytest.approx(780 - .198 * 980 + 439.5 - REF, abs=2)
     assert result.observed_lamps == 1
@@ -349,3 +353,34 @@ def test_forecast_and_inputs_are_immutable_and_prefix_consistent():
     assert tuple(frames) == original
     with pytest.raises(FrozenInstanceError):
         CliffForecast().support = 1
+
+
+@pytest.mark.parametrize("bank_tail_px", [220, None])
+def test_long_cliff_template_reaches_forecaster_only_after_open_terrain_corroborates(bank_tail_px):
+    first, second = 1085, 1810
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    prior = tuple(LampSample(str(i), feature, "multi", 720, second - first) for i in range(3))
+    rival = LampSample("single", feature, "single", None, None, bank_tail_px)
+    horizon = LampHorizonTracker(VISION, (*prior, rival))
+    forecaster = CliffForecaster()
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+    results = []
+    for i in range(29):
+        ts = frame(i / 30, travel=24 * i, edge=700, lamps=(first, second), coins=coins, vx=720)
+        seen = horizon.update(ts)
+        results.append((seen, forecaster.update(ts, seen)))
+    assert all(seen.spacing_px is None for seen, _ in results[:18])
+    assert not any(seen.early_spacing_px for seen, _ in results)
+    predicted = [result for _, result in results if result and result.spacing_px]
+    if bank_tail_px is None:
+        assert predicted == []
+    else:
+        result = predicted[0]
+        assert result.first_px == pytest.approx(385, abs=3)
+        assert result.observed_lamps == 1
+        assert result.spacing_px == (725, 725)
+        assert result.support == 3 and result.evidence_source == "template"
+        assert len(result.upcoming_px) == 1
+        assert result.upcoming_px[0] + REF > RIGHT

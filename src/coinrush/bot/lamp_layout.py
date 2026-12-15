@@ -32,11 +32,17 @@ _LAMP_WIDTH = 146.0
 _MIN_LAMP_SPACING = 105.0
 _PREDICTION_DISTANCE = 275.0
 _MAX_FRAME_GAP = 0.15
+_MAX_OPEN_CHECK_S = 0.70
+_MAX_OPEN_CHECKS = 24
+_OPEN_CHECK_STEP_PX = 24
+_BANK_TAIL_TOLERANCE = 35.0
+_MIN_COIN_MATCH = 0.60
+_COIN_SHIFTS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 _CELL_X, _CELL_Y = 19.35, 38.65
 _COIN_GRID_Y0 = 206
 _COIN_GRID_Y_ROWS = 10
-_COIN_GRID_X_RADIUS = 9
-_COIN_GRID_CELLS = (2 * _COIN_GRID_X_RADIUS + 1) * _COIN_GRID_Y_ROWS
+_COIN_GRID_X_MIN, _COIN_GRID_X_MAX = -13, 9
+_COIN_GRID_CELLS = (_COIN_GRID_X_MAX - _COIN_GRID_X_MIN + 1) * _COIN_GRID_Y_ROWS
 _COIN_KINDS = ("gold_coin", "silver_coin")
 
 Cell = tuple[int, int]
@@ -107,6 +113,7 @@ class LampSample:
     observed: str
     next_ms: float | None
     next_px: float | None
+    bank_tail_px: float | None = None
 
     @classmethod
     def from_record(cls, record: dict) -> LampSample:
@@ -120,12 +127,18 @@ class LampSample:
                 raise ValueError("invalid next lamp geometry or timing")
         elif next_ms is not None or next_px is not None:
             raise ValueError("single lamp sample has next lamp evidence")
-        return cls(run_id, LampFeature.from_record(record["feature"]), observed, next_ms, next_px)
+        bank_tail = record.get("bank_tail_px")
+        if bank_tail is not None:
+            bank_tail = _number(bank_tail)
+            if observed != "single" or not 0 < bank_tail <= 10_000:
+                raise ValueError("invalid single lamp bank distance")
+        return cls(run_id, LampFeature.from_record(record["feature"]), observed, next_ms, next_px, bank_tail)
 
     def record(self) -> dict:
         return {
             "run_id": self.run_id, "feature": self.feature.record(),
             "observed": self.observed, "next_ms": self.next_ms, "next_px": self.next_px,
+            **({"bank_tail_px": self.bank_tail_px} if self.bank_tail_px is not None else {}),
         }
 
 
@@ -152,67 +165,138 @@ def load_library(path: Path) -> tuple[LampSample, ...] | None:
         raise ValueError("invalid lamp layout library") from exc
 
 
-def _similar_coins(a: LampFeature, b: LampFeature) -> bool | None:
+def _coin_score(a: LampFeature, b: LampFeature) -> float | None:
     shared = a.visible & b.visible
-    if len(shared) < 24 or len(shared) * 2 < max(len(a.visible), len(b.visible)):
+    min_shared = max(24, (max(len(a.visible), len(b.visible)) + 1) // 2)
+    if len(shared) < min_shared:
         return None
+
     coins_a = {coin for coin in a.coins if coin[1:] in shared}
     coins_b = {coin for coin in b.coins if coin[1:] in shared}
     union = coins_a | coins_b
-    return len(coins_a & coins_b) / len(union) >= 0.60 if union else None
+    if not union:
+        # A blank signature needs substantial visibility and a terrain check.
+        return 1.0 if len(shared) >= 60 and not a.coins and not b.coins else None
+    score = len(coins_a & coins_b) / len(union)
+    if score == 1 or min(len(a.coins), len(b.coins)) < 3:
+        return score
+
+    for dx, dy in _COIN_SHIFTS:
+        shifted = {(kind, x + dx, y + dy) for kind, x, y in b.coins}
+        matches = a.coins & shifted
+        if len(matches) < 3:
+            continue
+        mask = a.visible & {(x + dx, y + dy) for x, y in b.visible}
+        if len(mask) < min_shared:
+            continue
+        union = {coin for coin in a.coins | shifted if coin[1:] in mask}
+        score = max(score, len(matches) / len(union))
+    return score
+
+
+_UNKNOWN = {
+    "prediction": "unknown", "support": 0, "expected_next_ms": None,
+    "expected_next_ms_range": None, "expected_next_px_range": None,
+    "match_basis": None, "refusal": "no_library",
+}
+
+
+@dataclass(frozen=True)
+class _LayoutMatches:
+    basis: str | None = None
+    rows: tuple[tuple[LampSample, float | None], ...] = ()
+    blank: bool = False
+    unavailable: str = "no_library"
+
+    def predict(self, open_px: float | None = None) -> dict:
+        if self.basis is None:
+            return {**_UNKNOWN, "refusal": self.unavailable}
+
+        rows = self.rows
+        if open_px is not None:
+            rows = tuple((sample, score) for sample, score in rows
+                         if sample.bank_tail_px is None
+                         or open_px <= sample.bank_tail_px + _BANK_TAIL_TOLERANCE)
+        used_terrain = len(rows) < len(self.rows)
+        by_run: dict[str, tuple[float, set[LampSample]]] = {}
+        labels: set[str] = set()
+        unknown_labels: set[str] = set()
+        for sample, score in rows:
+            if score is None or (self.blank and not sample.feature.coins and not used_terrain):
+                unknown_labels.add(sample.observed)
+            elif score >= _MIN_COIN_MATCH:
+                labels.add(sample.observed)
+                best, matches = by_run.get(sample.run_id, (-1.0, set()))
+                if score > best:
+                    by_run[sample.run_id] = (score, {sample})
+                elif score == best:
+                    matches.add(sample)
+        result = {**_UNKNOWN, "support": len(by_run), "match_basis": self.basis}
+        if len(labels) > 1:
+            result["refusal"] = "conflicting_samples"
+        elif unknown_labels - labels:
+            result["refusal"] = "coin_grid_unobserved"
+        elif len(by_run) < 3:
+            result["refusal"] = "insufficient_runs"
+        elif labels == {"single"}:
+            result["refusal"] = "single_candidate"
+        else:
+            groups = [group for _, group in by_run.values()]
+            prediction = _multi_prediction(groups, "coin_grid_open_cliff" if used_terrain else self.basis)
+            lo, hi = prediction["expected_next_px_range"]
+            if not used_terrain or (lo > open_px and (not self.blank or hi - lo <= _LAMP_WIDTH)):
+                return prediction
+            result["refusal"] = "spacing_not_supported"
+
+        if used_terrain and not any(sample.observed == "single" for sample, _ in rows):
+            # An unfamiliar coin decoration can leave too few comparable
+            # templates. Use the full multi-lamp spacing range only after the
+            # visible cliff exceeds every independently measured single layout.
+            single_runs = {sample.run_id for sample, _ in self.rows if sample.observed == "single"}
+            groups_by_run: dict[str, set[LampSample]] = {}
+            for sample, _ in rows:
+                groups_by_run.setdefault(sample.run_id, set()).add(sample)
+            if len(single_runs) >= 3 and len(groups_by_run) >= 3:
+                prediction = _multi_prediction(list(groups_by_run.values()), "open_cliff_span")
+                lo, hi = prediction["expected_next_px_range"]
+                if lo > open_px and hi - lo <= _LAMP_WIDTH:
+                    return prediction
+        return result
+
+
+def _multi_prediction(groups: list[set[LampSample]], basis: str) -> dict:
+    run_times = [median({sample.next_ms for sample in group}) for group in groups]
+    times = [sample.next_ms for group in groups for sample in group]
+    offsets = [sample.next_px for group in groups for sample in group]
+    return {
+        "prediction": "multi", "support": len(groups), "match_basis": basis, "refusal": None,
+        "expected_next_ms": round(median(run_times), 2),
+        "expected_next_ms_range": [min(times), max(times)],
+        "expected_next_px_range": [min(offsets), max(offsets)],
+    }
+
+
+def _match_layout(feature: LampFeature, library: tuple[LampSample, ...] | None) -> _LayoutMatches:
+    if not library:
+        return _LayoutMatches()
+    if len(library) > MAX_LIBRARY_SAMPLES:
+        return _LayoutMatches(unavailable="library_too_large")
+    nearby = tuple(sample for sample in library
+                   if abs(feature.first_px - sample.feature.first_px) <= _GEOMETRY_TOLERANCE)
+    labels = {sample.observed for sample in nearby}
+    if len(labels) <= 1:
+        return _LayoutMatches("geometry", tuple((sample, 1.0) for sample in nearby))
+    if len(nearby) > _MAX_COIN_COMPARISONS:
+        return _LayoutMatches(unavailable="too_many_competing_samples")
+    scores = {template: _coin_score(feature, template) if feature.visible else None
+              for template in {sample.feature for sample in nearby}}
+    return _LayoutMatches("coin_grid", tuple((sample, scores[sample.feature]) for sample in nearby),
+                          blank=not feature.coins)
 
 
 def recommend(feature: LampFeature, library: tuple[LampSample, ...] | None) -> dict:
     """Classify a frozen cliff feature against independent earlier runs."""
-    result = {
-        "prediction": "unknown", "support": 0, "expected_next_ms": None,
-        "expected_next_ms_range": None, "expected_next_px_range": None,
-        "match_basis": None, "refusal": "no_library",
-    }
-    if not library:
-        return result
-    if len(library) > MAX_LIBRARY_SAMPLES:
-        return {**result, "refusal": "library_too_large"}
-    nearby = [sample for sample in library
-              if abs(feature.first_px - sample.feature.first_px) <= _GEOMETRY_TOLERANCE]
-    labels = {sample.observed for sample in nearby}
-    basis = "geometry"
-    unknown_labels: set[str] = set()
-    if len(labels) > 1:
-        if len(nearby) > _MAX_COIN_COMPARISONS:
-            return {**result, "refusal": "too_many_competing_samples"}
-        comparable = []
-        for sample in nearby:
-            similar = _similar_coins(feature, sample.feature)
-            if similar is None:
-                unknown_labels.add(sample.observed)
-            elif similar:
-                comparable.append(sample)
-        nearby = comparable
-        labels = {sample.observed for sample in nearby}
-        basis = "coin_grid"
-    by_run: dict[str, list[LampSample]] = {}
-    for sample in nearby:
-        by_run.setdefault(sample.run_id, []).append(sample)
-    result.update(support=len(by_run), match_basis=basis)
-    if len(labels) > 1:
-        result["refusal"] = "conflicting_samples"
-    elif unknown_labels - labels:
-        result["refusal"] = "coin_grid_unobserved"
-    elif len(by_run) < 3:
-        result["refusal"] = "insufficient_runs"
-    elif labels == {"single"}:
-        result["refusal"] = "single_candidate"
-    else:
-        run_times = [median(sample.next_ms for sample in group) for group in by_run.values()]
-        times = [sample.next_ms for sample in nearby]
-        offsets = [sample.next_px for sample in nearby]
-        result.update(
-            prediction="multi", expected_next_ms=round(median(run_times), 2),
-            expected_next_ms_range=[min(times), max(times)],
-            expected_next_px_range=[min(offsets), max(offsets)], refusal=None,
-        )
-    return result
+    return _match_layout(feature, library).predict()
 
 
 @dataclass
@@ -294,11 +378,16 @@ class _Scene:
     floor_contact_since: float | None = None
     lamps: list[_Lamp] = field(default_factory=list)
     coin_lamp: _Lamp | None = None
-    coin_frames: deque = field(default_factory=lambda: deque(maxlen=6))
+    coin_frames: deque[tuple[TrackedState, float]] = field(default_factory=lambda: deque(maxlen=6))
     coverage: _LampCoverage = field(default_factory=_LampCoverage)
     feature: LampFeature | None = None
-    prediction_t: float | None = None
+    cutoff_t: float | None = None
+    matches: _LayoutMatches | None = None
+    open_right_x: int | None = None
+    last_open_reading: tuple[float, float] | None = None
+    open_checks: list[tuple[float, float]] = field(default_factory=list)
     recommendation: dict = field(default_factory=dict)
+    prediction_t: float | None = None
     presses: list[dict] = field(default_factory=list)
     omitted_presses: int = 0
 
@@ -366,9 +455,10 @@ class LampObserver:
                 else:
                     scene.omitted_presses += 1
             self._lamps(scene, ts)
-            if scene.kind == "cliff" and (self._release_flight is not None or scene.prediction_t is None):
+            if scene.kind == "cliff" and (self._release_flight is not None or scene.cutoff_t is None):
                 scene.coverage.observe(ts, scene.origin - scene.travel, self._vision.ref_player_x, self._right)
             self._freeze(scene, ts)
+            self._recheck_open_cliff(scene, ts)
         if self._release_flight is not None:
             self._release_flight.observe(
                 ts, reason, space_pressed=space_pressed, space_released=space_released,
@@ -390,8 +480,10 @@ class LampObserver:
         scene = self._scene
         if scene is None or scene.feature is None or scene.recommendation.get("prediction") != "multi":
             return None
+        if scene.prediction_t != scene.cutoff_t and scene.open_right_x is None:
+            return None
         first = min(scene.lamps, key=lambda lamp: lamp.offset)
-        if first is not scene.coin_lamp:
+        if first is not scene.coin_lamp or self._has_later_lamp(scene, first):
             return None
         lo, hi = scene.recommendation["expected_next_px_range"]
         return scene.feature.first_px, (lo, hi), scene.recommendation["support"]
@@ -469,7 +561,7 @@ class LampObserver:
                         scene.bank = ob.bbox.x2 - edge
                     break
         else:
-            bank_reading = None
+            bank_reading = scene.open_right_x = None
             for gap in p.cliffs:
                 # A far-offscreen left edge can only match a gap clipped by the viewport.
                 if gap.x2 - gap.x1 < 55 or not _matches_cliff_edge(gap, edge, self._left):
@@ -483,6 +575,8 @@ class LampObserver:
                     scene.saw_void = True
                 if gap.x2 < self._right - 3:
                     bank_reading = gap.x2 - edge
+                elif gap.x2 >= self._right and (gap.x1 > ref) == p.has_ground_under_player:
+                    scene.open_right_x = self._right
                 if scene.bank is not None and abs(gap.x2 - min(edge + scene.bank, self._right)) > 38:
                     scene.bank = None
                 break
@@ -541,6 +635,11 @@ class LampObserver:
     def _coins(self, ts: TrackedState, first_x: float) -> tuple[set[Cell], set[Coin]]:
         p = ts.perception
         obstacles: list[BBox] = [ch.bbox for ch in p.chandeliers]
+        if not any(box.x1 <= first_x <= box.x2 and _has_lamp_shape(box, full=False)
+                   for box in obstacles):
+            # Preserve the occlusion mask through an intermittent contour loss.
+            obstacles.append(BBox(round(first_x - _LAMP_WIDTH / 2), 220,
+                                  round(first_x + _LAMP_WIDTH / 2), 356))
         if p.player.bbox is not None:
             b = p.player.bbox
             obstacles.append(BBox(b.x1 - 22, b.y1 - 22, b.x2 + 22, b.y2 + 22))
@@ -551,7 +650,7 @@ class LampObserver:
             y = int(ts.eff_feet_y)
             obstacles.append(BBox(ref - 50, y - 90, ref + 50, y + 30))
         visible = set()
-        for ix in range(-_COIN_GRID_X_RADIUS, _COIN_GRID_X_RADIUS + 1):
+        for ix in range(_COIN_GRID_X_MIN, _COIN_GRID_X_MAX + 1):
             x = round(first_x + ix * _CELL_X)
             if not max(self._left, self._vision.ref_player_x) + 20 <= x <= self._right - 20:
                 continue
@@ -571,40 +670,90 @@ class LampObserver:
         return visible, coins
 
     def _freeze(self, scene: _Scene, ts: TrackedState) -> None:
-        if scene.kind != "cliff" or not scene.entry_visible or scene.prediction_t is not None:
+        if scene.kind != "cliff" or not scene.entry_visible or scene.cutoff_t is not None:
             return
         first = min(scene.lamps, key=lambda lamp: lamp.offset, default=None)
         if scene.coin_lamp is not first:
             scene.coin_frames.clear()
             scene.coin_lamp = first
-        scene.coin_frames.append((set(), set()))
-        if first is None or first.last_t != ts.t:
+        if first is None:
             return
-        x = scene.origin - scene.travel + first.offset
-        scene.coin_frames[-1] = self._coins(ts, x)
+        edge = scene.origin - scene.travel
+        scene.coin_frames.append((ts, edge))
+        x = edge + first.offset
         distance = x - self._vision.ref_player_x
-        if (not first.confirmed or not first.seen_before_cutoff
+        if (first.last_anchor_t != ts.t or not first.confirmed or not first.seen_before_cutoff
                 or not _PREDICTION_DISTANCE - 55 <= distance <= _PREDICTION_DISTANCE):
             return
-        visible_hits = Counter(cell for visible, _ in scene.coin_frames for cell in visible)
-        coin_hits = Counter(coin for _, coins in scene.coin_frames for coin in coins)
+
+        # Reproject the recent frames using one anchor. A missed lamp detection
+        # can still yield coins while the same cliff edge remains tracked.
+        visible_hits: Counter[Cell] = Counter()
+        coin_hits: Counter[Coin] = Counter()
+        for frame, frame_edge in scene.coin_frames:
+            if ts.t - frame.t > 0.24 or not any(
+                _matches_cliff_edge(gap, frame_edge, self._left) for gap in frame.perception.cliffs
+            ):
+                continue
+            visible, coins = self._coins(frame, frame_edge + first.offset)
+            visible_hits.update(visible)
+            coin_hits.update(coins)
         visible = frozenset(cell for cell, count in visible_hits.items() if count >= 2)
         # One hit is ambiguous. Compare only cells with repeatable presence or
         # repeatable visibility and no detections.
         visible -= {(x, y) for (_, x, y), count in coin_hits.items() if count == 1}
         coins = frozenset(coin for coin, count in coin_hits.items() if count >= 2 and coin[1:] in visible)
         scene.feature = LampFeature(round(first.offset, 2), round(first.y, 2), visible, coins)
-        scene.prediction_t = ts.t
-        other_lamp_visible = any(
-            lamp.offset > first.offset and (scene.bank is None or lamp.offset < scene.bank + 15)
-            for lamp in scene.lamps if lamp is not first
-        )
-        if other_lamp_visible:
+        scene.cutoff_t = ts.t
+        if self._has_later_lamp(scene, first):
             scene.recommendation = {"refusal": "next_already_visible"}
         elif not scene.coverage.covers(-25, first.offset - _MIN_LAMP_SPACING):
             scene.recommendation = {"refusal": "leading_lamp_unobserved"}
         else:
-            scene.recommendation = recommend(scene.feature, self._library)
+            scene.matches = _match_layout(scene.feature, self._library)
+            scene.recommendation = scene.matches.predict()
+            if scene.recommendation["prediction"] == "multi":
+                scene.prediction_t = ts.t
+
+    @staticmethod
+    def _has_later_lamp(scene: _Scene, first: _Lamp) -> bool:
+        return any(lamp.offset > first.offset and (scene.bank is None or lamp.offset < scene.bank + 15)
+                   for lamp in scene.lamps if lamp is not first)
+
+    def _recheck_open_cliff(self, scene: _Scene, ts: TrackedState) -> None:
+        first = scene.coin_lamp
+        if (scene.matches is None or scene.cutoff_t is None or first is None
+                or ts.t - scene.cutoff_t > _MAX_OPEN_CHECK_S
+                or (self._release_flight is None
+                    and (scene.prediction_t is not None or scene.matches.basis != "coin_grid"))):
+            return
+        if (self._has_later_lamp(scene, first) or any(lamp.offset < first.offset for lamp in scene.lamps)
+                or first.last_anchor_t != ts.t or scene.open_right_x is None
+                or ts.perception.player.shielded):
+            scene.last_open_reading = None
+            return
+        first_x = scene.origin - scene.travel + first.last_anchor_x
+        if first_x < self._left + _LAMP_WIDTH / 4:
+            scene.last_open_reading = None
+            return
+        open_px = scene.open_right_x - first_x
+        previous, scene.last_open_reading = scene.last_open_reading, (ts.t, open_px)
+        if previous is None or ts.t - previous[0] > _GROUND_MAX_GAP_S:
+            return
+        dt, shift = ts.t - previous[0], open_px - previous[1]
+        if not 0 < shift <= max(ts.vx_px_s, 0) * dt + _GEOMETRY_TOLERANCE:
+            return
+        # The preceding reading is shorter and the current frame corroborates it.
+        conservative_px = round(previous[1], 2)
+        if (len(scene.open_checks) >= _MAX_OPEN_CHECKS or
+                (scene.open_checks and conservative_px < scene.open_checks[-1][1] + _OPEN_CHECK_STEP_PX)):
+            return
+        scene.open_checks.append((self._ms(ts.t - scene.start_t), conservative_px))
+        if scene.prediction_t is None:
+            result = scene.matches.predict(conservative_px)
+            if result["prediction"] == "multi":
+                scene.recommendation = result
+                scene.prediction_t = ts.t
 
     def _finish(self, outcome: str, reason: str | None) -> None:
         if self._scene is not None and self._release_flight is not None:
@@ -641,7 +790,7 @@ class LampObserver:
               and scene.kind == "cliff" and scene.feature is not None
               and first is scene.coin_lamp and len(candidates) == 1):
             observed = "single"
-        cutoff = scene.prediction_t
+        cutoff = scene.cutoff_t
         first_lamp_conflict = cutoff is not None and first is not scene.coin_lamp
         later = lamps[1] if len(lamps) >= 2 and not first_lamp_conflict else None
         actual_next_ms = None
@@ -659,6 +808,8 @@ class LampObserver:
             "first_lamp_conflict": first_lamp_conflict,
             "feature": None if scene.feature is None else scene.feature.record(),
             "cutoff_ms": None if cutoff is None else self._ms(cutoff - scene.start_t),
+            "prediction_ms": None if scene.prediction_t is None else self._ms(scene.prediction_t - scene.start_t),
+            "open_cliff_checks": [list(reading) for reading in scene.open_checks],
             "next_offset_px": None if later is None else round(later.offset - first.offset, 2),
             "far_edge_px": None if scene.bank is None else round(scene.bank, 2),
             "lamps": [{"offset_px": round(lamp.offset, 2), "y": round(lamp.y, 2),
