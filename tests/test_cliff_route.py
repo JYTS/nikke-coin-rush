@@ -501,3 +501,110 @@ def test_default_strategy_uses_real_forecaster_to_wait_then_jump():
     assert applied[0].action == "wait" and applied[-1].route == "skip"
     assert first_presses[0][1] == "jump_for_chandelier" and first_presses[1][1] == "jump_cliff"
     assert first_presses[1][0] > first_presses[0][0]
+
+
+def _terminal_frame(tick, *, bank=315.0, visible=True):
+    back = (8 - tick) * _DT
+    distance = 32.0 + _SPEED * back
+    y = 298.0 - 405.0 * back + 1700.0 * back**2
+    vy = 405.0 - 3400.0 * back
+    ts = _frame(tick, y, vy, -450.0, (_lamp(distance),) if visible else ())
+    # The rolling box can report feet below the ordinary aiming gate while
+    # the silhouette center still follows a continuous physical trajectory.
+    return replace(ts, eff_feet_y=y - 23.0, perception=replace(
+        ts.perception, cliffs=(CliffSegment(_VISION.playfield_x1 + 4, round(_REF + bank + _SPEED * back)),),
+    ))
+
+
+def _terminal_forecast(ts):
+    return _Forecast(
+        bank_px=ts.perception.cliffs[0].x2 - _REF if ts.t >= 8 * _DT else None,
+        open_cliff=False,
+    )
+
+
+def _released_terminal_policy(active, rng=None):
+    policy = _policy(active=active, rng=rng, jitter=rng is not None)
+    policy._grapple_release_t = -0.25
+    return policy
+
+
+@pytest.mark.parametrize("start, fitted", [(3, True), (6, False)])
+def test_terminal_short_hook_uses_current_lamp_and_standard_input_state(forecast, start, fitted):
+    forecast(_terminal_forecast)
+    base_rng, shadow_rng = random.Random(12), random.Random(12)
+    base = _released_terminal_policy(None, base_rng)
+    shadow = _released_terminal_policy(False, shadow_rng)
+    active = _released_terminal_policy(True, random.Random(12))
+    for tick in range(start, 8):
+        ts = _terminal_frame(tick)
+        assert base.step(ts) == shadow.step(ts) == active.step(ts)
+
+    ts = _terminal_frame(8)
+    ordinary = base.step(ts)
+    assert not ordinary.desired_space_down
+    assert shadow.step(ts) == ordinary
+    assert base_rng.getstate() == shadow_rng.getstate()
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert active._grapple_start_t == ts.t
+    plan = active.last_cliff_plan
+    assert plan == replace(shadow.last_cliff_plan, applied=True)
+    assert plan.reason == "landing_short_hook"
+    assert plan.target_px == ts.valid_chandeliers[0].dist_px
+    assert plan.landing_bank_px == 315.0
+    if fitted:
+        assert plan.landing_margin_px < 0.0
+        assert plan.flight_samples >= 4
+    else:
+        assert plan.landing_margin_px is None
+        assert plan.flight_samples == 0
+
+    paused = replace(ts, perception=replace(ts.perception, state=GameState.PAUSED))
+    assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
+
+
+@pytest.mark.parametrize("guard", ["cooldown", "enough_margin", "prediction_only", "hidden_bank",
+                                    "untrusted_scroll", "lamp_contour", "observer_error"])
+def test_terminal_short_hook_preserves_baseline_when_evidence_is_inadequate(forecast, monkeypatch, guard):
+    def prediction(ts):
+        ordinary = _terminal_forecast(ts)
+        if ts.t < 8 * _DT:
+            return ordinary
+        if guard == "prediction_only":
+            return replace(ordinary, visible=(_lamp(32.0),), upcoming_px=(160.0,))
+        if guard == "hidden_bank":
+            return replace(ordinary, bank_px=None)
+        if guard == "untrusted_scroll":
+            return replace(ordinary, speed_trusted=False)
+        return ordinary
+
+    forecast(prediction)
+    base, active = _released_terminal_policy(None), _released_terminal_policy(True)
+    start = 6 if guard == "lamp_contour" else 3
+    for tick in range(start, 8):
+        ts = _terminal_frame(tick, bank=246.0 if guard == "enough_margin" else 315.0)
+        assert active.step(ts) == base.step(ts)
+
+    ts = _terminal_frame(8, bank=246.0 if guard == "enough_margin" else 315.0,
+                         visible=guard != "prediction_only")
+    if guard == "cooldown":
+        active._grapple_release_t = base._grapple_release_t = ts.t - 0.035
+    if guard == "lamp_contour":
+        false_box = BBox(_REF, 254, _REF + 24, 287)
+        ts = replace(ts, perception=replace(ts.perception, player=replace(ts.perception.player, bbox=false_box)))
+    if guard == "observer_error":
+        monkeypatch.setattr(active._cliff_route._flight, "update", _raise_planner_error)
+
+    decision = active.step(ts)
+    assert decision == base.step(ts)
+    assert not decision.desired_space_down
+    plan = active.last_cliff_plan
+    assert plan is None or not plan.applied
+    if guard == "enough_margin":
+        assert plan.reason == "landing_margin_sufficient"
+        assert plan.landing_margin_px > 0.0
+    elif guard == "prediction_only":
+        assert plan.reason == "landing_await_visible_lamp"
+        assert plan.target_px == 160.0
+    elif guard == "observer_error":
+        assert plan.reason == "planner_error"

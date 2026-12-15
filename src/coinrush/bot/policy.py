@@ -7,7 +7,7 @@ import random
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
 from coinrush.bot.laser_handoff import LaserHandoff
@@ -212,15 +212,20 @@ class BotPolicy:
 
     def _observe_cliff_route(
         self, ts: TrackedState, horizon: LampHorizon | None, eff_vy: float,
-    ) -> _RouteFrame | None:
+    ) -> tuple[_RouteFrame | None, _LandingFrame | None]:
         if self._cliff_route is None or self._cliff_forecaster is None or horizon is None:
-            return None
+            return None, None
         try:
             forecast = self._cliff_forecaster.update(ts, horizon)
-            return self._cliff_route.observe(ts, forecast, eff_vy)
+            route_frame = self._cliff_route.observe(ts, forecast, eff_vy)
+            holding = self._state == "GRAPPLING"
+            after_release = self._grapple_release_t > max(self._last_jump_start_t, self._last_land_t)
+            landing_frame = (self._cliff_route.observe_landing(ts, forecast, holding=holding)
+                             if holding or after_release else None)
+            return route_frame, landing_frame
         except Exception:
             self._reset_cliff_route(report_error=True)
-            return None
+            return None, None
 
     def _sample_dist_jitter(self) -> float:
         if not self._cfg.enable_human_jitter or self._cfg.dist_jitter_px <= 0.0:
@@ -541,7 +546,7 @@ class BotPolicy:
                 self._rush_planner.begin(ts.t)
             return ActionDecision(False, "IDLE", "rush_boundary_wait")
         self._was_in_rush = p.is_rush
-        route_frame = self._observe_cliff_route(ts, horizon, eff_vy)
+        route_frame, landing_frame = self._observe_cliff_route(ts, horizon, eff_vy)
 
         dt = ts.t - prev_t if prev_t is not None else 0.0
         rush_planner = self._rush_planner if p.is_rush else None
@@ -816,12 +821,17 @@ class BotPolicy:
             cfg.grapple_after_jump_min_s - (ts.t - self._jump_release_t),
             cfg.grapple_release_cooldown_s - (ts.t - self._grapple_release_t),
         )
-        if route_frame is not None and hook_ready_s > 0.0 and not ts.grounded:
-            try:
+        landing_plan = landing_target = None
+        try:
+            if landing_frame is not None and following_grapple and not swing_jump_ready:
+                landing_plan, landing_target = self._cliff_route.landing_plan(landing_frame, hook_ready_s)
+            if route_frame is not None and hook_ready_s > 0.0 and not ts.grounded:
                 self._last_cliff_plan, _ = self._cliff_route.air_plan(route_frame, None, hook_ready_s)
-            except Exception:
-                self._reset_cliff_route(report_error=True)
-                route_frame = None
+            if landing_plan is not None:
+                self._last_cliff_plan = landing_plan
+        except Exception:
+            self._reset_cliff_route(report_error=True)
+            route_frame = landing_plan = landing_target = None
         if (
             not swing_jump_ready
             and (self._state == "AIRBORNE" or not ts.grounded)
@@ -842,7 +852,7 @@ class BotPolicy:
             height_ok = ts.eff_feet_y is None or (
                 eff_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
-            if height_ok:
+            if height_ok or (self._lamp_planning_active and landing_target is not None):
                 emergency_catch = eff_vy > 600.0 or not p.has_ground_under_player
                 eff_lo_jitter = min(0.0, dj) if emergency_catch else dj
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
@@ -853,7 +863,7 @@ class BotPolicy:
                     has_target_ch = not laser_handoff and any(
                         lo_ch <= ch.dist_px <= hi_ch for ch in ts.valid_chandeliers
                     )
-                else:
+                elif height_ok:
                     max_catch_y = (
                         max(cfg.grapple_safe_catch_y, 560.0)
                         if (
@@ -1048,14 +1058,16 @@ class BotPolicy:
                     if not self._rush_planning_active:
                         aimed_lamp = baseline_lamp
                     has_target_ch = aimed_lamp is not None
+                else:
+                    has_target_ch = False
                 route_wait = False
                 added_hook = False
-                if route_frame is not None:
+                if route_frame is not None and height_ok:
                     try:
                         plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
                     except Exception:
                         self._reset_cliff_route(report_error=True)
-                        route_frame = None
+                        route_frame = landing_plan = landing_target = None
                     else:
                         self._last_cliff_plan = plan
                         if self._lamp_planning_active and plan is not None:
@@ -1063,6 +1075,11 @@ class BotPolicy:
                             if target is not None and not has_target_ch:
                                 aimed_lamp, has_target_ch = target, True
                                 added_hook = True
+                if landing_plan is not None and not (added_hook or route_wait):
+                    self._last_cliff_plan = landing_plan
+                    if self._lamp_planning_active and landing_target is not None and not has_target_ch:
+                        aimed_lamp, has_target_ch = landing_target, True
+                        added_hook = True
                 added_laser_hook = False
                 if laser_handoff and laser_window is not None and not has_target_ch and self._last_cliff_plan is None:
                     self._last_cliff_plan, target = laser_window
