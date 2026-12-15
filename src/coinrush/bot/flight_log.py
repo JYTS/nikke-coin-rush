@@ -24,7 +24,12 @@ import cv2
 import numpy as np
 
 from coinrush import __version__
-from coinrush.bot.config import LAMP_EXAMPLES_PER_ACTION, LAMP_EXAMPLE_TEXT_LIMIT, LAMP_PLANNING_LABELS
+from coinrush.bot.config import (
+    LAMP_EXAMPLES_PER_ACTION,
+    LAMP_EXAMPLE_TEXT_LIMIT,
+    LAMP_PLANNING_LABELS,
+    RUSH_PLANNING_LABELS,
+)
 from coinrush.bot.frame_timing import FrameIntervals
 from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.policy import ActionDecision, _overlaps_rel
@@ -723,9 +728,49 @@ def lamp_planning_example_text(example: dict) -> str:
     return " · ".join(fields)
 
 
+def _rush_planning(stats: dict) -> dict | None:
+    planning = stats.get("rush_planning")
+    if not isinstance(planning, dict) or planning.get("schema_version") != 1:
+        return None
+    if planning.get("mode") not in ("off", "shadow", "active"):
+        return None
+    return planning
+
+
+def rush_planning_text(planning: dict | None) -> str:
+    if planning is None:
+        return "RUSH预测记录未知"
+    mode = planning["mode"]
+    label = RUSH_PLANNING_LABELS[mode]
+    heading = label if mode == "active" else f"RUSH预测 {label}"
+    reason = {
+        "interface_missing": "接口不可用，使用 RUSH 原策略",
+        "saving_disabled": "跳过评估",
+        "init_error": "初始化失败，已恢复 RUSH 原策略",
+        "policy_error": "运行失败，已恢复 RUSH 原策略",
+        "observer_error": "读取失败，已停止记录建议",
+    }.get(str(planning.get("failure_reason")))
+    status = f"（{reason}）" if reason else ""
+
+    def count(key: str, unit: str) -> str:
+        value = _opt_int(planning.get(key))
+        return f"{value} {unit}" if value is not None else "未知"
+
+    summary = (
+        f"{heading}{status} | 建议 起跳 {count('recommended_jumps', '次')} / "
+        f"等待 {count('recommended_waits', '段')} | 实际 起跳 {count('jump_inputs', '次')} / "
+        f"等待 {count('waits', '段')} | 干预 起跳 {count('jump_interventions', '次')} / "
+        f"等待 {count('wait_interventions', '段')}"
+    )
+    if failures := _opt_int(planning.get("planner_error_frames")):
+        summary += f" | {failures} 帧评估失败，沿用 RUSH 原策略"
+    return summary
+
+
 def _review_row(
     out_root: Path, row: dict, recheck_ocr: bool, meta: dict | None = None,
     *, include_pickups: bool = False, include_lamps: bool = False, include_lamp_counts: bool = False,
+    include_rush_planning: bool = False,
 ) -> dict:
     directory = (row.get("run_dir") or "").strip()
     timestamp = (row.get("timestamp") or "").strip()
@@ -832,6 +877,7 @@ def _review_row(
         "frame_timing": frame_timing,
         **({"pickup_evidence": _pickup_evidence(meta, stats)} if include_pickups else {}),
         **({"lamp_evidence": lamps} if include_lamps else {}),
+        **({"rush_planning": _rush_planning(stats)} if include_rush_planning else {}),
         **({"lamp_counts": _lamp_counts(lamps), "lamp_planning": _lamp_planning(lamps, brief=True)}
            if include_lamp_counts else {}),
     }
@@ -896,7 +942,7 @@ def summarize_runs(
         rows = rows[:first_n]
     extras = {}
     if include_pickups or include_lamps:
-        unfinished = {"pickup": [], "lamp": []}
+        unfinished = {"pickup": [], "lamp": [], "rush": []}
         for path in sorted((out_root / "run-observations").glob("*.json")):
             meta = _read_meta(path)
             stats = meta.get("run_stats")
@@ -907,7 +953,9 @@ def summarize_runs(
                 unfinished["pickup"].append({**info, "pickup_evidence": stats["pickup_evidence"]})
             if include_lamps and (evidence := _lamp_evidence(stats, include_flight=True)) is not None:
                 unfinished["lamp"].append({**info, "lamp_evidence": evidence})
-        for kind, enabled in (("pickup", include_pickups), ("lamp", include_lamps)):
+            if include_lamps and (planning := _rush_planning(stats)) is not None:
+                unfinished["rush"].append({**info, "rush_planning": planning})
+        for kind, enabled in (("pickup", include_pickups), ("lamp", include_lamps), ("rush", include_lamps)):
             if enabled:
                 observations = unfinished[kind]
                 if last_n is not None and last_n > 0:
@@ -934,6 +982,7 @@ def summarize_runs(
         record = _review_row(
             out_root, row, recheck_ocr, meta, include_pickups=include_pickups, include_lamps=include_lamps,
             include_lamp_counts=include_lamp_counts and not cached_lamp_counts,
+            include_rush_planning=include_lamps or include_lamp_counts,
         )
         if cached_lamp_counts:
             record["lamp_counts"], record["lamp_planning"] = clip_lamp_summaries.get(row["run_dir"], (None, None))

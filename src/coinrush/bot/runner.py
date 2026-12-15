@@ -17,7 +17,13 @@ import cv2
 import numpy as np
 
 from coinrush.bot.auto_start import AutoStartBatch, COUNTDOWN_MAX_GAP_S, update_countdown_evidence
-from coinrush.bot.config import BotConfig, LAMP_PLANNING_LABELS, lamp_planning_mode
+from coinrush.bot.config import (
+    BotConfig,
+    LAMP_PLANNING_LABELS,
+    RUSH_PLANNING_LABELS,
+    lamp_planning_mode,
+    rush_planning_mode,
+)
 from coinrush.bot.flight_log import (
     RecordedEvent,
     TraceEntry,
@@ -27,7 +33,14 @@ from coinrush.bot.flight_log import (
 )
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
-from coinrush.bot.run_stats import LampPlanningStats, LampPlanningStatus, LampRunStats, RunStats
+from coinrush.bot.run_stats import (
+    LampPlanningStats,
+    LampPlanningStatus,
+    LampRunStats,
+    RunStats,
+    RushPlanningStats,
+    RushPlanningStatus,
+)
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.capture import norm_to_client
 from coinrush.config import AppConfig
@@ -147,6 +160,11 @@ class BotRunner:
         if planning_mode != bcfg.lamp_planning:
             self._report("[接灯提示] 接灯模式配置无效，已使用原策略。")
 
+        rush_mode = rush_planning_mode(bcfg.rush_planning)
+        self._report(f"[RUSH预测] {RUSH_PLANNING_LABELS[rush_mode]}")
+        if rush_mode != bcfg.rush_planning:
+            self._report("[RUSH预测提示] 模式配置无效，已关闭 RUSH 预测。")
+
         lamp_factory = None
         library = None
         lamp_library_status = "missing"
@@ -172,22 +190,22 @@ class BotRunner:
         planning_status: LampPlanningStatus = "off" if planning_mode == "off" else "unavailable"
         planning_failure = None
         if planning_mode == "active" or (planning_mode == "shadow" and save_lamps):
-            try:
-                enable_planning = getattr(self._policy, "enable_lamp_planning", None)
-                if callable(enable_planning):
-                    enable_planning(vcfg, library, active=planning_mode == "active")
-                    planning_status = "ready"
-                else:
-                    self._report("[接灯提示] 当前策略缺少接灯规划接口，继续使用原策略。")
-            except Exception:
-                logger.exception("接灯规划初始化失败")
-                _restore_baseline()
-                self._report("[接灯提示] 接灯规划初始化失败，已恢复原策略。")
+            planning_status = "ready"
         elif planning_mode == "shadow":
             self._report("[接灯提示] 吊灯证据保存已关闭，本次使用原策略。")
 
+        rush_status: RushPlanningStatus = "off"
+        rush_failure = None
+        if rush_mode == "active" or (rush_mode == "shadow" and save_enabled):
+            rush_status = "ready"
+        elif rush_mode == "shadow":
+            rush_status = "unavailable"
+            rush_failure = "saving_disabled"
+            self._report("[RUSH预测提示] 局报保存已关闭，本次跳过评估。")
+
         lamp_observer_failed = False
         reported_planner_error = False
+        reported_rush_error = False
 
         def _report_lamp_observer_failure() -> None:
             nonlocal lamp_observer_failed
@@ -220,7 +238,7 @@ class BotRunner:
         last_restart_click_t = -1e9
         restart_rng = random.Random()
 
-        run = RunStats(bcfg, vcfg)
+        run: RunStats
         lamps: LampRunStats | None = None
         pickup_ocr_slots = BoundedSemaphore(2)
         next_start_observed: bool | None = None
@@ -239,11 +257,58 @@ class BotRunner:
             if lamps is not None:
                 lamps.planning.fail(reason)
 
-        def _degrade_planning() -> None:
-            _disable_planning("policy_error")
+        def _configure_planners() -> None:
+            nonlocal planning_status, rush_status, rush_failure
+            # Rebuild only after an initializer could have left partial state.
+            while True:
+                if planning_status == "ready":
+                    try:
+                        enable_lamp = getattr(self._policy, "enable_lamp_planning", None)
+                        if callable(enable_lamp):
+                            enable_lamp(vcfg, library, active=planning_mode == "active")
+                        else:
+                            planning_status = "unavailable"
+                            self._report("[接灯提示] 当前策略缺少接灯规划接口，继续使用原策略。")
+                    except Exception:
+                        logger.exception("接灯规划初始化失败")
+                        _disable_planning("init_error")
+                        _restore_baseline()
+                        self._report("[接灯提示] 接灯规划初始化失败，已恢复原策略。")
+                        continue
+                if rush_status == "ready":
+                    try:
+                        enable_rush = getattr(self._policy, "enable_rush_planning", None)
+                        if callable(enable_rush) and hasattr(self._policy, "last_rush_plan"):
+                            enable_rush(active=rush_mode == "active")
+                        else:
+                            rush_status, rush_failure = "unavailable", "interface_missing"
+                            self._report("[RUSH预测提示] 当前策略缺少预测接口，已使用 RUSH 原策略。")
+                    except Exception:
+                        logger.exception("RUSH 预测初始化失败")
+                        rush_status, rush_failure = "unavailable", "init_error"
+                        self._report("[RUSH预测提示] 初始化失败，已使用 RUSH 原策略。")
+                        if rush_mode == "active":
+                            _restore_baseline()
+                            continue
+                return
+
+        def _sync_rush_status() -> None:
+            if run.rush_planning is not None:
+                run.rush_planning.status = rush_status
+                run.rush_planning.failure_reason = rush_failure
+
+        def _degrade_planning(scope: str = "both") -> None:
+            nonlocal rush_status, rush_failure
             self._ctrl.release_all()
+            if planning_status == "ready" and scope != "rush":
+                _disable_planning("policy_error")
+                self._report("[接灯提示] 接灯规划运行失败，已释放按键并恢复原策略。")
+            if rush_status == "ready" and scope != "lamp":
+                rush_status, rush_failure = "failed", "policy_error"
+                self._report("[RUSH预测提示] 运行失败，已释放按键并恢复 RUSH 原策略。")
             _restore_baseline()
-            self._report("[接灯提示] 接灯规划运行失败，已释放按键并恢复原策略。")
+            _configure_planners()
+            _sync_rush_status()
 
         def _reset_control() -> None:
             self._ctrl.release_all()
@@ -251,14 +316,18 @@ class BotRunner:
             try:
                 self._policy.reset()
             except Exception:
-                if planning_status != "ready":
+                if planning_status != "ready" and rush_status != "ready":
                     raise
-                logger.exception("重置接灯规划失败")
+                logger.exception("重置策略失败")
                 _degrade_planning()
+
+        def _new_run() -> RunStats:
+            rush = RushPlanningStats(rush_mode, rush_status, rush_failure) if save_enabled else None
+            return RunStats(bcfg, vcfg, rush_planning=rush)
 
         def _reset_run() -> None:
             nonlocal run, pending_settlement, pending_settlement_t0, last_settlement_canvas
-            run = RunStats(bcfg, vcfg)
+            run = _new_run()
             pending_settlement = False
             pending_settlement_t0 = 0.0
             last_settlement_canvas = None
@@ -292,6 +361,8 @@ class BotRunner:
                     stats["lamp_evidence"] = evidence
                 lamps = None
 
+            if run.rush_planning is not None and run.rush_planning.observed:
+                stats["rush_planning"] = run.rush_planning.summary()
             pickups = run.pickups if run.active else None
             if pickups is not None:
                 pickups.interrupt(reason)
@@ -433,6 +504,8 @@ class BotRunner:
                     next_start_observed = None
                 _reset_run()
 
+        _configure_planners()
+        run = _new_run()
         end_reason = "stopped"
         try:
             with windows_timer_resolution_1ms():
@@ -632,21 +705,37 @@ class BotRunner:
                     )
                     input_sent = False
                     ts: TrackedState = self._tracker.update(now_t, perc)
-                    plan = None
+                    plan = rush_plan = None
                     horizon_failed = False
+                    planning_scope = "both"
                     try:
                         dec: ActionDecision = self._policy.step(ts)
+                        planning_scope = "lamp"
                         if planning_status == "ready":
                             horizon_failed = getattr(self._policy, "lamp_horizon_failed", False)
                             if last_frame_playing and not horizon_failed:
                                 plan = self._policy.last_lamp_plan
+                        planning_scope = "rush"
+                        if rush_status == "ready" and last_frame_playing and perc.is_rush:
+                            rush_plan = self._policy.last_rush_plan
                     except Exception:
-                        if planning_status != "ready":
+                        if planning_status != "ready" and rush_status != "ready":
                             raise
-                        logger.exception("接灯规划运行失败")
-                        _degrade_planning()
-                        _interrupt_observation("lamp_planning_failed")
-                        continue
+                        logger.exception("策略运行失败（%s）", planning_scope)
+                        if planning_scope == "rush" and rush_mode == "shadow":
+                            rush_status, rush_failure = "failed", "observer_error"
+                            _sync_rush_status()
+                            self._report("[RUSH预测提示] 读取失败，已停止记录 RUSH 建议。")
+                        else:
+                            failure = planning_scope
+                            if failure == "both":
+                                failure = "lamp" if rush_status != "ready" else (
+                                    "rush" if planning_status != "ready" else "both"
+                                )
+                            _degrade_planning(planning_scope)
+                            reason = "planning_failed" if failure == "both" else f"{failure}_planning_failed"
+                            _interrupt_observation(reason)
+                            continue
 
                     if horizon_failed:
                         _disable_planning("horizon_error")
@@ -654,6 +743,9 @@ class BotRunner:
                     if not reported_planner_error and plan is not None and plan.reason == "planner_error":
                         reported_planner_error = True
                         self._report("[接灯提示] 接灯评估出现异常，该帧沿用原策略。")
+                    if not reported_rush_error and rush_plan is not None and rush_plan.reason == "planner_error":
+                        reported_rush_error = True
+                        self._report("[RUSH预测提示] 评估出现异常，该帧沿用 RUSH 原策略。")
 
                     frame_interruption = None
                     if not last_frame_playing:
@@ -665,7 +757,10 @@ class BotRunner:
                         self._ctrl.release_all()
                         continue
                     elif (
-                        planning_mode == "active" and plan is not None and plan.applied
+                        (
+                            (planning_mode == "active" and plan is not None and plan.applied)
+                            or (rush_mode == "active" and rush_plan is not None and rush_plan.applied)
+                        )
                         and not self._window_provider.is_foreground(cached_win.hwnd)
                     ):
                         _interrupt_observation("focus_lost")
@@ -702,6 +797,8 @@ class BotRunner:
 
                     actual_down = "space" in self._ctrl.pressed_keys
                     if perc.state != GameState.PLAYING:
+                        if run.rush_planning is not None:
+                            run.rush_planning.interrupt()
                         if lamps is not None:
                             lamps.interrupt("transition" if perc.is_transition else perc.state.value)
                         if run.active and run.pickups is not None:
@@ -732,7 +829,7 @@ class BotRunner:
                         run.observe_playing(
                             canvas, ts, dec, grab_ms=grab_ms, space_down=actual_down,
                             space_pressed=space_pressed, input_interrupted=frame_interruption is not None,
-                            raw_player=raw_player,
+                            raw_player=raw_player, rush_plan=rush_plan,
                         )
                         if frame_interruption is not None:
                             _interrupt_observation(frame_interruption)

@@ -27,6 +27,7 @@ from coinrush.bot.flight_log import (
     lamp_omitted_encounters,
     lamp_planning_example_text,
     lamp_planning_text,
+    rush_planning_text,
     summarize_runs,
 )
 from coinrush.bot.lamp_flight import release_flight_metrics
@@ -711,9 +712,13 @@ def _print_lamp_report(summary: dict) -> None:
             record["run_dir"] or record["timestamp"], record["lamp_evidence"],
             suspected_fall=record["death_cause"] in ("fell_in_cliff", "fell_in_cliff_after_grapple"),
         )
+        print(f"    {rush_planning_text(record['rush_planning'])}")
     for observation in summary["unfinished_lamp_observations"]:
         label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
         _print_lamp_evidence(label, observation["lamp_evidence"])
+    for observation in summary["unfinished_rush_observations"]:
+        label = f"{observation['timestamp']}（中断 {observation['ended_by']}）"
+        print(f"  {label} | {rush_planning_text(observation['rush_planning'])}")
 
 
 def cmd_run_report(
@@ -1076,7 +1081,7 @@ def build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("--recheck-ocr", action="store_true", help="只读重识别已有结算图")
     rep_p.add_argument("--timing", action="store_true", help="显示逐局帧耗时 P50/P95、有效 FPS 与慢帧")
     rep_p.add_argument("--pickups", action="store_true", help="显示巧克力、蓝图与逐轮 RUSH 收益证据")
-    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯遭遇、松爪高度与通过证据")
+    rep_p.add_argument("--lamps", action="store_true", help="显示逐局吊灯证据与 RUSH 预测起跳记录")
     detail_format = rep_p.add_mutually_exclusive_group()
     detail_format.add_argument("--review", action="store_true", help="显示待复核局及原因")
     detail_format.add_argument("--json", action="store_true", help="输出含原值、候选和来源的逐局 JSON")
@@ -1121,6 +1126,10 @@ def build_parser() -> argparse.ArgumentParser:
     lr_p.add_argument("--lamp-library", type=Path, help="仅为 --planner-study 的动态策略加载指定的历史样本库")
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
 
+    rr_p = sub.add_parser("rush-routes", help="在固定合成 RUSH 段配对比较三种策略模式")
+    rr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
+    rr_p.add_argument("--json", action="store_true", help="输出可复现的配对结果和操作摘要")
+
     st_p = sub.add_parser("sim-tune", help="在闭环模拟器中离线搜索并验证 [bot] 参数")
     st_p.add_argument("--trials", type=int, default=24, help="候选参数采样数量（默认 24）")
     st_p.add_argument("--train-episodes", type=int, default=12, help="训练局数（默认 12）")
@@ -1141,6 +1150,15 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     )
     if dpi_status is not None:
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
+
+    if args.command == "rush-routes":
+        from coinrush.sim.rush_routes import RushPlannerUnavailableError, show_rush_routes
+
+        try:
+            return show_rush_routes(args.seed, args.json)
+        except RushPlannerUnavailableError as exc:
+            print(f"[错误] {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "lamp-routes":
         from coinrush.sim.lamp_routes import HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, show_comparison, show_planner_study

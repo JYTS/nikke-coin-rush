@@ -112,6 +112,7 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
         "sim-eval",
         "sim-tune",
         "lamp-routes",
+        "rush-routes",
     }
     assert cli_main(["replay", "recordings/missing", "--speed", "0"]) == 2
 
