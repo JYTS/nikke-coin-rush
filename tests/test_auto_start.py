@@ -14,6 +14,7 @@ from pynput import keyboard
 from coinrush import cli
 from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
 from coinrush.bot import flight_log, runner as runner_module
+from coinrush.bot.guarded_grapple import GrappleContact
 from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.guarded_run import GuardedRestartMouse, GuardedSingleRun
 from coinrush.bot.guarded_vision import GuardedSceneEvidence
@@ -601,6 +602,31 @@ def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, m
     assert len(mouse.moves) == 1
     assert bool(saved) == (last_screen == "settle")
     assert len(list(tmp_path.glob("runs/*/settlement.png"))) == (1 if last_screen == "settle" else 0)
+
+
+@pytest.mark.parametrize("outcome", ["settle", "missing_wire", "focus_lost"])
+def test_guarded_keeps_only_the_existing_space_hold_through_a_verified_swing(run_batch, monkeypatch, outcome):
+    def swing_evidence(_canvas, perc, *_args, **_kwargs):
+        contact = None
+        if perc.player.detected or outcome != "missing_wire":
+            contact = GrappleContact(490, 269, not perc.player.detected)
+        return GuardedSceneEvidence(full_hud=True, grapple_contact=contact)
+
+    def grapple_decision(game, decision):
+        hold = game.index <= 5
+        return replace(decision, desired_space_down=hold, state="GRAPPLING" if hold else "AIRBORNE")
+
+    monkeypatch.setattr(runner_module, "guarded_scene_evidence", swing_evidence)
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("fresh", advance=0.0625), Step("hud_only", advance=0.0625),
+            Step("fresh", foreground=outcome != "focus_lost", advance=0.0625), Step(advance=0.0625),
+        ],
+        guarded_seconds=15, expected_code=3 if outcome == "settle" else 1, on_decision=grapple_decision,
+    )
+    assert game.key_frames == [(4, False), (6 if outcome == "missing_wire" else 7, True)]
+    assert len(mouse.moves) == 1
+    assert bool(saved) == (outcome == "settle")
 
 
 def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):

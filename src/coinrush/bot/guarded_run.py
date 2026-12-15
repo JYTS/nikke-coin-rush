@@ -14,6 +14,7 @@ import time
 from typing import TypeVar
 
 from coinrush.bot.auto_start import COUNTDOWN_MAX_GAP_S, update_countdown_evidence
+from coinrush.bot.guarded_grapple import GrappleContact
 from coinrush.bot.guarded_vision import GuardedSceneEvidence
 from coinrush.config import AppConfig
 from coinrush.input import MouseBackend
@@ -65,6 +66,7 @@ class GuardedSingleRun:
     RUSH_TRANSITION_S = 0.75
     RUSH_FLASH_TRANSITION_S = 1.20
     MAX_FRAME_GAP_S = COUNTDOWN_MAX_GAP_S
+    GRAPPLE_BRIDGE_S = 0.15
 
     def __init__(
         self, wait_s: int, t: float, inspect_window: Callable[[], WindowInfo | None],
@@ -95,6 +97,11 @@ class GuardedSingleRun:
         self._last_verified_flash_t: float | None = None
         self._verifying_rush_exit = False
         self._last_visible_play: tuple[float, FramePerception] | None = None
+        self._earlier_visible_play: tuple[float, FramePerception] | None = None
+        self._last_grapple_input_t: float | None = None
+        self._last_grapple_contact: tuple[float, GrappleContact] | None = None
+        self._grapple_key_held = False
+        self.keep_grapple = False
         self.has_fallen = False
         self.monitor_join_failed = False
         self.playing = False
@@ -117,6 +124,27 @@ class GuardedSingleRun:
         if last is not None and t - last[0] <= self.MAX_FRAME_GAP_S:
             return last[1]
         return None
+
+    def earlier_visible_play(self, t: float) -> FramePerception | None:
+        earlier = self._earlier_visible_play
+        if earlier is not None and t - earlier[0] <= self.MAX_FRAME_GAP_S:
+            return earlier[1]
+        return None
+
+    def recent_grapple_contact(self, t: float) -> GrappleContact | None:
+        last = self._last_grapple_contact
+        if last is not None and t - last[0] <= self.GRAPPLE_BRIDGE_S:
+            return last[1]
+        return None
+
+    def recent_grapple_input(self, t: float) -> bool:
+        last = self._last_grapple_input_t
+        return last is not None and t - last <= self.GRAPPLE_BRIDGE_S
+
+    def record_space_dispatch(self, t: float, *, grappling: bool, down: bool, pressed: bool) -> None:
+        self._grapple_key_held = grappling and down and (pressed or self._grapple_key_held)
+        if self._grapple_key_held:
+            self._last_grapple_input_t = t
 
     def can_verify_rush_exit(self, t: float) -> bool:
         last = self._last_rush_exit_t
@@ -299,8 +327,10 @@ class GuardedSingleRun:
 
     def observe(
         self, t: float, perc: FramePerception, ready: bool, evidence: GuardedSceneEvidence | None = None,
+        *, space_down: bool = False,
     ) -> bool:
         self._input_t = None
+        self.keep_grapple = False
         if self.stop_reason(t) is not None:
             return False
         if self._last_frame_t is not None and t - self._last_frame_t > self.MAX_FRAME_GAP_S:
@@ -311,7 +341,28 @@ class GuardedSingleRun:
 
         state = perc.state
         visible_play = state == GameState.PLAYING and perc.player.detected and not perc.is_transition
+        if (
+            self.playing and self._terminal_since is None and state == GameState.PLAYING
+            and not perc.is_rush and not perc.is_transition and not self.in_rush_transition
+            and evidence is not None and evidence.full_hud and evidence.grapple_contact is not None
+        ):
+            grapple = evidence.grapple_contact
+            if grapple.alternate_player:
+                last = self._last_visible_play
+                prior_contact = self.recent_grapple_contact(t)
+                if (
+                    space_down and self._grapple_key_held and self.recent_grapple_input(t)
+                    and prior_contact is not None and grapple.follows(prior_contact) and last is not None
+                    and t - last[0] <= self.GRAPPLE_BRIDGE_S
+                ):
+                    self._last_grapple_contact = (t, grapple)
+                    self.keep_grapple = True
+                else:
+                    self.abort("无法连续确认同一次挂钩")
+                return False
+            self._last_grapple_contact = (t, grapple)
         if visible_play and self._terminal_since is None:
+            self._earlier_visible_play = self._last_visible_play
             self._last_visible_play = (t, perc)
         if not self.playing:
             if state == GameState.COUNTDOWN:

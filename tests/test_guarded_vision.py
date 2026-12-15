@@ -3,11 +3,12 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
+from coinrush.bot.guarded_grapple import GrappleContact
 from coinrush.bot.guarded_run import GuardedSingleRun
 from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.detector import VisionDetector
-from coinrush.vision.types import BBox, CliffSegment, GameState
+from coinrush.vision.types import BBox, Chandelier, CliffSegment, GameState
 
 
 def _hud() -> np.ndarray:
@@ -79,12 +80,36 @@ def test_fall_requires_shape_below_the_cutoff_and_a_started_descent_over_a_cliff
 
 def test_continuous_cliff_descent_confirms_fall_before_player_leaves_search_band():
     cfg = VisionConfig()
+    earlier = _play(player=BBox(427, 504, 474, 549), cliff=True)
     first = _play(player=BBox(436, 537, 478, 579), cliff=True)
     low = _play(player=BBox(442, 573, 489, 600), cliff=True)
-    assert guarded_scene_evidence(_hud(), low, first, cfg).confirmed_fall
-    assert not guarded_scene_evidence(_hud(), low, low, cfg).confirmed_fall
-    assert not guarded_scene_evidence(_hud(), replace(low, cliffs=()), first, cfg).confirmed_fall
-    assert not guarded_scene_evidence(_hud(), low, _play(player=first.player.bbox, cliff=False), cfg).confirmed_fall
+    assert guarded_scene_evidence(_hud(), low, first, cfg, earlier=earlier).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), low, first, cfg).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), low, low, cfg, earlier=earlier).confirmed_fall
+    assert not guarded_scene_evidence(_hud(), replace(low, cliffs=()), first, cfg, earlier=earlier).confirmed_fall
+    assert not guarded_scene_evidence(
+        _hud(), low, _play(player=first.player.bbox, cliff=False), cfg, earlier=earlier,
+    ).confirmed_fall
+    clipped = _play(player=BBox(444, 552, 480, 580), cliff=True)
+    above_clipped = _play(player=BBox(437, 530, 475, 578), cliff=True)
+    low = _play(player=BBox(441, 576, 485, 600), cliff=True)
+    assert guarded_scene_evidence(_hud(), low, clipped, cfg, earlier=above_clipped).confirmed_fall
+
+
+def test_attached_low_swing_is_not_a_fall():
+    canvas = _hud()
+    canvas[155:, :] = (90, 115, 153)
+    cv2.ellipse(canvas, (658, 269), (16, 13), 0, 0, 360, (115, 72, 77), -1)
+    cv2.line(canvas, (647, 274), (462, 583), (12, 12, 12), 3)
+    cfg = VisionConfig()
+    earlier = _play(player=BBox(427, 504, 474, 549), cliff=True)
+    previous = _play(player=BBox(436, 537, 478, 579), cliff=True)
+    lamp = Chandelier(bbox=BBox(545, 223, 665, 321), anchor_x=605.0, anchor_y=321.0, dist_px=160.0)
+    low = replace(_play(player=BBox(442, 573, 489, 600), cliff=True), chandeliers=(lamp,))
+    attached = guarded_scene_evidence(canvas, low, previous, cfg, check_grapple=True, earlier=earlier)
+    assert attached.grapple_contact is not None
+    assert not attached.confirmed_fall
+    assert guarded_scene_evidence(_hud(), low, previous, cfg, check_grapple=True, earlier=earlier).confirmed_fall
 
 
 def _start(guard: GuardedSingleRun, *, rush: bool = False):
@@ -93,6 +118,24 @@ def _start(guard: GuardedSingleRun, *, rush: bool = False):
     guard.observe(0.1, replace(play, state=GameState.COUNTDOWN), False)
     assert guard.observe(0.2, play, False)
     return play
+
+
+def test_same_grapple_bridge_can_only_keep_an_accepted_held_key():
+    primary = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(500, 269, False))
+    for physically_pressed, claw_x, keep in ((False, 480, False), (True, 480, True), (True, 600, False)):
+        guard = GuardedSingleRun(15, 0.0, lambda: None)
+        player = _start(guard)
+        guard.record_space_dispatch(0.2, grappling=True, down=True, pressed=physically_pressed)
+        assert guard.observe(0.25, player, False, primary, space_down=True)
+        bridge = GuardedSceneEvidence(full_hud=True, grapple_contact=GrappleContact(claw_x, 269, True))
+        assert not guard.observe(0.3, _play(), False, bridge, space_down=True)
+        assert guard.keep_grapple is keep
+        assert not guard.input_fresh(0.3)
+        if keep:
+            assert not guard.observe(0.35, _play(), False, space_down=True)
+            assert guard.stop_reason(0.35) is not None
+        else:
+            assert guard.stop_reason(0.3) is not None
 
 
 def test_same_rush_roll_recovery_requires_three_consecutive_primary_detections():

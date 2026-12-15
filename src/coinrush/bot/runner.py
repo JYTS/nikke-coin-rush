@@ -171,6 +171,9 @@ class BotRunner:
         *, click: bool = False,
     ) -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
         previous = guarded.recent_visible_play(t)
+        earlier = guarded.earlier_visible_play(t)
+        prior_grapple = guarded.recent_grapple_contact(t)
+        check_grapple = guarded.recent_grapple_input(t)
         playing, has_fallen = guarded.playing, guarded.has_fallen
         can_verify_exit, in_transition = guarded.can_verify_rush_exit(t), guarded.in_rush_transition
 
@@ -187,11 +190,15 @@ class BotRunner:
             check_exit = can_verify_exit and not perc.is_rush and (perc.is_rush_transition or in_transition)
             check_player = not perc.is_transition and (
                 not perc.player.detected or has_fallen or is_low_cliff_player(perc, cfg)
+                or (check_grapple and not perc.is_rush)
             )
             if playing and perc.state == GameState.PLAYING and (
                 check_exit or check_player or guarded.needs_rush_confirmation(perc)
             ):
-                evidence = guarded_scene_evidence(canvas, perc, previous, cfg, check_rush_exit=check_exit)
+                evidence = guarded_scene_evidence(
+                    canvas, perc, previous, cfg, check_rush_exit=check_exit, check_grapple=check_grapple,
+                    prior_grapple=prior_grapple, earlier=earlier,
+                )
             return perc, ready, evidence
 
         return work.call(analyze, "游戏画面识别")
@@ -798,9 +805,17 @@ class BotRunner:
                         if guarded is None:
                             frame_allowed = batch.observe(now_t, perc, batch_ready)
                         else:
-                            frame_allowed = guarded.observe(now_t, perc, batch_ready, evidence)
+                            frame_allowed = guarded.observe(
+                                now_t, perc, batch_ready, evidence, space_down="space" in self._ctrl.pressed_keys,
+                            )
                         if not frame_allowed:
+                            if guarded is not None and guarded.keep_grapple:
+                                run.break_observation("grapple_visual_bridge")
+                                self._hk.stop_event.wait(max(0.0, period - (time.perf_counter() - tick_t0)))
+                                continue
                             frame_released = self._ctrl.release_all()
+                            if guarded is not None:
+                                guarded.record_space_dispatch(now_t, grappling=False, down=False, pressed=False)
                             if guarded is not None and guarded.has_fallen and not frame_released:
                                 guarded.abort("确认坠落后未能释放所有已按下的输入")
                                 break
@@ -1035,6 +1050,11 @@ class BotRunner:
                         run.timing.observe(g0, grab_ms, perc.infer_ms, input_ms)
 
                     actual_down = "space" in self._ctrl.pressed_keys
+                    if guarded is not None:
+                        guarded.record_space_dispatch(
+                            time.perf_counter(), grappling=dec.state == "GRAPPLING", down=actual_down,
+                            pressed=input_sent and actual_down,
+                        )
                     if perc.state != GameState.PLAYING:
                         if run.rush_planning is not None:
                             run.rush_planning.interrupt()

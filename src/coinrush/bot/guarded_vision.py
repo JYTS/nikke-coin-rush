@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from coinrush.bot.guarded_grapple import GrappleContact, visible_grapple_contact
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, FramePerception, GameState
 
@@ -19,6 +20,7 @@ class GuardedSceneEvidence:
     rush_roll: bool = False
     confirmed_fall: bool = False
     rush_exit_flash: bool = False
+    grapple_contact: GrappleContact | None = None
 
 
 def _full_game_hud(hsv: np.ndarray) -> bool:
@@ -58,12 +60,19 @@ def is_low_cliff_player(perc: FramePerception, cfg: VisionConfig) -> bool:
     )
 
 
-def _continuous_cliff_descent(perc: FramePerception, previous: FramePerception, cfg: VisionConfig) -> bool:
+def _continuous_cliff_descent(
+    perc: FramePerception, previous: FramePerception, earlier: FramePerception | None, cfg: VisionConfig,
+) -> bool:
     current, last = perc.player.bbox, previous.player.bbox
-    if current is None or last is None or not is_low_cliff_player(perc, cfg):
+    if earlier is None or current is None or last is None or not is_low_cliff_player(perc, cfg):
+        return False
+    before = earlier.player.bbox
+    if before is None or earlier.is_rush or earlier.has_ground_under_player or earlier.next_cliff_dist_px != 0:
         return False
     return (
         not previous.is_rush and not previous.has_ground_under_player and previous.next_cliff_dist_px == 0
+        and 10 <= last.y1 - before.y1 <= 70 and last.cy - before.cy >= 8
+        and last.y2 >= before.y2 and abs(last.cx - before.cx) <= 28
         and last.y2 >= cfg.floor_surface_y - 10 and 14 <= current.y1 - last.y1 <= 68
         and current.y2 - last.y2 >= 14 and abs(current.cx - last.cx) <= 28
         and any(c.x1 <= current.cx < c.x2 for c in perc.cliffs)
@@ -115,7 +124,8 @@ def _has_avatar_shape(hsv: np.ndarray, patch: BBox, previous: BBox, *, fell: boo
 
 def guarded_scene_evidence(
     canvas: np.ndarray, perc: FramePerception, previous: FramePerception | None, cfg: VisionConfig,
-    *, check_rush_exit: bool = False,
+    *, check_rush_exit: bool = False, check_grapple: bool = False,
+    prior_grapple: GrappleContact | None = None, earlier: FramePerception | None = None,
 ) -> GuardedSceneEvidence:
     """Inspect additional signs without replacing a failed primary player detection."""
     if perc.state != GameState.PLAYING:
@@ -131,10 +141,16 @@ def guarded_scene_evidence(
         return GuardedSceneEvidence(full_hud=True, rush_flash=True)
     if perc.is_transition:
         return GuardedSceneEvidence(full_hud=True)
+    last = previous.player.bbox if previous is not None else None
+    if normal_hud and (check_grapple or is_low_cliff_player(perc, cfg) or not perc.player.detected):
+        grapple = visible_grapple_contact(hsv, perc, last, prior_grapple, cfg)
+        if grapple is not None:
+            return GuardedSceneEvidence(full_hud=True, phase_confirmed=True, grapple_contact=grapple)
     if perc.player.detected:
         return GuardedSceneEvidence(
             full_hud=True, phase_confirmed=rush_hud or normal_hud,
-            confirmed_fall=previous is not None and _continuous_cliff_descent(perc, previous, cfg),
+            confirmed_fall=previous is not None and prior_grapple is None
+            and _continuous_cliff_descent(perc, previous, earlier, cfg),
         )
     if previous is None or (last := previous.player.bbox) is None:
         return GuardedSceneEvidence(full_hud=True)
@@ -146,7 +162,7 @@ def guarded_scene_evidence(
         return GuardedSceneEvidence(full_hud=True, rush_roll=_has_avatar_shape(hsv, patch, last, fell=False))
 
     if (
-        not perc.is_rush and not previous.is_rush and not perc.has_ground_under_player
+        prior_grapple is None and not perc.is_rush and not previous.is_rush and not perc.has_ground_under_player
         and perc.next_cliff_dist_px == 0 and previous.next_cliff_dist_px == 0
         and last.y2 >= cfg.floor_surface_y + 18
     ):
