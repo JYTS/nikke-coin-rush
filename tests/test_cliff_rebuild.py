@@ -10,20 +10,20 @@ import pytest
 
 from coinrush.bot.config import BotConfig
 from coinrush.cli import main
-from coinrush.sim.cliff_rebuild import rebuild_cliffs
+from coinrush.sim.cliff_rebuild import _Scene, rebuild_cliffs
 from coinrush.vision.config import VisionConfig
 
 
 def _clip(path: Path, ticks: range, *, edge: int = 800, bank: int = 1560,
-          lamps: tuple[int, ...] = (900, 1340), hide: tuple[int, ...] = (),
-          timing: bool = True) -> None:
+          lamps: tuple[int, ...] = (900, 1340), fps: int = 30,
+          clock: str | None = None) -> None:
     frame_dir = path / "frames"
     frame_dir.mkdir(parents=True)
     with (path / "frames.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(("idx", "t", "foreground", "skipped"))
         for index, tick in enumerate(ticks):
-            shift = 24 * tick
+            shift = 720 * tick // fps
             frame = np.full((720, 1280, 3), 25, dtype=np.uint8)
             cv2.rectangle(frame, (430, 20), (540, 60), (20, 210, 240), -1)
             cv2.rectangle(frame, (785, 20), (825, 65), (20, 140, 245), -1)
@@ -32,8 +32,6 @@ def _clip(path: Path, ticks: range, *, edge: int = 800, bank: int = 1560,
                 cv2.rectangle(frame, (0, 565), (edge - shift - 1, 576), (30, 45, 155), -1)
             cv2.rectangle(frame, (bank - shift, 565), (1279, 576), (30, 45, 155), -1)
             for lamp in lamps:
-                if lamp in hide:
-                    continue
                 x = lamp - shift
                 cv2.rectangle(frame, (x - 75, 223), (x + 75, 323), (9, 9, 9), -1)
                 cv2.rectangle(frame, (x - 73, 225), (x + 73, 321), (155, 221, 247), -1)
@@ -43,7 +41,7 @@ def _clip(path: Path, ticks: range, *, edge: int = 800, bank: int = 1560,
             ok, png = cv2.imencode(".png", frame)
             assert ok
             (frame_dir / f"{index:06d}.png").write_bytes(png.tobytes())
-            writer.writerow((index, f"{index / 30:.6f}" if timing else "", 1, ""))
+            writer.writerow((index, f"{index / fps:.6f}" if clock is None else clock, 1, ""))
 
 
 def _rebuild(*runs: Path) -> dict:
@@ -72,6 +70,30 @@ def test_measured_geometry_and_overlapping_capture_deduplication(tmp_path):
     assert report["summary"]["observed_scenes"] == 1
 
 
+def test_high_fps_bootstraps_from_visual_motion_without_bot_trace(tmp_path):
+    run = tmp_path / "run-20261214-123456"
+    _clip(run, range(110), fps=60)
+    [case] = _rebuild(run)["cases"]
+    assert (case["fps"], case["speed_px_s"], case["observed_count"]) == (60, 720, 2)
+    assert case["geometry"] == "complete"
+
+
+def test_bank_evidence_needs_continuous_visible_motion():
+    scene = _Scene(0.0, 800, True)
+    for index in range(4):
+        scene.observe_bank(index * 0.025, 813, 0)
+    assert scene.bank_points == []
+
+    scene.observe_bank(1.00, 813, 500)
+    scene.observe_bank(1.03, 791, 522)
+    scene.observe_bank(1.06, None, 543)
+    scene.observe_bank(1.09, 748, 565)
+    assert scene.bank_points == []
+    scene.observe_bank(1.12, 726, 587)
+    scene.observe_bank(1.15, 705, 608)
+    assert scene.bank_points == [1313, 1313, 1313]
+
+
 def test_unknown_ending_extends_only_beyond_observed_prefix(tmp_path):
     run = tmp_path / "run-20261214-123456"
     _clip(run, range(32), bank=2200)
@@ -92,7 +114,8 @@ def test_unknown_ending_extends_only_beyond_observed_prefix(tmp_path):
 
 
 @pytest.mark.parametrize(("options", "ticks", "reason"), [
-    ({"timing": False}, range(44), "no_clips"),
+    ({"clock": ""}, range(44), "no_clips"),
+    ({"clock": "1e308"}, range(4), "no_clips"),
     ({}, range(20, 56), "entry_truncated"),
     ({"lamps": (900,)}, range(55), "single_lamp_or_no_supported_ending"),
     ({"lamps": ()}, range(44), "no_confirmed_lamp"),

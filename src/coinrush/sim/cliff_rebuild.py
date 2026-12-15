@@ -76,7 +76,8 @@ def _read_clip(clip: Path, counters: Counter) -> list[_Capture]:
         if path is None or frame_row.get("skipped") or frame_row.get("foreground") == "0":
             counters["missing_or_skipped_frames"] += 1
             continue
-        if t is None or t < 0 or (captures and t * 1e6 <= captures[-1].us + 2):
+        us = t * 1e6 if t is not None else math.nan
+        if not math.isfinite(us) or us < 0 or (captures and us <= captures[-1].us + 2):
             counters["untimed_frames"] += 1
             continue
         try:
@@ -84,7 +85,7 @@ def _read_clip(clip: Path, counters: Counter) -> list[_Capture]:
         except OSError:
             counters["missing_or_skipped_frames"] += 1
             continue
-        captures.append(_Capture(path, round(t * 1e6), digest, row))
+        captures.append(_Capture(path, round(us), digest, row))
     return captures
 
 
@@ -166,7 +167,7 @@ class _Registration:
         candidates = []
         for old, position in self.history:
             age = now.t - old.t
-            if not 0.025 <= age <= 0.17:
+            if not 0.024 <= age <= 0.17:
                 continue
             target = (at - position) + (rate * dt if rate else 0)
             for shift, sources in _pair_shifts(old, now):
@@ -192,6 +193,11 @@ class _Registration:
                 self.last_visual_t = now.t
                 self.history.append((now, x))
                 return x
+        # At high capture rates the first usable temporal baseline takes
+        # several frames. Keep those frames while the entrance is still visible.
+        if rate is None and now.t - self.history[0][0].t < 0.065:
+            self.history.append((now, at))
+            return at
         if (rate is None or self.last_visual_t is None
                 or now.t - self.last_visual_t > _MAX_UNREGISTERED_S):
             return None
@@ -241,7 +247,8 @@ class _Scene:
     coverage: list[tuple[float, float]] = field(default_factory=list)
     previous_view: list[tuple[float, float]] = field(default_factory=list)
     bank_points: list[float] = field(default_factory=list)
-    other_bank_points: list[float] = field(default_factory=list)
+    bank_candidate: list[tuple[float, int, float]] = field(default_factory=list)
+    bank_conflict: bool = False
     void_to: float = 0.0
     edge_adjustment: float = 0.0
     cropped_bank_frames: int = 0
@@ -262,6 +269,7 @@ class _Scene:
             self.entry.append((t, gap.x1))
             self.edge_adjustment = self.origin - gap.x1 - travel
         travel += self.edge_adjustment
+        bank_x = None
         if gap.x2 >= right - 3:
             self.cropped_bank_frames += 1
             self.void_to = max(self.void_to, gap.x2 + travel)
@@ -271,11 +279,8 @@ class _Scene:
             if floor_end - gap.x2 >= _MIN_BANK_WIDTH and not any(
                 ob.bbox.x1 < gap.x2 + _MIN_BANK_WIDTH and ob.bbox.x2 > gap.x2 for ob in p.obstacles
             ):
-                pos = gap.x2 + travel
-                if not self.bank_points or abs(pos - median(self.bank_points)) <= _POSITION_TOLERANCE:
-                    self.bank_points.append(pos)
-                else:
-                    self.other_bank_points.append(pos)
+                bank_x = gap.x2
+        self.observe_bank(t, bank_x, travel)
         for lamp in geom.lamps:
             self.cropped_lamp_candidates += not lamp.full
             if lamp.left_clipped or not gap.x1 <= lamp.x < gap.x2:
@@ -314,6 +319,29 @@ class _Scene:
             if max(lo, old_lo) <= min(hi, old_hi)
         ])
         self.previous_view = view
+
+    def observe_bank(self, t: float, x: int | None, travel: float) -> None:
+        candidate = self.bank_candidate
+        if x is None:
+            candidate.clear()
+            return
+        position = x + travel
+        if candidate:
+            previous_t, previous_x, previous_position = candidate[-1]
+            dt = t - previous_t
+            if not (0 < dt <= 0.085 and 0 < previous_x - x <= 1550 * dt + 8
+                    and abs(previous_position - position) <= _POSITION_TOLERANCE):
+                candidate.clear()
+        candidate.append((t, x, position))
+        if len(candidate) < 3 or candidate[0][1] - x < 18 or t - candidate[0][0] < 0.032:
+            return
+        current = median(value for _, _, value in candidate)
+        if self.bank_points and abs(current - median(self.bank_points)) > _POSITION_TOLERANCE:
+            self.bank_conflict = True
+        elif not self.bank_points:
+            self.bank_points.extend(value for _, _, value in candidate)
+        else:
+            self.bank_points.append(position)
 
 
 def _approach_speed(entry: list[tuple[float, float]]) -> int | None:
@@ -365,7 +393,7 @@ def _estimate(scene: _Scene, identity: str, run_id: str, end_reason: str) -> tup
 
     bank = round(median(scene.bank_points)) if len(scene.bank_points) >= 3 else None
     if bank is not None and (
-        len(scene.other_bank_points) >= 3 or bank < scene.void_to - _POSITION_TOLERANCE or bank <= lamps[-1]
+        scene.bank_conflict or bank < scene.void_to - _POSITION_TOLERANCE or bank <= lamps[-1]
     ):
         return [], "bank_geometry_conflict"
     # A tight bank can prove the scene is complete even without a view for a
@@ -502,6 +530,7 @@ def _replay(
                 scene.observe(ts, geom, match, travel, left, right, ref, clips)
                 continue
             scene.previous_view = []
+            scene.bank_candidate.clear()
             if scene.last_t is not None and t - scene.last_t <= _MAX_FRAME_GAP:
                 continue
             finish("cliff_left_view")
