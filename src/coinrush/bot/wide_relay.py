@@ -179,8 +179,9 @@ class WideRelay:
     def _catches(
         self, model: BotConfig, fit: _Fit, wait: float, lag: float,
         feet: float, vy: float, scroll: float, *, inset: float, brake: float,
+        hand: tuple[float, float, float] = _HAND,
     ) -> bool:
-        contact = _contact_time(model, fit.lamp.bbox, self._x + scroll * wait, feet, vy, scroll, _HAND, lag, inset)
+        contact = _contact_time(model, fit.lamp.bbox, self._x + scroll * wait, feet, vy, scroll, hand, lag, inset)
         return contact is not None and self._fall(feet, vy, contact)[0] < brake
 
     def _worth_waiting(self, fit: _Fit) -> bool:
@@ -191,4 +192,31 @@ class WideRelay:
             for model in self._models for scroll in (fit.scroll - 20.0, fit.scroll + 20.0)
         ):
             return False
-        return sum(self._support(fit, 0.0)) <= 2 and min(self._support(fit, fit.frame_s)) >= 3
+        return (
+            sum(self._support(fit, 0.0)) <= 2
+            and min(self._support(fit, fit.frame_s)) >= 3
+            and not self._ordinary_window_closes(fit)
+        )
+
+    def _ordinary_window_closes(self, fit: _Fit) -> bool:
+        # Keep a verified ordinary window when even a favorable projection
+        # misses its safe height on the following frame. Weak ordinary
+        # support alone cannot overrule the distant claw's evidence.
+        cfg = self._cfg
+        lag = cfg.grapple_input_lag_s
+        hand = (cfg.grapple_hand_dx_px, cfg.grapple_hand_dy_px, 1.0)
+        speeds = (fit.scroll - 15.0, fit.scroll + 15.0)
+        brake = cfg.grapple_safe_catch_y
+        if not all(
+            self._catches(
+                cfg, fit, 0.0, lag, fit.feet + 2.0, fit.vy + 25.0, speed, inset=2.0, brake=brake, hand=hand,
+            )
+            for speed in speeds
+        ):
+            return False
+        wait = 0.90 * fit.frame_s
+        feet, vy = self._fall(fit.feet - 2.0, fit.vy - 25.0, wait)
+        return not any(
+            self._catches(cfg, fit, wait, lag, feet, vy, speed, inset=0.0, brake=brake + 8.0, hand=hand)
+            for speed in speeds
+        )

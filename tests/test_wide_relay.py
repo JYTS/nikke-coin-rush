@@ -5,11 +5,12 @@ from dataclasses import replace
 
 import pytest
 
+from coinrush.bot.cliff_route import CliffPlan
 from coinrush.bot.config import BotConfig
 from coinrush.bot.policy import BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
-from coinrush.bot.wide_relay import WideRelay
-from coinrush.sim.cliff_search import CliffCase, _NOISE, _VISION, _SearchWorld
+from coinrush.bot.wide_relay import WideRelay, _Fit
+from coinrush.sim.cliff_search import CliffCase, Hook, _NOISE, _VISION, _SearchWorld
 from coinrush.sim.relay_window import compare_relay_frames
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, FramePerception, GameState, PlayerState
 
@@ -70,7 +71,7 @@ def test_wide_relay_is_created_only_for_active_rolling(strategy, active):
     assert policy._wide_relay is None
 
 
-def _episode(*, wide_relay):
+def _episode(*, wide_relay, ordinary_reason=None):
     seed = 897
     case = CliffCase("synthetic-wide-relay", 350, (0, 785), 36, 765, 249, lag_ms=22, swing_launch_px_s=865)
     noise = random.Random(f"cliff-search:observation:{seed}")
@@ -85,6 +86,15 @@ def _episode(*, wide_relay):
     policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
     if not wide_relay:
         policy._wide_relay = None
+    if ordinary_reason is not None:
+        air_plan = policy._cliff_route.air_plan
+
+        def keep_ordinary(frame, ordinary, ready_s):
+            if ordinary is not None and policy._grapple_release_t > max(policy._last_jump_start_t, policy._last_land_t):
+                return CliffPlan("baseline", "unknown", ordinary_reason), None
+            return air_plan(frame, ordinary, ready_s)
+
+        policy._cliff_route.air_plan = keep_ordinary
     waits = []
     while not world.done:
         frames.seed(noise.getrandbits(64))
@@ -117,3 +127,38 @@ def test_rolling_active_wait_saves_a_whole_synthetic_relay():
     assert now.outcome != "target_caught"
     assert after_one.outcome == "target_caught"
     assert improved.attempts[1].pressed.frame == after_one.input_frame
+
+
+def test_current_ordinary_catch_is_preserved_when_next_frame_misses():
+    ref = _VISION.ref_player_x
+    lamp = Chandelier(BBox(ref + 300, 270, ref + 446, 345), ref + 373, 345, 373)
+    fit = _Fit(lamp, 370.0, 1020.0, 760.0, 0.020)
+    relay = WideRelay(BotConfig(), ref)
+    assert relay._support(fit, 0.0) == (0, 0, 0)
+    assert relay._support(fit, fit.frame_s) == (3, 3, 3)
+    assert not relay._worth_waiting(fit)
+
+    world = _SearchWorld(CliffCase("ordinary-window", 300, (0, 800), 50, 760, 230, lag_ms=22), random.Random(0))
+    world._chandeliers = tuple(
+        replace(item, y1=270, y2=345) if item.cid == 2 else item for item in world._chandeliers
+    )
+    world.world_x = world.bank_x - 230.0 - lamp.dist_px
+    world.player_y = fit.feet
+    world.player_vy = fit.vy
+    world.on_ground = False
+    world.grapples = 1
+    world.hooks.append(Hook(world.tick(), "caught", world.tick(), 1))
+
+    now, after_one = compare_relay_frames(world, 2, (fit.frame_s,) * 14)
+
+    assert now.outcome == "target_caught"
+    assert after_one.outcome != "target_caught"
+
+
+@pytest.mark.parametrize("ordinary_reason", ["keep_ordinary_hook", "ordinary_hook_available"])
+def test_rolling_preserves_the_existing_route_veto(ordinary_reason):
+    baseline, _ = _episode(wide_relay=False, ordinary_reason=ordinary_reason)
+    guarded, waits = _episode(wide_relay=True, ordinary_reason=ordinary_reason)
+
+    assert not waits
+    assert guarded == baseline

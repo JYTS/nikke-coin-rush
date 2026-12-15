@@ -1367,8 +1367,13 @@ class BotPolicy:
                     self._wide_relay is not None and route_frame is not None and height_ok
                     and self._state == "AIRBORNE" and following_grapple and not laser_handoff and not over_laser
                     and route_target is None and landing_plan is None and not route_wait_suggested
-                    and (self._last_cliff_plan is None or self._last_cliff_plan.route != "shore"
-                         and self._last_cliff_plan.reason != "planner_error")
+                    and (
+                        self._last_cliff_plan is None
+                        or self._last_cliff_plan.route != "shore"
+                        and self._last_cliff_plan.reason not in (
+                            "planner_error", "keep_ordinary_hook", "ordinary_hook_available",
+                        )
+                    )
                     and (self._last_cliff_action_plan is None or self._last_cliff_action_plan.actions[-1].kind != "land")
                     and not (aimed_lamp is not None and in_window_emergency and lo_ch <= aimed_lamp.dist_px <= emergency_hi)
                 ):
