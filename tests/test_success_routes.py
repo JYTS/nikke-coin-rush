@@ -1,0 +1,195 @@
+import json
+from collections import Counter
+from dataclasses import asdict, replace
+
+import pytest
+
+from coinrush.bot.success_routes import (
+    RouteQuery,
+    SuccessRouteIndex,
+    _Observation,
+    _extract_timeline,
+    load_index,
+    walk_forward,
+)
+from coinrush.bot.tracker import TrackedState
+from coinrush.sim.cliff_rebuild import _Capture, _timelines
+from coinrush.vision.config import VisionConfig
+from coinrush.vision.types import BBox, Chandelier, CliffSegment, Collectible, FramePerception, GameState, PlayerState
+
+_CFG = VisionConfig()
+_RUN = "run-20261215-221740"
+
+
+def _frame(
+    i, gap, y, *, ground=False, contact=False, reason="hold_none", down=False, terminal=False,
+    clip="tail",
+):
+    lamp = Chandelier(BBox(575, 226, 721, 336), 648, 280, 203)
+    p = FramePerception(
+        GameState.GAME_OVER_PENDING if terminal else GameState.PLAYING,
+        0.5, PlayerState(y is not None, None, y, contact, False), ground, (gap,) if gap else (),
+        max(0, gap.x1 - _CFG.ref_player_x) if gap else None, (), (lamp,),
+        (Collectible("gold_coin", BBox(633, 462, 651, 480)),), 0,
+    )
+    row = {
+        "vx": "740", "vy": "750" if y is not None and y > 580 else "-320",
+        "eff_y": str(y), "has_ground": str(int(ground)), "grounded": str(int(contact)),
+        "space_down": str(int(down)), "hp_ratio": "0.5000", "next_ch_dist": "203",
+        "game_state": p.state.value, "reason": reason,
+    }
+    return _Observation(i * 0.04, p, row, frozenset({clip}))
+
+
+def _crossing():
+    frames = [
+        _frame(0, CliffSegment(625, 908), 562, ground=True, contact=True),
+        _frame(1, CliffSegment(590, 908), 562, ground=True, contact=True, reason="jump_cliff", down=True),
+        _frame(2, CliffSegment(558, 908), 501, ground=True, reason="tap_hold", down=True),
+        _frame(3, CliffSegment(523, 908), 444, ground=True, reason="tap_release"),
+        _frame(4, CliffSegment(482, 908), 424, ground=True),
+        _frame(5, CliffSegment(435, 908), 432, reason="grapple_chandelier", down=True),
+    ]
+    ys = [466, 520, 503, 475, 441, 411, 367, 339, 316, 294, 283, 299, 340, 387, 470, 533, 559]
+    for i, y in enumerate(ys, 6):
+        edge = 901 - (i - 6) * 33
+        frames.append(_frame(i, CliffSegment(372, edge), y, ground=edge <= 445,
+                             contact=edge <= 445 and i == 22,
+                             reason="grapple_hold" if i < 14 else "grapple_release" if i == 14 else "hold_none",
+                             down=i < 14))
+    for i in range(23, 28):
+        frames.append(_frame(i, None, 562, ground=True, contact=True))
+    return frames
+
+
+def _landed(run_id=_RUN):
+    routes = _extract_timeline(_crossing(), run_id, _CFG, "")
+    assert len(routes) == 1
+    return routes[0]
+
+
+def test_same_cliff_requires_visible_bank_and_sustained_landing():
+    frames = _crossing()
+    route = _landed()
+    assert route.outcome == "landed"
+    assert route.evidence.bank_crossed
+    assert route.evidence.landed_at_s == 0.88
+    assert route.evidence.confirmed_at_s >= 1.00
+    assert route.evidence.lift_at_s == (0.20,)
+    assert [p.query.phase for p in route.checkpoints] == ["approach", "first_hook"]
+    assert [a.kind for a in route.actions] == ["jump", "jump_release", "hook", "release"]
+
+    (clipped,) = _extract_timeline(frames[:22], _RUN, _CFG, "fell_in_cliff")
+    assert clipped.evidence.bank_crossed and clipped.evidence.lift_at_s
+    assert clipped.outcome == "incomplete"
+    (one_floor_frame,) = _extract_timeline(frames[:23], _RUN, _CFG, "")
+    assert one_floor_frame.outcome == "incomplete"
+
+
+def test_failure_requires_terminal_and_observed_fall_in_the_same_gap():
+    gap = CliffSegment(372, 908)
+    frames = _crossing()[:6] + [
+        _frame(6, gap, 548, down=True),
+        _frame(7, gap, 594, down=True),
+        _frame(8, gap, None, terminal=True),
+    ]
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "fell_in_cliff_after_grapple")
+    assert route.outcome == "fell"
+    for modified, cause in (
+        (frames[:-1], "fell_in_cliff"),
+        (frames[:-1] + [replace(frames[-1], clips=frozenset({"00-grapple_whiff"}))], "fell_in_cliff"),
+        (frames, "unknown"),
+        (frames[:7] + [_frame(7, gap, 550, down=True), frames[8]], "fell_in_cliff"),
+    ):
+        (partial,) = _extract_timeline(modified, _RUN, _CFG, cause)
+        assert partial.outcome == "incomplete"
+
+
+def test_later_perception_does_not_change_earlier_query_features():
+    frames = _crossing()
+    (partial,) = _extract_timeline(frames[:7], _RUN, _CFG, "")
+    complete = _landed()
+    assert partial.checkpoints == complete.checkpoints
+    first = frames[0]
+    ts = TrackedState(first.t, first.p, 740, first.y, -320, True, first.p.chandeliers)
+    assert RouteQuery.from_tracked(ts, "approach") == complete.checkpoints[0].query
+
+
+def test_candidate_votes_exclude_future_same_second_and_duplicate_encounters(tmp_path):
+    landed = _landed()
+    q = landed.checkpoints[1].query
+    old = replace(landed, run_id="run-20261215-221739")
+    same_second = replace(landed, run_id=_RUN + "-2", route_id="cliff-002")
+    failed = replace(old, route_id="cliff-001", outcome="fell")
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps({"schema_version": 1, "routes": [
+        asdict(r) for r in (landed, same_second, old, old, failed)
+    ]}), encoding="utf-8")
+    index = load_index(path)
+    assert index.query(q, before_group="20261215-221739").status == "fallback"
+    earlier = index.query(q, before_group="20261215-221740")
+    assert (earlier.success_support, earlier.failure_support, earlier.status) == (1, 1, "uncertain")
+    assert earlier.candidates[0].actions[0].at_s == 0.0
+    assert earlier.candidates[0].actions[0].kind == "hook"
+    later = index.query(q, before_group="20261215-221741", limit=1)
+    assert later.success_support == 2 and len(later.candidates) == 1
+    weak = index.query(replace(q, speed_px_s=1150), before_group="20261215-221741")
+    assert weak.status == "fallback" and not weak.candidates
+
+    report = walk_forward((old, same_second, landed), "20261215-221740")
+    assert report["train_groups"] == report["test_groups"] == 1
+    assert all(q["match"]["success_support"] == 1 for q in report["queries"])
+
+
+def test_success_candidates_require_own_hook_lift_and_matched_release():
+    route = _landed()
+    q = route.checkpoints[1].query
+    for weakened in (
+        replace(route, evidence=replace(route.evidence, lift_at_s=())),
+        replace(route, actions=route.actions[:-1]),
+        replace(route, outcome="incomplete"),
+    ):
+        result = SuccessRouteIndex((weakened,)).query(q, before_group="20261215-221741")
+        assert not result.candidates
+
+
+def test_aligned_clip_frames_count_as_one_encounter(tmp_path):
+    frames = _crossing()
+    source = [_Capture(tmp_path / str(i), i * 40000, bytes([i]), {}) for i in range(len(frames))]
+    event = [replace(frame, us=frame.us - 160000) for frame in source[4:12]]
+    counters = Counter()
+    (timeline,) = _timelines({"tail": source, "00-grapple_whiff": event}, counters)
+    routes = _extract_timeline(
+        (replace(frames[cap.us // 40000], clips=frozenset(clips)) for cap, clips in timeline),
+        _RUN, _CFG, "fell_in_cliff",
+    )
+    assert counters["duplicate_frames"] == 8
+    assert len(routes) == 1 and routes[0].outcome == "landed"
+    assert routes[0].evidence.clips == ("00-grapple_whiff", "tail")
+
+
+def test_invalid_cutoff_and_out_of_range_limit():
+    index = SuccessRouteIndex(())
+    query = _landed().checkpoints[0].query
+    with pytest.raises(ValueError):
+        index.query(query, before_group="20261232-221740")
+    with pytest.raises(ValueError):
+        index.query(query, before_group="20261215-221740", limit=4)
+
+
+def test_legacy_capture_recovers_motion_from_causal_tracking():
+    frames = []
+    for frame in _crossing():
+        row = dict(frame.row)
+        vy = float(row.pop("vy"))
+        row.pop("next_ch_dist")
+        replayed = TrackedState(frame.t, frame.p, 740, frame.y, vy, frame.floor, frame.p.chandeliers)
+        frames.append(replace(frame, row=row, replayed=replayed))
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    assert route.evidence.reconstructed and route.evidence.lift_at_s == (0.20,)
+    query = route.checkpoints[-1].query
+    assert query.vy_px_s == -320 and query.lamp_px == 203
+    match = SuccessRouteIndex((route,)).query(query, before_group="20261215-221741")
+    assert match.candidates[0].reconstructed
+    recorded_no_lamp = replace(frames[5], row={**frames[5].row, "next_ch_dist": ""})
+    assert recorded_no_lamp.lamp is None
