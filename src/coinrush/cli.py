@@ -1036,6 +1036,21 @@ def cmd_lamp_eval(
     return 0
 
 
+def cmd_cliff_rebuild(
+    cfg: AppConfig, run_dirs: list[Path], recordings_dir: Path | None, through: str | None, json_output: bool,
+) -> int:
+    from coinrush.sim.cliff_rebuild import rebuild_cliffs, select_runs, summarize
+
+    try:
+        dirs = select_runs(recordings_dir or Path(cfg.recording.dir), run_dirs, through)
+        report = rebuild_cliffs(dirs, cfg.vision, cfg.bot)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 跨崖重建失败。{exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) if json_output else summarize(report))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -1100,6 +1115,12 @@ def build_parser() -> argparse.ArgumentParser:
     lamp_p.add_argument("--last", type=int, help="仅使用所选范围内最近 N 局")
     lamp_p.add_argument("--json", action="store_true", help="输出含逐段观察和拒判原因的 JSON")
     lamp_p.add_argument("--export", type=Path, help="导出版本化吊灯库到新的 JSON 文件")
+
+    rebuild_p = sub.add_parser("cliff-rebuild", help="只读重建历史跨崖数值场景")
+    rebuild_p.add_argument("run_dirs", nargs="*", type=Path, help="可指定一个或多个跑局目录")
+    rebuild_p.add_argument("--recordings-dir", type=Path, help="录制根目录，默认使用配置")
+    rebuild_p.add_argument("--through", help="纳入截至指定本地时刻的跑局（YYYYMMDD-HHMMSS，含该时刻）")
+    rebuild_p.add_argument("--json", action="store_true", help="仅向标准输出写入 JSON")
 
     fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
     fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
@@ -1262,6 +1283,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         )
     if args.command == "lamp-eval":
         return cmd_lamp_eval(cfg, args.recordings_dir, args.through, args.last, args.json, args.export)
+    if args.command == "cliff-rebuild":
+        return cmd_cliff_rebuild(cfg, args.run_dirs, args.recordings_dir, args.through, args.json)
     if args.command == "fault-eval":
         return cmd_fault_eval(
             cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through, verbose=args.verbose,
