@@ -37,6 +37,7 @@ class _Forecast:
     open_cliff: bool = True
     provisional_first_px: float | None = None
     provisional_support: int = 0
+    evidence_source: str | None = None
 
 
 @pytest.fixture
@@ -142,18 +143,45 @@ def test_active_advances_a_verified_hook_and_shadow_keeps_rng_and_state(forecast
         assert rng.getstate() == shadow_rng.getstate()
 
 
-def test_wait_can_improve_an_existing_close_hook_by_one_frame(forecast):
-    base, active = _policy(), _policy(active=True)
+@pytest.mark.parametrize(
+    "forecast_evidence, waits",
+    [
+        pytest.param(_Forecast(), False, id="open_without_relay_evidence"),
+        pytest.param(_Forecast(first_px=115.0, spacing_px=(410.0, 430.0), support=2, observed_lamps=1),
+                     False, id="weak_template"),
+        pytest.param(_Forecast(first_px=115.0, spacing_px=(410.0, 430.0), support=3, observed_lamps=1,
+                               bank_px=345.0, open_cliff=False), False, id="measured_bank"),
+        pytest.param(_Forecast(spacing_px=(320.0, 344.0), evidence_source="observed", observed_lamps=2),
+                     False, id="ordinary_lamp_spacing"),
+        pytest.param(_Forecast(first_px=115.0, spacing_px=(410.0, 430.0), support=3, observed_lamps=1),
+                     True, id="close_first_lamp_with_templates"),
+        pytest.param(_Forecast(spacing_px=(428.0, 452.0), evidence_source="observed", observed_lamps=2),
+                     True, id="observed_wide_spacing"),
+    ],
+)
+def test_wait_for_an_existing_hook_requires_long_relay_evidence(forecast, forecast_evidence, waits):
+    forecast(lambda ts: replace(forecast_evidence, visible=ts.valid_chandeliers))
+    base, active, shadow = _policy(), _policy(active=True), _policy(active=False)
     for tick in (0, 1):
         frame = _air(tick, distance=100.0, feet=296.0)
-        assert base.step(frame) == active.step(frame)
+        assert base.step(frame) == active.step(frame) == shadow.step(frame)
     frame = _air(2, distance=100.0, feet=296.0)
-    assert base.step(frame).reason == "grapple_chandelier"
-    assert active.step(frame) == ActionDecision(False, "AIRBORNE", "hold_none")
+    if forecast_evidence.bank_px is not None:
+        gap = replace(frame.perception.cliffs[0], x2=_REF + round(forecast_evidence.bank_px))
+        frame = replace(frame, perception=replace(frame.perception, cliffs=(gap,)))
+
+    ordinary = base.step(frame)
+    assert shadow.step(frame) == ordinary == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    decision = active.step(frame)
     plan = active.last_cliff_plan
-    assert (plan.action, plan.applied, plan.window_start_s, plan.window_end_s) == ("wait", True, 0.05, 0.05)
-    # The next frame can open earlier than forecast. Recompute instead of
-    # holding the decision until the old predicted timestamp.
+    assert plan == replace(shadow.last_cliff_plan, applied=waits)
+    if not waits:
+        assert decision == ordinary and plan.reason == "keep_ordinary_hook"
+        return
+
+    assert decision == ActionDecision(False, "AIRBORNE", "hold_none")
+    assert (plan.action, plan.window_start_s, plan.window_end_s) == ("wait", 0.05, 0.05)
+    # Recompute next frame instead of holding until the old predicted time.
     assert active.step(_air(3, distance=100.0, feet=296.0)).reason == "grapple_chandelier"
 
 
