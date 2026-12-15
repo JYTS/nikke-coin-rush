@@ -28,6 +28,13 @@ _MAX_ALIAS_LEAD_S = 0.08
 _MAX_LAMP_FILTER_AGE_S = 0.04
 _FIRST_LOCK_GRACE_S = 0.12
 _PLAYABLE_LAMP_COUNT = 7
+_MIN_UPPER_GOLD = 3
+_MIN_FORMATION_GOLD = 6
+_UPPER_COIN_Y = 319.0
+_FORMATION_BOTTOM_Y = 486.0
+
+RushStrategy = Literal["coins", "cadence"]
+RushCoinBand = Literal["upper", "letters"]
 
 
 @dataclass(frozen=True)
@@ -48,8 +55,11 @@ class RushPlan:
 
 
 class RushPlanner:
-    def __init__(self, ref_player_x: int) -> None:
+    def __init__(self, ref_player_x: int, *, strategy: RushStrategy = "coins") -> None:
+        if strategy not in ("coins", "cadence"):
+            raise ValueError(f"unknown RUSH planning strategy: {strategy}")
         self._ref_x = ref_player_x
+        self._strategy = strategy
         self._tracker = RushPhaseTracker(ref_player_x)
         self.reset()
 
@@ -121,7 +131,9 @@ class RushPlanner:
             return target_px + period_px
         return target_px
 
-    def allows_lamp(self, phase: RushPhase, lamp: Chandelier) -> bool:
+    def allows_lamp(self, phase: RushPhase, lamp: Chandelier, coin_band: RushCoinBand | None) -> bool:
+        if self._strategy == "coins" and coin_band is None:
+            return True
         if lamp == phase.visible_lamp or phase.age_s > _MAX_LAMP_FILTER_AGE_S:
             return True
         # The strict lamp recognizer may reject a clipped or occluded box. Only
@@ -130,9 +142,29 @@ class RushPlanner:
         uncertainty_px = 16.0 + phase.speed_px_s * phase.age_s
         return lamp.bbox.x1 - uncertainty_px <= target_x <= lamp.bbox.x2 + uncertainty_px
 
+    def coin_band(self, ts: TrackedState, phase: RushPhase | None) -> RushCoinBand | None:
+        if self._strategy != "coins" or phase is None:
+            return None
+        upper = letters = 0
+        for coin in ts.perception.collectibles:
+            if coin.kind != "gold_coin" or coin.bbox.cx <= self._ref_x:
+                continue
+            if coin.bbox.cy < _UPPER_COIN_Y:
+                upper += 1
+            elif coin.bbox.cy <= _FORMATION_BOTTOM_Y:
+                letters += 1
+        if upper >= _MIN_UPPER_GOLD:
+            return "upper"
+        if letters >= _MIN_FORMATION_GOLD:
+            return "letters"
+        return None
+
     def ground_plan(
-        self, ts: TrackedState, phase: RushPhase | None, *, first_jump: bool,
+        self, ts: TrackedState, phase: RushPhase | None, *,
+        first_jump: bool, coin_band: RushCoinBand | None = None,
     ) -> RushPlan | None:
+        if self._strategy == "coins" and (phase is None or coin_band != "upper"):
+            return None
         if phase is not None:
             if first_jump and self._calibrate_until is not None and ts.t < self._calibrate_until:
                 target_px = self._entry_target(ts, phase.target_px, phase.speed_px_s, phase.period_px)
@@ -140,8 +172,9 @@ class RushPlanner:
                     phase = replace(phase, target_px=target_px)
             lead_s = phase.target_px / phase.speed_px_s
             if _LAUNCH_LATE_S <= lead_s <= _LAUNCH_EARLY_S:
-                return RushPlan.from_phase(phase, "jump", "phase_launch_window")
-            if _LAUNCH_EARLY_S < lead_s <= _MAX_WAIT_LEAD_S:
+                reason = "phase_upper_coins" if self._strategy == "coins" else "phase_launch_window"
+                return RushPlan.from_phase(phase, "jump", reason)
+            if self._strategy == "cadence" and _LAUNCH_EARLY_S < lead_s <= _MAX_WAIT_LEAD_S:
                 return RushPlan.from_phase(phase, "wait", "phase_approaching")
             return RushPlan.from_phase(phase, "baseline", "phase_outside_window")
 

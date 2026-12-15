@@ -22,7 +22,7 @@ def _policy(active: bool | None = None, *, experimental: bool = False) -> BotPol
         experimental_rush_routing=experimental,
     )
     if active is not None:
-        policy.enable_rush_planning(active=active)
+        policy.enable_rush_planning(active=active, strategy="cadence")
     return policy
 
 
@@ -209,7 +209,7 @@ def test_phase_preserves_a_clipped_lamp_at_the_expected_center(monkeypatch, heig
 @pytest.mark.parametrize("entry_x", [1100, 1258])
 @pytest.mark.parametrize("gap", [False, True])
 def test_continuous_wave_count_stops_new_eighth_lamp_plans_before_timer_flag(entry_x: float, gap: bool) -> None:
-    planner = RushPlanner(_PLAYER_X)
+    planner = RushPlanner(_PLAYER_X, strategy="cadence")
     wave_jumps: set[int] = set()
     for frame in range(6 * 60):
         t = frame / 60
@@ -242,6 +242,61 @@ def test_unstable_phase_and_stage_boundaries_fall_back(interrupt: str) -> None:
     )
     assert active.step(ts) == baseline.step(ts)
     assert active.last_rush_plan is None
+
+
+def test_coin_strategy_keeps_baseline_ground_taps_in_an_ordinary_word() -> None:
+    baseline = _policy()
+    active = _policy()
+    active.enable_rush_planning(active=True)
+    assert active.step(_tracked(0.0, _word(1201))) == baseline.step(_tracked(0.0, _word(1201)))
+    assert active.last_rush_plan is None
+    for t in (0.025, 0.05, 0.075, 0.10):
+        ts = _airborne(_tracked(t, _word(1201 - _SPEED * t)))
+        assert active.step(ts) == baseline.step(ts)
+
+
+@pytest.mark.parametrize("upper_count", [0, 2, 3])
+def test_coin_strategy_adds_a_phase_jump_only_with_a_dense_upper_band(upper_count: int) -> None:
+    active = _policy()
+    active.enable_rush_planning(active=True)
+    upper = tuple(_coin(x, 270) for x in (795, 836, 874)[:upper_count])
+    for t in (0.0, 0.025):
+        assert not active.step(_tracked(t, _word(1000 - _SPEED * t, letters="S") + upper)).desired_space_down
+    decision = active.step(_tracked(0.05, _word(1000 - _SPEED * 0.05, letters="S") + upper))
+    assert decision.desired_space_down is (upper_count >= 3)
+    plan = active.last_rush_plan
+    if upper_count >= 3:
+        assert plan is not None and plan.reason == "phase_upper_coins" and plan.applied
+    else:
+        assert plan is None
+
+
+@pytest.mark.parametrize("scene", ["letters", "sparse_upper", "dense_upper", "lost_coins"])
+def test_coin_strategy_only_stays_low_when_visible_coins_support_it(monkeypatch, scene: str) -> None:
+    monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
+    active, shadow, baseline = _policy(), _policy(), _policy()
+    active.enable_rush_planning(active=True)
+    shadow.enable_rush_planning()
+    for t in (0.0, 0.025, 0.05):
+        ts = _airborne(_tracked(t, _word(715 - _SPEED * t)))
+        assert all(not policy.step(ts).desired_space_down for policy in (active, shadow, baseline))
+    x = 715 - _SPEED * 0.075
+    if scene == "lost_coins":
+        ts = _airborne(_tracked(0.075, lamps=(_lamp(x + 58, width=42),)))
+    else:
+        count = {"letters": 0, "sparse_upper": 2, "dense_upper": 3}[scene]
+        upper = tuple(_coin(cx, 268) for cx in (550, 596, 643)[:count])
+        ts = _airborne(_tracked(0.075, _word(x) + upper, (_lamp(x),)))
+    decision = active.step(ts)
+    assert shadow.step(ts) == baseline.step(ts)
+    assert decision.desired_space_down is (scene in ("dense_upper", "lost_coins"))
+    if scene in ("letters", "sparse_upper"):
+        assert active.last_rush_plan is not None
+        assert active.last_rush_plan.reason == "phase_stay_with_coins"
+        assert active.last_rush_plan.applied
+        assert shadow.last_rush_plan is not None and not shadow.last_rush_plan.applied
+    else:
+        assert active.last_rush_plan is None
 
 
 def test_active_planner_preserves_entry_release_and_tap_release(monkeypatch) -> None:

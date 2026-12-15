@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from coinrush.bot.config import BotConfig
 from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
-from coinrush.bot.rush_planner import RushPlan, RushPlanner
+from coinrush.bot.rush_planner import RushPlan, RushPlanner, RushStrategy
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.scoring import total_score
 from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState, Obstacle
@@ -89,9 +89,9 @@ class BotPolicy:
     def last_lamp_plan(self) -> LampPlan | None:
         return self._last_lamp_plan
 
-    def enable_rush_planning(self, *, active: bool = False) -> None:
+    def enable_rush_planning(self, *, active: bool = False, strategy: RushStrategy = "coins") -> None:
         """Observe fixed-wave RUSH decisions and optionally use them."""
-        self._rush_planner = RushPlanner(self._ref_x)
+        self._rush_planner = RushPlanner(self._ref_x, strategy=strategy)
         self._rush_planning_active = active
         self._last_rush_plan = None
 
@@ -451,12 +451,14 @@ class BotPolicy:
         dt = ts.t - prev_t if prev_t is not None else 0.0
         rush_planner = self._rush_planner if p.is_rush else None
         rush_phase = None
+        rush_coin_band = None
         rush_aim_ok = True
         verified_rush_fall = False
         if p.is_rush:
             if rush_planner is not None:
                 try:
                     rush_phase = rush_planner.observe(ts)
+                    rush_coin_band = rush_planner.coin_band(ts, rush_phase)
                 except Exception:
                     # Optional perception must not interrupt tap or grapple release.
                     rush_planner.reset()
@@ -894,12 +896,15 @@ class BotPolicy:
                         if has_target_ch:
                             if baseline_lamp is None:
                                 baseline_lamp = ch
-                            if rush_phase is None or rush_planner.allows_lamp(rush_phase, ch):
+                            if rush_coin_band == "letters":
+                                break
+                            if rush_phase is None or rush_planner.allows_lamp(rush_phase, ch, rush_coin_band):
                                 aimed_lamp = ch
                                 break
                     if rush_phase is not None and baseline_lamp is not None and aimed_lamp is None:
+                        reason = "phase_stay_with_coins" if rush_coin_band == "letters" else "phase_lamp_conflict"
                         self._last_rush_plan = RushPlan.from_phase(
-                            rush_phase, "wait", "phase_lamp_conflict", applied=self._rush_planning_active,
+                            rush_phase, "wait", reason, applied=self._rush_planning_active,
                         )
                     if not self._rush_planning_active:
                         aimed_lamp = baseline_lamp
@@ -991,6 +996,7 @@ class BotPolicy:
                 if rush_planner is not None and p.has_ground_under_player and rush_post_land_ok:
                     plan = rush_planner.ground_plan(
                         ts, rush_phase, first_jump=self._last_jump_start_t == -math.inf,
+                        coin_band=rush_coin_band,
                     )
                     if plan is not None:
                         planned_reason = reason
