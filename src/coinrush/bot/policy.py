@@ -469,14 +469,18 @@ class BotPolicy:
                 try:
                     rush_phase = rush_planner.observe(ts)
                     rush_coin_band = rush_planner.coin_band(ts, rush_phase)
-                    rush_touchdown_s = rush_planner.touchdown_deadline(ts, rush_phase, rush_coin_band, cfg)
                 except Exception:
                     # Optional perception must not interrupt tap or grapple release.
                     rush_planner.reset()
                     rush_planner = None
                     rush_phase = None
                     rush_coin_band = None
-                    rush_touchdown_s = None
+                else:
+                    try:
+                        rush_touchdown_s = rush_planner.touchdown_deadline(ts, rush_phase, rush_coin_band, cfg)
+                    except Exception:
+                        # Keep the accepted phase and coin route if only the descent estimate fails.
+                        rush_touchdown_s = None
             feet_y = ts.eff_feet_y
             prev_rush_air = self._prev_rush_air
             self._prev_rush_air = None
@@ -1025,7 +1029,18 @@ class BotPolicy:
                     )
                 ):
                     reason = "jump_rush_coins"
-                if rush_planner is not None and p.has_ground_under_player and rush_post_land_ok:
+                if (
+                    reason == "jump_rush_chandelier" and not rush_post_land_ok
+                    and self._last_jump_start_t != -math.inf
+                    and rush_planner is not None and rush_phase is not None
+                    and rush_planner.needs_ground_confirmation(ts)
+                ):
+                    self._last_rush_plan = RushPlan.from_phase(
+                        rush_phase, "wait", "phase_confirm_touchdown", applied=self._rush_planning_active,
+                    )
+                    if self._rush_planning_active:
+                        reason = None
+                elif rush_planner is not None and p.has_ground_under_player and rush_post_land_ok:
                     plan = rush_planner.ground_plan(
                         ts, rush_phase, first_jump=self._last_jump_start_t == -math.inf,
                         coin_band=rush_coin_band,

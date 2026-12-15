@@ -249,6 +249,16 @@ class RushPlanner:
         catch_bottom_y = lamp.bbox.y1 + 0.65 * lamp.bbox.h + margin
         return tip_y > catch_bottom_y
 
+    def needs_ground_confirmation(self, ts: TrackedState) -> bool:
+        """Distinguish a RUSH ground latch from feet at the floor."""
+        p = ts.perception
+        return (
+            self._strategy == "coins" and p.is_rush and not p.rush_ending
+            and p.has_ground_under_player and not p.obstacles and not p.cliffs and p.next_cliff_dist_px is None
+            and ts.grounded and p.player.detected and not ts.floor_contact
+            and ts.eff_feet_y is not None and ts.eff_feet_y < ts.floor_y - 2.0
+        )
+
     def ground_plan(
         self, ts: TrackedState, phase: RushPhase | None, *,
         first_jump: bool, coin_band: RushCoinBand | None = None,

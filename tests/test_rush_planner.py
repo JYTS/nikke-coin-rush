@@ -425,14 +425,16 @@ def test_touchdown_guard_defers_to_existing_safety_and_aim(monkeypatch, scene: s
 
 
 @pytest.mark.parametrize("estimator", ["touchdown_deadline", "lamp_after_touchdown"])
-def test_touchdown_estimation_failure_preserves_baseline_aim(monkeypatch, estimator: str) -> None:
-    active, baseline = _policy(), _policy()
+def test_touchdown_estimation_failure_preserves_existing_coin_aim(monkeypatch, estimator: str) -> None:
+    active, control = _policy(), _policy()
     active.enable_rush_planning(active=True)
+    control.enable_rush_planning(active=True)
+    monkeypatch.setattr(control._rush_planner, "touchdown_deadline", lambda *args: None)
     near_touchdown = estimator == "lamp_after_touchdown"
     for t, feet, vy in ((0.0, 420, 700.0), (0.025, 439, 780.0), (0.05, 461, 870.0)):
         frame = _tracked(t, _word(733 - _SPEED * t))
         ts = _descending(frame, feet, vy) if near_touchdown else _airborne(frame)
-        assert active.step(ts) == baseline.step(ts)
+        assert active.step(ts) == control.step(ts)
 
     calls = []
 
@@ -440,16 +442,81 @@ def test_touchdown_estimation_failure_preserves_baseline_aim(monkeypatch, estima
         calls.append(True)
         raise RuntimeError("simulated touchdown estimation failure")
 
-    monkeypatch.setattr(RushPlanner, estimator, broken_estimate)
+    monkeypatch.setattr(active._rush_planner, estimator, broken_estimate)
     if not near_touchdown:
         monkeypatch.setattr("coinrush.bot.policy._ray_intercepts_chandelier", lambda *args, **kwargs: True)
     x = 733 - _SPEED * 0.075
     frame = _tracked(0.075, _word(x), (_lamp(x),))
     shot = _descending(frame, 485, 950.0) if near_touchdown else _airborne(frame)
-    action = baseline.step(shot)
-    assert action.reason == "grapple_chandelier" and action.desired_space_down
+    action = control.step(shot)
+    assert action.desired_space_down is near_touchdown
     assert active.step(shot) == action
-    assert calls == [True] and active.last_rush_plan is None
+    assert calls == [True] and active.last_rush_plan == control.last_rush_plan
+    if not near_touchdown:
+        assert active.last_rush_plan is not None and active.last_rush_plan.reason == "phase_stay_with_coins"
+
+
+def _landing_jump_frame(
+    t: float, feet_y: int, *, lamp: bool = True, grounded: bool = True, coins: bool = True,
+) -> TrackedState:
+    x = 825 - _SPEED * (t - 0.425)
+    frame = _tracked(t, _word(x) if coins else (), (_lamp(x),) if lamp else ())
+    return replace(_descending(frame, feet_y, 0.0 if grounded else 780.0), grounded=grounded)
+
+
+@pytest.mark.parametrize("resume", ["feet", "floor_contact", "timeout"])
+def test_coin_policy_waits_for_confirmed_touchdown_before_rejumping(resume: str) -> None:
+    rngs = [random.Random(12) for _ in range(3)]
+    active, shadow, baseline = [BotPolicy(rng=rng) for rng in rngs]
+    active.enable_rush_planning(active=True)
+    shadow.enable_rush_planning()
+    policies = (active, shadow, baseline)
+    for policy in policies:
+        assert policy.step(_tracked(0.0, lamps=(_lamp(745),))).reason == "jump_rush_chandelier"
+        assert policy.step(_tracked(0.15)).reason == "tap_release"
+        for t, feet in ((0.35, 450), (0.375, 477), (0.40, 506)):
+            assert not policy.step(_landing_jump_frame(t, feet, grounded=False, lamp=False)).desired_space_down
+
+    early = _landing_jump_frame(0.425, 543)
+    baseline_jump = baseline.step(early)
+    assert baseline_jump.reason == "jump_rush_chandelier"
+    assert shadow.step(early) == baseline_jump
+    assert rngs[1].getstate() == rngs[2].getstate()
+    assert not active.step(early).desired_space_down
+    plan = active.last_rush_plan
+    assert plan is not None and plan.action == "wait" and plan.reason == "phase_confirm_touchdown" and plan.applied
+    assert shadow.last_rush_plan == replace(plan, applied=False)
+
+    if resume == "timeout":
+        for t in (0.45, 0.475, 0.50):
+            assert not active.step(_landing_jump_frame(t, 543)).desired_space_down
+        ready = _landing_jump_frame(0.526, 543)
+    else:
+        ready = replace(_landing_jump_frame(0.45, 561 if resume == "feet" else 543),
+                        floor_contact=resume == "floor_contact")
+    assert active.step(ready).reason == "jump_rush_chandelier"
+    assert active.last_rush_plan is None
+
+
+@pytest.mark.parametrize("scene", ["first_jump", "cadence", "no_phase", "cliff", "obstacle"])
+def test_touchdown_confirmation_preserves_unrelated_rush_jumps(scene: str) -> None:
+    policy = _policy()
+    policy.enable_rush_planning(active=True, strategy="cadence" if scene == "cadence" else "coins")
+    if scene != "first_jump":
+        assert policy.step(_tracked(0.0, lamps=(_lamp(745),))).reason == "jump_rush_chandelier"
+        assert policy.step(_tracked(0.15)).reason == "tap_release"
+    for t, feet in ((0.35, 450), (0.375, 477), (0.40, 506)):
+        frame = _landing_jump_frame(t, feet, grounded=False, lamp=False, coins=scene != "no_phase")
+        assert not policy.step(frame).desired_space_down
+
+    early = _landing_jump_frame(0.425, 543, coins=scene != "no_phase")
+    p = early.perception
+    if scene == "cliff":
+        early = replace(early, perception=replace(p, next_cliff_dist_px=150.0))
+    if scene == "obstacle":
+        early = replace(early, perception=replace(p, obstacles=(Obstacle("table", BBox(650, 500, 730, 562), 205),)))
+    assert policy.step(early).reason == "jump_rush_chandelier"
+    assert policy.last_rush_plan is None
 
 
 def test_coin_strategy_uses_baseline_shot_when_band_observation_fails(monkeypatch) -> None:
