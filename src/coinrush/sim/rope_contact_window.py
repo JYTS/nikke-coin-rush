@@ -12,6 +12,9 @@ ANCHOR_Y_PX = 269.0
 MAX_PROJECTION_S = 1 / 60
 _MAX_CAPTURE_GAP_S = 0.060 + 1e-9
 _CLAW_ALIGNMENT_PX = 8.0
+_MAX_LAMP_SCROLL_PX_S = 1500.0
+_LAMP_EDGE_JITTER_PX = 8.0
+_MAX_LAMP_WIDTH_CHANGE_PX = 12.0
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,9 @@ class ExtensionSample:
     rope: RopeSegment
     lamp: BBox
     claw: tuple[float, float] | None = None
+    frame_idx: int | None = None
+    shot_id: str | int | None = None
+    lamp_id: str | int | None = None
 
 
 @dataclass(frozen=True)
@@ -50,7 +56,9 @@ def _tip_edges(sample: ExtensionSample) -> tuple[float, ...] | None:
 
 def _rope_edges(sample: ExtensionSample, anchor_y_px: float) -> tuple[float, ...]:
     x0, y0 = sample.rope.left
-    end_x = sample.claw[0] if sample.claw is not None else sample.rope.right[0]
+    end_x = sample.rope.right[0]
+    if sample.claw is not None:
+        end_x = max(end_x, sample.claw[0])
     cross_x = x0 + (y0 - anchor_y_px) / sample.rope.rise_per_pixel
     return cross_x - sample.lamp.x1, sample.lamp.x2 - cross_x, cross_x - x0, end_x - cross_x
 
@@ -85,6 +93,23 @@ def observed_contact(
     return ContactMargins(min(tip) if tip is not None else None, min(_rope_edges(sample, anchor_y_px)))
 
 
+def _continuous_track(previous: ExtensionSample, current: ExtensionSample, gap_s: float) -> bool:
+    if not (
+        previous.frame_idx is not None and current.frame_idx == previous.frame_idx + 1
+        and previous.shot_id is not None and current.shot_id == previous.shot_id
+        and previous.lamp_id is not None and current.lamp_id == previous.lamp_id
+    ):
+        return False
+    left_shift = current.lamp.x1 - previous.lamp.x1
+    right_shift = current.lamp.x2 - previous.lamp.x2
+    max_leftward = _MAX_LAMP_SCROLL_PX_S * gap_s + _LAMP_EDGE_JITTER_PX
+    return (
+        -max_leftward <= left_shift <= _LAMP_EDGE_JITTER_PX
+        and -max_leftward <= right_shift <= _LAMP_EDGE_JITTER_PX
+        and abs(left_shift - right_shift) <= _MAX_LAMP_WIDTH_CHANGE_PX
+    )
+
+
 def _window(
     previous: tuple[float, ...],
     current: tuple[float, ...],
@@ -115,8 +140,9 @@ def project_contact(
 ) -> ContactWindows | None:
     """Linearly continue both geometries for at most one hypothesized game tick.
 
-    The caller must pair consecutive captures of the same shot and lamp. Each
-    interval is the intersection of time bounds for the constituent edges.
+    Supply frame indices and stable shot and lamp track IDs. Missing or
+    inconsistent identities and implausible lamp motion abstain. Each interval
+    is the intersection of time bounds for the constituent edges.
     Positive clearance insets the geometry and negative clearance expands it.
     A missing projection signals insufficient evidence. An empty interval
     rules out overlap only for this conditional projection within its horizon.
@@ -127,6 +153,7 @@ def project_contact(
         and 0.0 < horizon_s <= MAX_PROJECTION_S
         and 0.0 < gap_s <= _MAX_CAPTURE_GAP_S
         and _valid_sample(previous) and _valid_sample(current)
+        and _continuous_track(previous, current, gap_s)
         and previous.claw is not None and current.claw is not None
         and current.claw[0] >= previous.claw[0] + 10
         and current.claw[1] < previous.claw[1]
