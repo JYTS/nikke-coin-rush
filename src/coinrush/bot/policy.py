@@ -54,6 +54,7 @@ class ActionDecision:
 @dataclass(frozen=True)
 class _FlatPickupWait:
     takeoff_t: float
+    expires_t: float
     sample_t: float
     baseline_coin_values: tuple[tuple[int, int], ...]
 
@@ -439,13 +440,15 @@ class BotPolicy:
         # A later launch needs observable ground through its landing window.
         visible_s = (ts.obstacle_right_limit_x - self._ref_x) / vx
         max_wait_s = min(_PICKUP_LOOKAHEAD_S, visible_s - ready_s)
-        if max_wait_s <= 0.0 or (pending is None and max_wait_s < dt):
+        if pending is not None:
+            max_wait_s = min(max_wait_s, pending.expires_t - ts.t)
+        if max_wait_s < 0.0 or (pending is None and max_wait_s < dt):
             return None
         targets = [
             item for item in p.collectibles
             if item.kind in ("blueprint", "chocolate")
             and item.bbox.cy < cfg.pickup_max_cy and item.bbox.y2 < ts.floor_y - 55.0
-            and cfg.pickup_min_px < item.bbox.cx - self._ref_x <= pickup_max + vx * max_wait_s
+            and cfg.pickup_min_px <= item.bbox.cx - self._ref_x <= pickup_max + vx * max_wait_s
         ]
         if not targets:
             return None
@@ -486,7 +489,12 @@ class BotPolicy:
             wait_s = pending.takeoff_t - ts.t
             if wait_s > max_wait_s + 1e-6:
                 return None
-            candidate_waits = (wait_s,)
+            if wait_s > 1e-6:
+                candidate_waits = (wait_s,)
+            else:
+                # The observed launch frame can differ from the original
+                # projection. Compare it with the remaining safe alternatives.
+                candidate_waits = tuple(n * dt for n in range(int(max_wait_s / dt) + 1))
             required_values = pending.baseline_coin_values
 
         for wait_s in candidate_waits:
@@ -507,8 +515,8 @@ class BotPolicy:
                 for (now_net, now_loss), (later_net, later_loss) in zip(required_values, later_values)
             ):
                 if pending is not None:
-                    return replace(pending, sample_t=ts.t)
-                return _FlatPickupWait(ts.t + wait_s, ts.t, required_values)
+                    return replace(pending, takeoff_t=ts.t + wait_s, sample_t=ts.t)
+                return _FlatPickupWait(ts.t + wait_s, ts.t + max_wait_s, ts.t, required_values)
         return None
 
     def _pickup_jump(
@@ -540,14 +548,17 @@ class BotPolicy:
         ready_s = max(flight_s, cfg.jump_cooldown_s) + 2.0 * dt
         pickup_max = cfg.pickup_max_px + max(0.0, ts.vx_px_s - cfg.default_vx_px_s) * 0.16
         if (
-            pending is not None and ts.t < pending.takeoff_t - 1e-6
+            pending is not None and ts.t <= pending.expires_t
             and 0.0 < ts.t - pending.sample_t <= 0.05 + 1e-6
         ):
-            self._flat_pickup_wait = self._plan_flat_pickup(
+            verified = self._plan_flat_pickup(
                 ts, dt, apex_s, flight_s, ready_s, obs_trigger, cliff_trigger, pickup_max, pending,
             )
-            if self._flat_pickup_wait is not None:
+            if verified is not None and verified.takeoff_t > ts.t + 1e-6:
+                self._flat_pickup_wait = verified
                 return None, None
+            # A due plan does not press Space. The ordinary pickup checks
+            # below independently decide whether the visible item is worth a hop.
 
         if cfg.jump_for_pickups and self._pickup_clear(
             ts, ready_s, obs_trigger, cliff_trigger, cfg.pickup_clear_ahead_px

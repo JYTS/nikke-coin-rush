@@ -285,16 +285,28 @@ def test_coin_hop_does_not_wait_through_an_obstacle_detection_gap() -> None:
     assert policy.step(_ts(1.0, flat, vx=520.0)).reason == "jump_safe_coins"
 
 
-@pytest.mark.parametrize("hazard", (False, True))
-def test_flat_pickup_waits_for_the_evaluated_frame_unless_an_obstacle_takes_priority(hazard: bool) -> None:
-    policy = BotPolicy(BotConfig(target_fps=50, default_vx_px_s=500, enable_human_jitter=False))
+@pytest.mark.parametrize(("hazard", "coin_drop", "pickup_min", "takeoff_frame", "gold_count"), (
+    (False, 0, 65, 2, 2),
+    (True, 0, 65, 1, 0),
+    (False, 8, 50, 4, 2),
+    (False, 8, 65, 2, 1),
+))
+def test_flat_pickup_revalidates_the_takeoff_frame(
+    hazard: bool, coin_drop: int, pickup_min: int, takeoff_frame: int, gold_count: int,
+) -> None:
+    policy = BotPolicy(BotConfig(
+        target_fps=50, default_vx_px_s=500, pickup_min_px=pickup_min, enable_human_jitter=False,
+    ))
     items = (
         Collectible("blueprint", BBox(530, 462, 547, 489)),
         Collectible("gold_coin", BBox(602, 400, 625, 413)),
         Collectible("gold_coin", BBox(545, 412, 559, 426)),
     )
     world_items = tuple(
-        SimCollectible(i, item.kind, item.bbox.x1 - 445, item.bbox.x2 - 445, item.bbox.y1, item.bbox.y2)
+        SimCollectible(
+            i, item.kind, item.bbox.x1 - 445, item.bbox.x2 - 445,
+            item.bbox.y1 + (coin_drop if i == 1 else 0), item.bbox.y2 + (coin_drop if i == 1 else 0),
+        )
         for i, item in enumerate(items)
     )
     world = ScoringWorld(
@@ -305,10 +317,13 @@ def test_flat_pickup_waits_for_the_evaluated_frame_unless_an_obstacle_takes_prio
     )
     laser = Obstacle("laser", BBox(555, 538, 650, 550), 110.0)
     decisions = []
-    for frame in range(3):
+    for frame in range(max(3, takeoff_frame + 1)):
         moved = tuple(
-            replace(item, bbox=replace(item.bbox, x1=item.bbox.x1 - 10 * frame, x2=item.bbox.x2 - 10 * frame))
-            for item in items
+            Collectible(item.kind, BBox(
+                item.bbox.x1 - 10 * frame, item.bbox.y1 + (coin_drop if i == 1 and frame >= 2 else 0),
+                item.bbox.x2 - 10 * frame, item.bbox.y2 + (coin_drop if i == 1 and frame >= 2 else 0),
+            ))
+            for i, item in enumerate(items)
         )
         p = _perc(
             feet_y=550, collectibles=moved,
@@ -322,10 +337,10 @@ def test_flat_pickup_waits_for_the_evaluated_frame_unless_an_obstacle_takes_prio
         assert [d.reason for d in decisions] == ["hold_none", "jump_obstacle", "tap_hold"]
         assert policy._flat_pickup_wait is None
     else:
-        # At frame 1 the blueprint is already reachable, but a tap would
-        # miss one of the two coins that frame 2 can collect.
-        assert [d.reason for d in decisions] == ["hold_none", "hold_none", "jump_pickup"]
+        # When the coin box changes at frame 2, wait only if a later tap can
+        # keep both coins inside the configured blueprint pickup window.
+        assert [d.reason for d in decisions] == ["hold_none"] * takeoff_frame + ["jump_pickup"]
         assert decisions[-1].pickup_target == moved[0]
         while not world.done:
             world.step(0.02, False)
-        assert (world.blueprint_count, world.gold_coins, world.jumps, world.damage_hits) == (1, 2, 1, 0)
+        assert (world.blueprint_count, world.gold_coins, world.jumps, world.damage_hits) == (1, gold_count, 1, 0)
