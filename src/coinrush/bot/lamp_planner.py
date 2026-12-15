@@ -77,31 +77,51 @@ def _ray_intercepts_chandelier(
     claw_slope: float = 1.0,
 ) -> bool:
     """Project the claw against the moving chandelier and the safe catch height."""
+    return _ray_chandelier_contact(
+        y0, vy0, vx, ref_x, ch, cfg, max_catch_y,
+        catch_top_ratio=catch_top_ratio, claw_slope=claw_slope,
+    ) is not None
+
+
+def _ray_chandelier_contact(
+    y0: float,
+    vy0: float,
+    vx: float,
+    ref_x: float,
+    ch: Chandelier,
+    cfg: BotConfig,
+    max_catch_y: float,
+    *,
+    catch_top_ratio: float = 0.22,
+    claw_slope: float = 1.0,
+    inset_px: float = 0.0,
+) -> float | None:
+    """Return the first sampled contact with the requested clearance."""
     x_hand = float(ref_x) + cfg.grapple_hand_dx_px
     ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
     ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
-    y_catch_lo = float(ch.bbox.y1) + catch_top_ratio * ch_h
-    y_catch_hi = float(ch.bbox.y1) + 0.64 * ch_h
-    x_pad_l = 0.10 * ch_w
-    x_pad_r = 0.12 * ch_w
+    y_catch_lo = float(ch.bbox.y1) + catch_top_ratio * ch_h + inset_px
+    y_catch_hi = float(ch.bbox.y1) + 0.64 * ch_h - inset_px
+    x_pad_l = 0.10 * ch_w + inset_px
+    x_pad_r = 0.12 * ch_w + inset_px
     step_s = 0.005
     t = cfg.grapple_input_lag_s + step_s
     while t <= 0.170001:
         y_feet, _ = predict_ballistic_y(y0, vy0, t, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
         if y_feet > max_catch_y:
-            return False
+            return None
         x_claw = x_hand + cfg.grapple_claw_vx_px_s * (t - cfg.grapple_input_lag_s)
         cx1 = float(ch.bbox.x1) - vx * t
         cx2 = float(ch.bbox.x2) - vx * t
         if x_claw > cx2 - x_pad_r and vx + cfg.grapple_claw_vx_px_s > 0.0:
             # The claw and lamp only move farther apart after passing this edge.
-            return False
+            return None
         if cx1 + x_pad_l <= x_claw <= cx2 - x_pad_r:
             y_claw = (y_feet - cfg.grapple_hand_dy_px) - claw_slope * (x_claw - x_hand)
             if y_catch_lo <= y_claw <= y_catch_hi:
-                return True
+                return t
         t += step_s
-    return False
+    return None
 
 
 def _release_pose(center_y: float, t: float, height_based: bool) -> tuple[float, float]:
