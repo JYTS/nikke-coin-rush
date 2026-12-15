@@ -91,15 +91,9 @@ class BotPolicy:
             raise ValueError(f"Unknown lamp planning strategy: {strategy!r}")
         forecaster = None
         if strategy == "route":
-            try:
-                from coinrush.bot.cliff_forecast import CliffForecaster
-            except ModuleNotFoundError as exc:
-                if exc.name != "coinrush.bot.cliff_forecast":
-                    raise
-                # The forecast is shipped by the companion change. The
-                # standalone action checkpoint is compatible with #59.
-            else:
-                forecaster = CliffForecaster(self._ref_x)
+            from coinrush.bot.cliff_forecast import CliffForecaster
+
+            forecaster = CliffForecaster(self._ref_x, playfield_x1=vision.playfield_x1)
 
         self._lamp_horizon = LampHorizonTracker(vision, library)
         self._lamp_planner = LampPlanner(self._cfg, self._ref_x) if forecaster is None else None
@@ -144,8 +138,8 @@ class BotPolicy:
         if self._lamp_planner is not None:
             self._lamp_planner.reset()
         self._last_lamp_plan = None
-        self._reset_cliff_route()
         self._last_cliff_plan = None
+        self._reset_cliff_route()
         if self._rush_planner is not None:
             self._rush_planner.reset()
         self._last_rush_plan = None
@@ -169,14 +163,19 @@ class BotPolicy:
         self._latched_hold_jitter_s = 0.0
         self._latched_dist_jitter_px = self._sample_dist_jitter()
 
-    def _reset_cliff_route(self) -> None:
-        if self._cliff_route is not None:
-            self._cliff_route.reset()
-        if self._cliff_forecaster is not None:
-            try:
+    def _reset_cliff_route(self, *, report_error: bool = False) -> None:
+        try:
+            if self._cliff_route is not None:
+                self._cliff_route.reset()
+            if self._cliff_forecaster is not None:
                 self._cliff_forecaster.reset()
-            except Exception:
-                self._cliff_forecaster = None
+        except Exception:
+            # Stop using both optional components if their state cannot be cleared.
+            self._cliff_route = None
+            self._cliff_forecaster = None
+            report_error = True
+        if report_error:
+            self._last_cliff_plan = CliffPlan("baseline", "unknown", "planner_error")
 
     def _observe_cliff_route(
         self, ts: TrackedState, horizon: LampHorizon | None, eff_vy: float,
@@ -187,7 +186,7 @@ class BotPolicy:
             forecast = self._cliff_forecaster.update(ts, horizon)
             return self._cliff_route.observe(ts, forecast, eff_vy)
         except Exception:
-            self._reset_cliff_route()
+            self._reset_cliff_route(report_error=True)
             return None
 
     def _sample_dist_jitter(self) -> float:
@@ -781,7 +780,7 @@ class BotPolicy:
             try:
                 self._last_cliff_plan, _ = self._cliff_route.air_plan(route_frame, None, hook_ready_s)
             except Exception:
-                self._reset_cliff_route()
+                self._reset_cliff_route(report_error=True)
                 route_frame = None
         if (
             not swing_jump_ready
@@ -1015,7 +1014,7 @@ class BotPolicy:
                     try:
                         plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
                     except Exception:
-                        self._reset_cliff_route()
+                        self._reset_cliff_route(report_error=True)
                         route_frame = None
                     else:
                         self._last_cliff_plan = plan
@@ -1188,12 +1187,12 @@ class BotPolicy:
                 try:
                     plan = self._cliff_route.ground_plan(route_frame, reason, cliff_trigger, hook_ready_s)
                 except Exception:
-                    self._reset_cliff_route()
+                    self._reset_cliff_route(report_error=True)
                 else:
                     if plan is not None:
                         self._last_cliff_plan = plan
                         if self._lamp_planning_active and plan.action == "jump" and reason is None:
-                            reason = "jump_cliff" if plan.reason == "next_lamp_from_edge_jump" else "jump_for_chandelier"
+                            reason = "jump_cliff" if plan.route == "skip" else "jump_for_chandelier"
                             self._last_cliff_plan = replace(plan, applied=True)
                         elif self._lamp_planning_active and plan.action == "wait" and reason == "jump_for_chandelier":
                             reason = None
