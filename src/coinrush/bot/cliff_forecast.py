@@ -584,7 +584,7 @@ class CliffForecaster:
 
         if len(confirmed) != 1 or len(current) != 1 or scene.first is None:
             return None
-        if (horizon.spacing_px is not None and horizon.support > 0 and horizon.first_px is not None
+        if (horizon.spacing_px is not None and horizon.support >= 3 and horizon.first_px is not None
                 and abs(horizon.first_px - scene.first) <= 16):
             interval, support, source = horizon.spacing_px, horizon.support, "template"
         elif (horizon.early_spacing_px is not None and horizon.early_support >= 3

@@ -18,7 +18,8 @@ from coinrush.bot.flight_log import _csv_only_meta
 from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.lamp_layout import (
     MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, MAX_SCENE_MS, SCHEMA_VERSION,
-    LampFeature, LampObserver, LampSample, recommend,
+    LampFeature, LampObserver, LampSample, _CLIPPED_EDGE_ERROR_PX, _MAX_OPEN_CHECK_S, _MAX_OPEN_CHECKS,
+    _OPEN_CLIFF_BOUNDS_VERSION, _OpenCliffSpan, _match_layout,
 )
 from coinrush.bot.tracker import PerceptionTracker
 from coinrush.vision.config import VisionConfig
@@ -167,7 +168,9 @@ def _sample(run_id: str, row: dict) -> LampSample | None:
     if feature is None or row.get("first_lamp_conflict"):
         return None
     if observed == "single" and row.get("outcome") == "crossed":
-        return LampSample(run_id, feature, observed, None, None)
+        bank = _numeric(row.get("far_edge_px")) if row.get("complete_scan") is True else None
+        tail = bank - feature.first_px if bank is not None else 0.0
+        return LampSample(run_id, feature, observed, None, None, tail if 0.01 <= tail <= 10_000 else None)
     if observed == "multi":
         try:
             return LampSample.from_record({
@@ -179,14 +182,56 @@ def _sample(run_id: str, row: dict) -> LampSample | None:
     return None
 
 
+def _open_cliff_checks(row: dict) -> tuple[tuple[float, _OpenCliffSpan], ...]:
+    checks = row.get("open_cliff_checks")
+    version = row.get("open_cliff_bounds_version", 1)
+    if (type(version) is not int or version not in (1, _OPEN_CLIFF_BOUNDS_VERSION)
+            or not isinstance(checks, list) or len(checks) > _MAX_OPEN_CHECKS):
+        return ()
+    readings = []
+    cutoff = row["cutoff_ms"]
+    last_ms, last_px = cutoff - 1, 0.0
+    for check in checks:
+        if (not isinstance(check, list) or len(check) not in (2, 3)
+                or any(type(x) not in (float, int) for x in check)):
+            return ()
+        ms, px = check[:2]
+        if not (last_ms < ms and cutoff <= ms <= cutoff + _MAX_OPEN_CHECK_S * 1000
+                and last_px < px <= 10_000):
+            return ()
+        last_ms, last_px = ms, px
+        if len(check) == 2:
+            # Legacy readings lack the current-frame visibility bound.
+            continue
+        visible_px = check[2]
+        if not px <= visible_px <= 10_000:
+            return ()
+        if version == 1:
+            # Old triples did not identify left-clipped sightings.
+            px -= _CLIPPED_EDGE_ERROR_PX
+            visible_px += _CLIPPED_EDGE_ERROR_PX
+        if px > 0:
+            readings.append((ms, _OpenCliffSpan(px, visible_px)))
+    return tuple(readings)
+
+
 def _reevaluate(row: dict, library: tuple[LampSample, ...]) -> dict:
     feature = _feature(row)
     if feature is not None:
-        return {**row, **recommend(feature, library)}
+        match = _match_layout(feature, library)
+        result = match.predict()
+        prediction_ms = row["cutoff_ms"] if result["prediction"] == "multi" else None
+        if prediction_ms is None:
+            for ms, span in _open_cliff_checks(row):
+                late = match.predict(span)
+                if late["prediction"] == "multi":
+                    result, prediction_ms = late, ms
+                    break
+        return {**row, **result, "prediction_ms": prediction_ms}
     return {
         **row, "prediction": "unknown", "support": 0, "expected_next_ms": None,
         "expected_next_ms_range": None, "expected_next_px_range": None, "match_basis": None,
-        "refusal": row.get("refusal") or "cutoff_unobserved",
+        "refusal": row.get("refusal") or "cutoff_unobserved", "prediction_ms": None,
     }
 
 
@@ -200,15 +245,19 @@ def _metrics(rows: list[dict]) -> dict:
         observed, prediction = row["observed"], row["prediction"]
         labels[observed] += 1
         outcomes[row["outcome"]] += 1
+        actual, expected = row.get("actual_next_ms"), row.get("expected_next_ms")
+        cutoff, prediction_ms = row.get("cutoff_ms"), row.get("prediction_ms")
+        elapsed = prediction_ms - cutoff if prediction_ms is not None and cutoff is not None else 0.0
         if prediction == "unknown":
             refusals[row["refusal"] or "unknown"] += 1
+        elif actual is not None and actual <= elapsed:
+            refusals["prediction_after_next"] += 1
         else:
             labels["predicted_multi"] += 1
             label = "unknown" if row.get("first_lamp_conflict") else observed
             labels["predicted_multi_observed_" + label] += 1
-            actual, expected = row.get("actual_next_ms"), row.get("expected_next_ms")
             if actual is not None and expected is not None:
-                lead.append(actual)
+                lead.append(round(actual - elapsed, 2))
                 errors.append(abs(expected - actual))
     return {
         "encounters": len(rows), "predicted_multi": labels["predicted_multi"],

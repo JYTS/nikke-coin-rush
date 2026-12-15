@@ -3,8 +3,11 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from coinrush.bot.cliff_forecast import CliffForecast, CliffForecaster
+from coinrush.bot import lamp_layout
+from coinrush.bot.lamp_eval import _sample
 from coinrush.bot.lamp_horizon import LampHorizon, LampHorizonTracker
-from coinrush.bot.lamp_layout import LampFeature, LampSample
+from coinrush.bot.lamp_layout import LampFeature, LampObserver, LampSample
+from coinrush.bot.policy import BotPolicy
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
@@ -133,15 +136,19 @@ def test_render_steps_do_not_establish_a_second_trusted_pace():
     assert all(forecast.speed_px_s == 770 for forecast in forecasts if forecast and not forecast.speed_trusted)
 
 
-def test_historical_spacing_proposes_only_the_second_lamp():
+@pytest.mark.parametrize("support", [2, 9])
+def test_historical_spacing_proposes_only_the_second_lamp(support):
     forecaster, horizon = CliffForecaster(), LampHorizonTracker(VISION)
     for i in range(7):
         ts = frame(i * .033, travel=i * .033 * 980, lamps=(780,))
         seen = horizon.update(ts)
-        result = forecaster.update(ts, replace(seen, spacing_px=(421, 458), support=9))
+        result = forecaster.update(ts, replace(seen, spacing_px=(421, 458), support=support))
     assert result.first_px == 80
+    if support < 3:
+        assert result.spacing_px is None and result.upcoming_px == () and result.support == 0
+        return
     assert result.spacing_px == (421, 458)
-    assert result.support == 9
+    assert result.support == support
     assert len(result.upcoming_px) == 1
     assert result.upcoming_px[0] == pytest.approx(780 - .198 * 980 + 439.5 - REF, abs=2)
     assert result.observed_lamps == 1
@@ -349,3 +356,727 @@ def test_forecast_and_inputs_are_immutable_and_prefix_consistent():
     assert tuple(frames) == original
     with pytest.raises(FrozenInstanceError):
         CliffForecast().support = 1
+
+
+@pytest.mark.parametrize("bank_tail_px", [220, None])
+def test_long_cliff_template_reaches_forecaster_only_after_open_terrain_corroborates(bank_tail_px):
+    first, second = 1085, 1810
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    prior = tuple(LampSample(str(i), feature, "multi", 720, second - first) for i in range(3))
+    rival = LampSample("single", feature, "single", None, None, bank_tail_px)
+    horizon = LampHorizonTracker(VISION, (*prior, rival))
+    forecaster = CliffForecaster()
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+    results = []
+    for i in range(29):
+        ts = frame(i / 30, travel=24 * i, edge=700, lamps=(first, second), coins=coins, vx=720)
+        seen = horizon.update(ts)
+        results.append((seen, forecaster.update(ts, seen)))
+    assert all(seen.spacing_px is None for seen, _ in results[:18])
+    assert not any(seen.early_spacing_px for seen, _ in results)
+    predicted = [result for _, result in results if result and result.spacing_px]
+    if bank_tail_px is None:
+        assert predicted == []
+    else:
+        result = predicted[0]
+        assert result.first_px == pytest.approx(385, abs=3)
+        assert result.observed_lamps == 1
+        assert result.spacing_px == (725, 725)
+        assert result.support == 3 and result.evidence_source == "template"
+        assert len(result.upcoming_px) == 1
+        assert result.upcoming_px[0] + REF > RIGHT
+
+
+@pytest.mark.parametrize("interruption", ["gap_missing", "floor_conflict"])
+def test_open_cliff_recheck_cannot_skip_an_interrupted_observation(interruption):
+    first = 1085
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    samples = tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+    library = (*samples, LampSample("single", feature, "single", None, None, 240))
+    horizon = LampHorizonTracker(VISION, library)
+    observer = LampObserver(VISION, library)
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+    for i in range(34):
+        ts = frame(i / 30, travel=24 * i, edge=700, lamps=() if i == 24 else (first,), coins=coins, vx=720)
+        if i in (20, 23):
+            if interruption == "gap_missing":
+                ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+            else:
+                ts = replace(ts, perception=replace(ts.perception, has_ground_under_player=True))
+        result = horizon.update(ts)
+        observer.observe(ts, "", False)
+        expected = (725, 725) if i == 22 or 27 <= i <= 30 else None
+        direct = observer.cliff_spacing()
+        assert (direct[1] if direct else None) == expected
+        assert result.spacing_px == expected
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(733.33)
+
+
+
+def _late_cliff_replay(monkeypatch, frame_s, *, spacing=725):
+    first = 1085
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    samples = tuple(LampSample(str(i), feature, "multi", 720, spacing) for i in range(3))
+    library = (*samples, LampSample("single", feature, "single", None, None, 240))
+    policy = BotPolicy(ref_player_x=REF)
+    policy.enable_lamp_planning(VISION, library, active=True)
+    results = []
+    forecast = policy._cliff_forecaster.update
+
+    def observe_forecast(ts, horizon):
+        result = forecast(ts, horizon)
+        results.append((horizon, result))
+        return result
+
+    monkeypatch.setattr(policy._cliff_forecaster, "update", observe_forecast)
+    observer = LampObserver(VISION, library)
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+
+    def replay(i, *, missing_lamp=False, later_lamp=None, interruption=None, delay=0.0):
+        lamps = () if missing_lamp else (first,)
+        if later_lamp is not None:
+            lamps += (first + later_lamp,)
+        ts = frame(i * frame_s + delay, travel=24 * i, edge=700,
+                   lamps=lamps, coins=coins, vx=24 / frame_s)
+        if interruption == "gap_missing":
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif interruption == "floor_conflict":
+            ts = replace(ts, perception=replace(ts.perception, has_ground_under_player=True))
+        policy.step(ts)
+        observer.observe(ts, "", False)
+        seen, forecasted = results[-1]
+        return observer.cliff_spacing(), seen, forecasted
+
+    return replay, observer
+
+
+@pytest.mark.parametrize(("missing", "recover"), [((23,), 25), ((23, 24), 27), ((28,), None), ((28, 29), None)])
+def test_template_spacing_never_bridges_a_wide_first_lamp_missed_by_policy(monkeypatch, missing, recover):
+    replay, observer = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(34):
+        direct, horizon, forecast = replay(i, missing_lamp=i in missing,
+                                          interruption="gap_missing" if i == 20 else None)
+        if i == 22 or i == recover or (missing[0] == 28 and i == 27):
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if i in missing or (missing[-1] < i < (recover or 34)):
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(733.33)
+
+
+@pytest.mark.parametrize(("interruption", "count", "frame_s"), [
+    ("gap_missing", 4, 1 / 30),
+    ("floor_conflict", 4, 1 / 30),
+    ("floor_conflict", 2, .055),
+    ("gap_missing", 2, .055),
+    ("elapsed", 0, 1 / 30),
+    ("frame_gap", 0, 1 / 30),
+])
+def test_long_cliff_visibility_loss_does_not_revive_an_old_match(monkeypatch, interruption, count, frame_s):
+    replay, observer = _late_cliff_replay(monkeypatch, frame_s)
+    for i in range(35):
+        invalid = ("gap_missing" if i == 20 and frame_s < .05
+                   else interruption if 23 <= i < 23 + count else None)
+        delay = {"elapsed": .085, "frame_gap": .16}.get(interruption, 0.0) if i >= 23 else 0.0
+        direct, horizon, forecast = replay(i, interruption=invalid, delay=delay)
+        if i == 22:
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if i >= 23:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    if interruption != "frame_gap":
+        # Real later sightings still complete the original historical evidence.
+        for i in range(35, 45):
+            replay(i, later_lamp=725, delay=delay)
+
+    history = observer.summary()["encounters"]
+    [historical] = [row for row in history if row["prediction"] == "multi"]
+    assert historical["prediction_ms"] <= round(22 * frame_s * 1000, 2)
+    if interruption != "frame_gap":
+        assert len(history) == 1
+        assert historical["observed"] == "multi"
+        assert _sample("synthetic", historical) is not None
+
+
+
+def test_first_missing_sliver_needs_time_to_scroll_out_of_detector_range(monkeypatch):
+    replay, _ = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(32):
+        direct, horizon, forecast = replay(i, missing_lamp=i == 31, delay=-.025 if i == 31 else 0.0)
+        if i == 30:
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        elif i == 31:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+
+def test_first_suspected_later_contour_blocks_policy_spacing_until_revalidated(monkeypatch):
+    replay, observer = _late_cliff_replay(monkeypatch, 1 / 30)
+    for i in range(29):
+        direct, horizon, forecast = replay(i, later_lamp=220 if i == 23 else None)
+        if i in (22, 28):
+            assert direct[1] == horizon.spacing_px == forecast.spacing_px == (725, 725)
+        if 23 <= i < 28:
+            assert direct is None and horizon.spacing_px is None
+            assert forecast is None or forecast.spacing_px is None
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction_ms"] == pytest.approx(666.67)
+
+
+@pytest.mark.parametrize("right_edge_loss", [0, 20])
+def test_missing_lamp_after_the_first_narrow_contour_revokes_spacing(right_edge_loss):
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    coins = tuple((1085 + x * 19.35, 515) for _, x, _ in pattern)
+    library = tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+    library += (LampSample("single", feature, "single", None, None, 240),)
+    horizon, observer = LampHorizonTracker(VISION, library), LampObserver(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(32):
+        travel = {30: 710, 31: 724}.get(i, 24 * i)
+        ts = frame(travel / 720, travel=travel, edge=700, lamps=() if i == 31 else (1085,), vx=720, coins=coins)
+        if i == 30 and right_edge_loss:
+            [lamp] = ts.valid_chandeliers
+            lamp = replace(lamp, bbox=replace(lamp.bbox, x2=lamp.bbox.x2 - right_edge_loss))
+            ts = replace(ts, valid_chandeliers=(lamp,), perception=replace(ts.perception, chandeliers=(lamp,)))
+        observer.observe(ts, "", False)
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if i == 29:
+            assert observer.cliff_spacing()[1] == seen.spacing_px == (725, 725)
+        if i == 31:
+            assert observer.cliff_spacing() is None and seen.spacing_px is None
+            assert result is None or result.spacing_px is None
+
+
+@pytest.mark.parametrize(("frame_s", "missing_count", "contradiction"),
+                         [(.018, 4, False), (1 / 30, 1, False), (1 / 30, 4, False),
+                          (.055, 1, True), (.055, 2, True), (.055, 4, False)])
+def test_layout_reopens_before_cutoff_only_from_a_readable_entry(frame_s, missing_count, contradiction):
+    lead = 235
+    feature = LampFeature(lead, 320, frozenset(), frozenset())
+    library = tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+    horizon, observer = LampHorizonTracker(VISION, library), LampObserver(VISION, library)
+    forecast = CliffForecaster()
+    hits = []
+    for i in range(22):
+        travel = 24 * i
+        lamps = (810, 1025) if 0 < i <= missing_count else (1025,)
+        ts = frame(i * frame_s, travel=travel, edge=790, lamps=lamps, vx=24 / frame_s)
+        if 0 < i <= missing_count:
+            p = replace(ts.perception, has_ground_under_player=False) if contradiction else replace(ts.perception, cliffs=())
+            ts = replace(ts, perception=p)
+        observer.observe(ts, "", False)
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        direct = observer.cliff_spacing()
+        assert (direct[1] if direct else None) == seen.spacing_px
+        if direct:
+            hits.append(i)
+            assert result is not None and result.spacing_px == (725, 725)
+
+    assert hits and hits[0] == 13
+    [row] = observer.summary()["encounters"]
+    assert row["feature"]["first_px"] == lead
+    assert row["prediction_ms"] == row["cutoff_ms"]
+
+
+
+def test_unfrozen_reentry_preserves_earlier_confirmed_history_without_reusing_it():
+    observer = LampObserver(VISION)
+    for i in range(9):
+        ts = frame(i / 30, travel=24 * i, edge=790, lamps=(870,) if i < 5 else (), vx=720)
+        if 5 <= i <= 7:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "", False)
+    [row] = observer.summary()["encounters"]
+    assert row["cutoff_ms"] is None
+    assert [lamp["offset_px"] for lamp in row["lamps"]] == [80]
+    assert observer.cliff_spacing() is None
+
+
+
+def _adjacent_cliff_library():
+    feature = LampFeature(95, 320, frozenset(), frozenset())
+    return tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+
+
+@pytest.mark.parametrize("interior_fragment", [False, True])
+def test_unfrozen_cliff_keeps_its_lamp_and_inputs_on_replacement(interior_fragment):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(9):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=710, end=880, other_gaps=((975, 2250),),
+                   lamps=(840, 1070), vx=720)
+        if i >= 5:
+            gaps = (CliffSegment(645, RIGHT),) if interior_fragment else tuple(
+                gap for gap in ts.perception.cliffs if gap.x1 == 975 - dx
+            )
+            ts = replace(ts, perception=replace(ts.perception, cliffs=gaps))
+        observer.observe(ts, "old_cliff_press" if i == 4 else "new_cliff_press", i in (4, 8))
+    observer.interrupt("settlement")
+
+    rows = observer.summary()["encounters"]
+    assert len(rows) == (1 if interior_fragment else 2)
+    first = rows[0]
+    assert [lamp["offset_px"] for lamp in first["lamps"]] == [130]
+    assert first["presses"][0] == {"ms": 133.33, "reason": "old_cliff_press"}
+    if interior_fragment:
+        assert first["end_reason"] == "settlement"
+        assert first["feature"] is None
+    else:
+        assert first["end_reason"] == "separate_cliff"
+        assert first["presses"] == [{"ms": 133.33, "reason": "old_cliff_press"}]
+        assert rows[1]["presses"] == [{"ms": 0.0, "reason": "new_cliff_press"}]
+        assert rows[1]["lamps"] == []
+
+
+def test_new_cliff_after_frozen_layout_gets_its_own_record_and_forecast():
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(28):
+        ts = frame(i / 30, travel=24 * i, edge=700, end=880, other_gaps=((1100, 2250),),
+                   lamps=(780, 1195), vx=720)
+        reason = "first_press" if i == 3 else "grapple_hold" if 17 <= i <= 19 else ""
+        observer.observe(ts, reason, i in (3, 19))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if i == 19:
+            assert list(observer._release_flight._hold_poses) == [(ts.t, 467.5)]
+        if i == 21:
+            assert observer.cliff_spacing() == (95, (725, 725), 3)
+            assert result is not None
+            assert (result.spacing_px, result.evidence_source) == ((725, 725), "template")
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["prediction_ms"] == 100
+    assert [lamp["offset_px"] for lamp in earlier["lamps"]] == [80]
+    assert earlier["presses"] == [{"ms": 100, "reason": "first_press"}]
+    assert later["prediction_ms"] == 66.67
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [95]
+    assert later["presses"] == [{"ms": 0, "reason": "grapple_hold"}]
+
+
+
+def test_same_cliff_reappearing_too_near_to_freeze_still_records_its_lamp():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(24):
+        ts = frame(i / 30, travel=24 * i, edge=740, lamps=(1120,), vx=720)
+        if 5 <= i <= 8:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "same_cliff_press", i == 10)
+        assert observer.cliff_spacing() is None
+    observer.interrupt("settlement")
+
+    [row] = observer.summary()["encounters"]
+    assert row["cutoff_ms"] is None and row["observed"] == "unknown"
+    assert [lamp["offset_px"] for lamp in row["lamps"]] == [380]
+    assert row["presses"] == [{"ms": 333.33, "reason": "same_cliff_press"}]
+    assert _sample("synthetic", row) is None
+
+
+
+def test_new_nearby_cliff_gets_its_own_input_even_without_an_entry_forecast():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(14):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=500, end=610, other_gaps=((750, 2250),),
+                   lamps=(580, 845), vx=720)
+        if 5 <= i < 8:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "old_press" if i == 2 else "nearby_entry_press", i in (2, 8))
+    observer.interrupt("settlement")
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["presses"] == [{"ms": 66.67, "reason": "old_press"}]
+    assert [lamp["offset_px"] for lamp in earlier["lamps"]] == [80]
+    assert later["presses"] == [{"ms": 0, "reason": "nearby_entry_press"}]
+    assert later["refusal"] == "entry_truncated"
+    assert later["prediction_ms"] is None
+    assert [lamp["offset_px"] for lamp in later["lamps"]] == [95]
+
+
+@pytest.mark.parametrize("bank_frames", [(4, 5), (5,)])
+def test_conflicting_floor_cannot_supply_a_bank_for_cliff_handoff(bank_frames):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(11):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=700, lamps=(780, 1200), vx=720)
+        if i in bank_frames:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(700 - dx, 880 - dx),),
+                                                has_ground_under_player=False))
+        elif i in (6, 7):
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif i == 8:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(780, RIGHT),),
+                                                has_ground_under_player=True))
+        observer.observe(ts, "observed_press", i == 8)
+    observer.interrupt("settlement")
+
+    [row] = observer.summary()["encounters"]
+    assert row["end_reason"] == "settlement"
+    assert [lamp["offset_px"] for lamp in row["lamps"]] == [80]
+    assert row["presses"] == [{"ms": 266.67, "reason": "observed_press"}]
+
+
+@pytest.mark.parametrize("bank_change", ["contradiction", "outlier", "expired"])
+def test_handoff_cannot_use_overwritten_or_expired_verified_bank(bank_change):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    replacement = 13 if bank_change == "expired" else 10
+    for i in range(replacement + 1):
+        dx = i * 24
+        ts = frame(i / 30, travel=dx, edge=700, end=880, lamps=(780,), vx=720)
+        if (bank_change == "contradiction" and i in (6, 7)) or (bank_change == "outlier" and i == 6):
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(700 - dx, 790 - dx),),
+                                                has_ground_under_player=bank_change == "outlier"))
+        elif i == replacement:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(680, RIGHT),),
+                                                has_ground_under_player=True))
+        elif i > 5:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        observer.observe(ts, "observed_press", i == replacement)
+    observer.interrupt("settlement")
+
+    [row] = observer.summary()["encounters"]
+    assert row["end_reason"] == "settlement"
+    assert row["prediction_ms"] == 100
+    assert [lamp["offset_px"] for lamp in row["lamps"]] == [80]
+    assert row["presses"] == [{"ms": round(replacement / 30 * 1000, 2), "reason": "observed_press"}]
+
+
+
+def test_two_compatible_short_bank_frames_cannot_split_an_open_cliff():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(12):
+        dx = i * 24
+        ts = frame(i / 30, travel=dx, edge=700, lamps=(780, 1200), vx=720)
+        if i in (4, 5):
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(700 - dx, 880 - dx),)))
+        elif 6 <= i <= 8:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif i == 9:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(780, RIGHT),),
+                                                has_ground_under_player=True))
+        observer.observe(ts, "observed_press", i == 9)
+    observer.interrupt("settlement")
+
+    [row] = observer.summary()["encounters"]
+    assert row["end_reason"] == "settlement"
+    assert row["prediction_ms"] == 100
+    assert row["presses"] == [{"ms": 300, "reason": "observed_press"}]
+
+
+def test_verified_bank_can_handoff_to_a_new_cliff_first_seen_underfoot():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(20):
+        dx = 40 * i
+        ts = frame(dx / 800, travel=dx, edge=710, end=880, other_gaps=((960, 2250),),
+                   lamps=(800, 1060), vx=800)
+        if i in (11, 12):
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=tuple(g for g in ts.perception.cliffs if g.x1 != 960 - dx)))
+        observer.observe(ts, "old_press" if i == 3 else "underfoot_press", i in (3, 13))
+        if i >= 13:
+            assert observer.cliff_spacing() is None
+    observer.interrupt("settlement")
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["presses"] == [{"ms": 150, "reason": "old_press"}]
+    assert later["presses"] == [{"ms": 0, "reason": "underfoot_press"}]
+    assert later["refusal"] == "entry_truncated"
+    assert later["feature"] is None
+    assert _sample("synthetic", later) is None
+
+
+
+@pytest.mark.parametrize("sustained_entry", [True, False])
+def test_expired_bank_needs_a_sustained_new_entry_for_history_only(sustained_entry):
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(28):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=710, end=880, other_gaps=((1070, 2250),),
+                   lamps=(790, 1165), vx=720)
+        if i >= 5:
+            gaps = tuple(g for g in ts.perception.cliffs if g.x1 == 1070 - dx)
+            if not sustained_entry and i != 22:
+                gaps = ()
+            ts = replace(ts, perception=replace(ts.perception, cliffs=gaps))
+        observer.observe(ts, "old_press" if i == 4 else "later_press", i in (4, 22))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if i >= 19:
+            assert observer.cliff_spacing() is None
+            assert seen.spacing_px is None and seen.early_spacing_px is None
+            assert result is None or result.spacing_px is None
+
+    observer.interrupt("settlement")
+    rows = observer.summary()["encounters"]
+    if sustained_entry:
+        earlier, later = rows
+        assert earlier["presses"] == [{"ms": 133.33, "reason": "old_press"}]
+        assert later["presses"] == [{"ms": 0.0, "reason": "later_press"}]
+        assert later["feature"] is None and _sample("synthetic", later) is None
+    else:
+        [original] = rows
+        assert original["presses"] == [
+            {"ms": 133.33, "reason": "old_press"}, {"ms": 733.33, "reason": "later_press"},
+        ]
+
+
+
+@pytest.mark.parametrize("close", ["summary", "interrupt", "crossed"])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_archive_only_handoff_keeps_input_without_a_detected_lamp(monkeypatch, close, overflow):
+    if overflow:
+        monkeypatch.setattr(lamp_layout, "_MAX_PRESSES", 0)
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(46 if close == "crossed" else 28):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=710, end=880, other_gaps=((1070, 1500),), lamps=(790,),
+                   vx=720)
+        if i >= 5:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=tuple(
+                gap for gap in ts.perception.cliffs if gap.x1 == max(LEFT, 1070 - dx)
+            )))
+        if close == "crossed" and i == 45:
+            ts = replace(ts, floor_contact=True)
+        observer.observe(ts, "later_press", i == 22)
+
+    [_, pending] = observer.summary()["encounters"]
+    if close == "interrupt":
+        observer.interrupt("settlement")
+    if close == "crossed":
+        assert pending["outcome"] == "crossed"
+
+    [_, later] = observer.summary()["encounters"]
+    assert later["presses"] == ([] if overflow else [{"ms": 0.0, "reason": "later_press"}])
+    assert later["omitted_presses"] == int(overflow)
+    assert later["observed"] == later["prediction"] == "unknown"
+    assert later["lamps"] == [] and later["feature"] is None
+    assert later["prediction_ms"] is None and _sample("synthetic", later) is None
+    if close == "interrupt":
+        assert later["end_reason"] == "settlement"
+
+
+def test_verified_handoff_keeps_input_without_a_detected_lamp():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(17):
+        dx = i * 40
+        ts = frame(dx / 800, travel=dx, edge=710, end=880, other_gaps=((960, 2250),), lamps=(800,), vx=800)
+        if i in (11, 12):
+            ts = replace(ts, perception=replace(ts.perception, cliffs=tuple(
+                g for g in ts.perception.cliffs if g.x1 != 960 - dx
+            )))
+        observer.observe(ts, "underfoot_press", i == 13)
+
+    [_, later] = observer.summary()["encounters"]
+    assert later["presses"] == [{"ms": 0, "reason": "underfoot_press"}]
+    assert later["lamps"] == [] and later["feature"] is None
+    assert _sample("synthetic", later) is None
+
+
+def test_ordinary_lampless_cliff_is_not_reported_just_for_an_input():
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    observer.observe(frame(0), "ordinary_press", True)
+    observer.interrupt("settlement")
+    assert observer.summary()["encounters"] == []
+
+
+@pytest.mark.parametrize("gap_at_crossing", ["open", "behind", "missing", "short_disagreement"])
+def test_bank_handoff_requires_uncontradicted_old_bank_at_crossing(gap_at_crossing):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    horizon = LampHorizonTracker(VISION, _adjacent_cliff_library())
+    forecast = CliffForecaster()
+    contradicts = gap_at_crossing in ("open", "short_disagreement")
+    for i in range(24):
+        dx = 24 * i
+        ts = frame(i / 30, travel=dx, edge=700, end=880 if i < 19 else 2400, lamps=(780,), vx=720)
+        if i == 19:
+            gaps, ground = {
+                "open": ((CliffSegment(LEFT, RIGHT),), False),
+                "behind": ((CliffSegment(LEFT, 880 - dx),), True),
+                "missing": ((), True),
+                "short_disagreement": ((CliffSegment(LEFT, 880 - dx),), False),
+            }[gap_at_crossing]
+            ts = replace(ts, perception=replace(ts.perception, cliffs=gaps, has_ground_under_player=ground))
+        elif 20 <= i <= 22:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif i == 23:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(680, RIGHT),),
+                                                has_ground_under_player=True))
+        observer.observe(ts, "old_press" if i == 4 else "later_press", i in (4, 23))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if i == 23 and contradicts:
+            assert seen.early_spacing_px is None and seen.spacing_px is None
+            assert result is None or result.spacing_px is None
+    observer.interrupt("settlement")
+
+    rows = observer.summary()["encounters"]
+    if contradicts:
+        [original] = rows
+        assert original["end_reason"] == "settlement"
+        assert original["presses"] == [{"ms": 133.33, "reason": "old_press"}, {"ms": 766.67, "reason": "later_press"}]
+        assert original["prediction_ms"] == 100
+    else:
+        earlier, later = rows
+        assert earlier["end_reason"] == "separate_cliff"
+        assert later["presses"] == [{"ms": 0, "reason": "later_press"}]
+        assert later["lamps"] == [] and later["feature"] is None
+    assert [lamp["offset_px"] for lamp in rows[0]["lamps"]] == [80]
+    assert all(_sample("synthetic", row) is None for row in rows)
+
+
+
+@pytest.mark.parametrize("entry_motion", [(0, 0, 0), (0, 0, 12), (0, 12, 12), (0, 12, 24)])
+def test_fast_bank_confirmation_requires_both_unclipped_edges_to_move_together(entry_motion):
+    observer = LampObserver(VISION, _adjacent_cliff_library())
+    for i in range(12):
+        dx = i * 24
+        ts = frame(i / 30, travel=dx, edge=710, lamps=(790,), vx=720)
+        if 5 <= i <= 7:
+            step = i - 5
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=(CliffSegment(590 - entry_motion[step], 755 - 12 * step),)))
+        elif 8 <= i <= 10:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+        elif i == 11:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(760, RIGHT),)))
+        observer.observe(ts, "later_press", i == 11)
+    observer.interrupt("settlement")
+
+    rows = observer.summary()["encounters"]
+    if entry_motion == (0, 12, 24):
+        earlier, later = rows
+        assert earlier["end_reason"] == "separate_cliff"
+        assert later["presses"] == [{"ms": 0, "reason": "later_press"}]
+    else:
+        [original] = rows
+        assert original["end_reason"] == "settlement"
+        assert original["presses"] == [{"ms": 366.67, "reason": "later_press"}]
+    assert len(rows[0]["lamps"]) == 1
+
+
+
+@pytest.mark.parametrize(("edge", "move"), [(360, 12), (700, 0)])
+def test_clipped_or_stationary_entrance_uses_timed_bank_confirmation(edge, move):
+    timeline = lamp_layout._CliffTimeline(VISION)
+    for i in range(7):
+        ts = frame(i / 60, travel=i * move, edge=edge, end=820, vx=move * 60)
+        view = timeline.update(ts, move if i else 0, 1 / 60 if i else 0)
+        assert view is not None
+        bank = timeline.verified_bank(view.start, view.edge)
+        if i < 6:
+            assert bank is None
+        else:
+            assert bank == ts.perception.cliffs[0].x2
+
+
+
+@pytest.mark.parametrize(("contradiction", "preview"), [(37, False), (38, False), (39, True), (None, False)])
+def test_bank_snapshot_rechecks_its_old_cliff_after_timeline_changes(contradiction, preview):
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(46):
+        ts = frame(i / 60, travel=12 * i, edge=700, end=880, lamps=(780,), vx=720)
+        if i == contradiction:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(LEFT, RIGHT),),
+                                                has_ground_under_player=False))
+        elif preview and i == 38:
+            # The timeline can open another registration while the recorder
+            # still holds the history of the old cliff.
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(460, RIGHT),),
+                                                has_ground_under_player=True))
+        elif 37 <= i <= 44:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(), has_ground_under_player=False))
+        elif i == 45:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(680, RIGHT),),
+                                                has_ground_under_player=True))
+        observer.observe(ts, "old_press" if i == 5 else "later_press", i in (5, 45))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if contradiction is not None and i == 45:
+            assert observer.cliff_spacing() is None
+            assert seen.early_spacing_px is None and seen.spacing_px is None
+            assert result is None or result.spacing_px is None
+    observer.interrupt("settlement")
+    rows = observer.summary()["encounters"]
+    assert [lamp["offset_px"] for lamp in rows[0]["lamps"]] == [80]
+    if contradiction is None:
+        earlier, later = rows
+        assert earlier["end_reason"] == "separate_cliff"
+        assert earlier["presses"] == [{"ms": 83.33, "reason": "old_press"}]
+        assert later["presses"] == [{"ms": 0, "reason": "later_press"}]
+    else:
+        [original] = rows
+        assert original["end_reason"] == "settlement"
+        assert original["presses"] == [{"ms": 83.33, "reason": "old_press"}, {"ms": 750, "reason": "later_press"}]
+    assert all(_sample("synthetic", row) is None for row in rows)
+
+
+
+def test_distinct_left_clipped_gap_cannot_contradict_a_bank_already_offscreen():
+    timeline = lamp_layout._CliffTimeline(VISION)
+    for i in range(45):
+        dx = i * 12
+        ts = frame(i / 60, travel=dx, edge=700, end=880, lamps=(780,), vx=720)
+        if i >= 37:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(), has_ground_under_player=False))
+        timeline.update(ts, 12 if i else 0, 1 / 60 if i else 0)
+    ts = frame(.75, travel=540, edge=700, end=880, lamps=(780,), vx=720)
+    ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(LEFT, RIGHT),),
+                                        has_ground_under_player=False))
+
+    new_view = timeline.update(ts, 12, 1 / 60)
+    assert new_view is not None and new_view.start == ts.t
+    assert timeline.verified_bank(0.0, 700 - 540) == 880 - 540
+
+
+
+@pytest.mark.parametrize(("step", "edge", "near_edge", "hole_frame", "handoff", "hole_end"), [
+    (24, 720, 1040, 13, 15, 396),
+    (24, 720, 1040, 13, 15, 408),
+    (12, 708, 1028, 25, 29, 396),
+])
+def test_left_clipped_hole_before_old_cliff_preserves_bank_for_handoff(
+    step, edge, near_edge, hole_frame, handoff, hole_end,
+):
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(handoff + 7):
+        dx = step * i
+        ts = frame(dx / 720, travel=dx, edge=edge, end=edge + 84, other_gaps=((near_edge, 2250),),
+                   lamps=(edge + 80, near_edge + 95), vx=720)
+        if i == hole_frame:
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=(CliffSegment(LEFT, hole_end), *ts.perception.cliffs)))
+        elif step == 12 and hole_frame < i < handoff:
+            ts = replace(ts, perception=replace(ts.perception,
+                                                cliffs=tuple(g for g in ts.perception.cliffs if g.x1 == near_edge - dx)))
+        observer.observe(ts, "old_press" if i == 4 else "new_press", i in (4, handoff))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+
+    earlier, later = observer.summary()["encounters"]
+    assert earlier["presses"] == [{"ms": round(4 * step / 720 * 1000, 2), "reason": "old_press"}]
+    assert later["presses"] == [{"ms": 0.0, "reason": "new_press"}]
+    assert later["feature"]["first_px"] == 95
+    assert result is not None and result.spacing_px == (725, 725)
