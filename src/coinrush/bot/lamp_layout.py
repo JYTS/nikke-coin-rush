@@ -182,11 +182,42 @@ class _CliffTimeline:
         if self._bank_evidence is not None and self._bank_evidence.cliff_start == scene.start:
             self._bank_evidence = None
 
+    def _bank_floor_agrees(self, gap: CliffSegment, ts: TrackedState) -> bool:
+        p = ts.perception
+        if gap.x2 > self._ref:
+            return _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player)
+        # The player can be above a distinct gap after passing this bank.
+        return p.has_ground_under_player or any(
+            other.x1 >= gap.x2 and other.x1 <= self._ref < other.x2 and other.x2 - other.x1 >= 55
+            for other in p.cliffs
+        )
+
+    def _revalidate_bank(self, ts: TrackedState) -> None:
+        evidence = self._bank_evidence
+        if evidence is None:
+            return
+        if ts.t - evidence.t > _HANDOFF_BANK_MAX_AGE_S:
+            self._bank_evidence = None
+            return
+
+        edge = evidence.edge - self._travel
+        bank_x = evidence.bank_x - self._travel
+        # An observation beginning beyond the old bank does not overlap the
+        # old gap, even if both entrances would be clipped at the left edge.
+        for gap in ts.perception.cliffs:
+            if gap.x1 >= bank_x or not _matches_cliff_edge(gap, edge, self._left):
+                continue
+            if (gap.x2 >= self._right or abs(bank_x - gap.x2) > _BANK_POSITION_TOLERANCE
+                    or not self._bank_floor_agrees(gap, ts)):
+                self._bank_evidence = None
+                if self._cliff is not None and self._cliff.start == evidence.cliff_start:
+                    self._cliff.bank = None
+                return
+
     def update(self, ts: TrackedState, travel: float, dt: float) -> _CliffView | None:
         p = ts.perception
         self._travel += travel
-        if self._bank_evidence is not None and ts.t - self._bank_evidence.t > _HANDOFF_BANK_MAX_AGE_S:
-            self._bank_evidence = None
+        self._revalidate_bank(ts)
         scene = self._cliff
         if scene is not None:
             scene.edge -= travel
@@ -197,18 +228,10 @@ class _CliffTimeline:
             bank_x = self.verified_bank(scene.start, scene.edge)
             usable = (gap is not None and gap.x2 - gap.x1 >= 55
                       and _cliff_floor_agrees(gap, self._ref, p.has_ground_under_player))
-            bank_behind = gap is not None and gap.x2 <= self._ref and p.has_ground_under_player
-            # A matching visible gap can contradict an old bank even on the
-            # frame when the projected bank passes the player.
-            if gap is not None and (
-                not (usable or bank_behind)
-                or (bank_x is not None and (gap.x2 >= self._right
-                                            or abs(bank_x - gap.x2) > _BANK_POSITION_TOLERANCE))
-            ):
-                self._forget_bank(scene)
-                scene.bank = None
-                bank_x = None
-            crossed = bank_x is not None and (bank_behind or (gap is None and bank_x <= self._ref))
+            bank_behind = (bank_x is not None and gap is not None and gap.x2 <= self._ref
+                           and abs(bank_x - gap.x2) <= _BANK_POSITION_TOLERANCE
+                           and self._bank_floor_agrees(gap, ts))
+            crossed = bank_behind or (bank_x is not None and gap is None and bank_x <= self._ref)
             timed_out = (ts.t - scene.start) * 1000 > MAX_SCENE_MS
             if timed_out:
                 self._forget_bank(scene)

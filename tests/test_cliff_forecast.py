@@ -986,3 +986,64 @@ def test_clipped_or_stationary_entrance_uses_timed_bank_confirmation(edge, move)
             assert bank is None
         else:
             assert bank == ts.perception.cliffs[0].x2
+
+
+
+@pytest.mark.parametrize(("contradiction", "preview"), [(37, False), (38, False), (39, True), (None, False)])
+def test_bank_snapshot_rechecks_its_old_cliff_after_timeline_changes(contradiction, preview):
+    library = _adjacent_cliff_library()
+    observer, horizon = LampObserver(VISION, library), LampHorizonTracker(VISION, library)
+    forecast = CliffForecaster()
+    for i in range(46):
+        ts = frame(i / 60, travel=12 * i, edge=700, end=880, lamps=(780,), vx=720)
+        if i == contradiction:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(LEFT, RIGHT),),
+                                                has_ground_under_player=False))
+        elif preview and i == 38:
+            # The timeline can open another registration while the recorder
+            # still holds the history of the old cliff.
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(460, RIGHT),),
+                                                has_ground_under_player=True))
+        elif 37 <= i <= 44:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(), has_ground_under_player=False))
+        elif i == 45:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(680, RIGHT),),
+                                                has_ground_under_player=True))
+        observer.observe(ts, "old_press" if i == 5 else "later_press", i in (5, 45))
+        seen = horizon.update(ts)
+        result = forecast.update(ts, seen)
+        if contradiction is not None and i == 45:
+            assert observer.cliff_spacing() is None
+            assert seen.early_spacing_px is None and seen.spacing_px is None
+            assert result is None or result.spacing_px is None
+    observer.interrupt("settlement")
+    rows = observer.summary()["encounters"]
+    assert [lamp["offset_px"] for lamp in rows[0]["lamps"]] == [80]
+    if contradiction is None:
+        earlier, later = rows
+        assert earlier["end_reason"] == "separate_cliff"
+        assert earlier["presses"] == [{"ms": 83.33, "reason": "old_press"}]
+        assert later["presses"] == [{"ms": 0, "reason": "later_press"}]
+    else:
+        [original] = rows
+        assert original["end_reason"] == "settlement"
+        assert original["presses"] == [{"ms": 83.33, "reason": "old_press"}, {"ms": 750, "reason": "later_press"}]
+    assert all(_sample("synthetic", row) is None for row in rows)
+
+
+
+def test_distinct_left_clipped_gap_cannot_contradict_a_bank_already_offscreen():
+    timeline = lamp_layout._CliffTimeline(VISION)
+    for i in range(45):
+        dx = i * 12
+        ts = frame(i / 60, travel=dx, edge=700, end=880, lamps=(780,), vx=720)
+        if i >= 37:
+            ts = replace(ts, perception=replace(ts.perception, cliffs=(), has_ground_under_player=False))
+        timeline.update(ts, 12 if i else 0, 1 / 60 if i else 0)
+    ts = frame(.75, travel=540, edge=700, end=880, lamps=(780,), vx=720)
+    ts = replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(LEFT, RIGHT),),
+                                        has_ground_under_player=False))
+
+    new_view = timeline.update(ts, 12, 1 / 60)
+    assert new_view is not None and new_view.start == ts.t
+    assert timeline.verified_bank(0.0, 700 - 540) == 880 - 540
