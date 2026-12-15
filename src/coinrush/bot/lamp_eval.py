@@ -18,7 +18,7 @@ from coinrush.bot.flight_log import _csv_only_meta
 from coinrush.bot.lamp_flight import read_release_flight, release_flight_metrics
 from coinrush.bot.lamp_layout import (
     MAX_LIBRARY_BYTES, MAX_LIBRARY_SAMPLES, MAX_SCENE_MS, SCHEMA_VERSION,
-    LampFeature, LampObserver, LampSample, _MAX_OPEN_CHECK_S, _MAX_OPEN_CHECKS, _match_layout,
+    LampFeature, LampObserver, LampSample, _MAX_OPEN_CHECK_S, _MAX_OPEN_CHECKS, _OpenCliffSpan, _match_layout,
 )
 from coinrush.bot.tracker import PerceptionTracker
 from coinrush.vision.config import VisionConfig
@@ -181,7 +181,7 @@ def _sample(run_id: str, row: dict) -> LampSample | None:
     return None
 
 
-def _open_cliff_checks(row: dict) -> tuple[tuple[float, float], ...]:
+def _open_cliff_checks(row: dict) -> tuple[tuple[float, _OpenCliffSpan], ...]:
     checks = row.get("open_cliff_checks")
     if not isinstance(checks, list) or len(checks) > _MAX_OPEN_CHECKS:
         return ()
@@ -189,14 +189,21 @@ def _open_cliff_checks(row: dict) -> tuple[tuple[float, float], ...]:
     cutoff = row["cutoff_ms"]
     last_ms, last_px = cutoff - 1, 0.0
     for check in checks:
-        if not isinstance(check, list) or len(check) != 2 or any(type(x) not in (float, int) for x in check):
+        if (not isinstance(check, list) or len(check) not in (2, 3)
+                or any(type(x) not in (float, int) for x in check)):
             return ()
-        ms, px = check
+        ms, px = check[:2]
         if not (last_ms < ms and cutoff <= ms <= cutoff + _MAX_OPEN_CHECK_S * 1000
                 and last_px < px <= 10_000):
             return ()
-        readings.append((ms, px))
         last_ms, last_px = ms, px
+        if len(check) == 2:
+            # Legacy readings lack the current-frame visibility bound.
+            continue
+        visible_px = check[2]
+        if not px <= visible_px <= 10_000:
+            return ()
+        readings.append((ms, _OpenCliffSpan(px, visible_px)))
     return tuple(readings)
 
 
@@ -207,8 +214,8 @@ def _reevaluate(row: dict, library: tuple[LampSample, ...]) -> dict:
         result = match.predict()
         prediction_ms = row["cutoff_ms"] if result["prediction"] == "multi" else None
         if prediction_ms is None:
-            for ms, px in _open_cliff_checks(row):
-                late = match.predict(px)
+            for ms, span in _open_cliff_checks(row):
+                late = match.predict(span)
                 if late["prediction"] == "multi":
                     result, prediction_ms = late, ms
                     break

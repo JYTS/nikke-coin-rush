@@ -144,12 +144,16 @@ class LampHorizonTracker:
         scene, gap = self._observe_cliff(ts, dt * (vx + self._last_vx) / 2)
         self._last_t, self._last_vx = ts.t, vx
         if scene is None or gap is None:
+            if self._template is not None:
+                self._template.invalidate_open_cliff()
             return LampHorizon()
 
         underfoot = gap.x1 <= self._ref < gap.x2
         if underfoot == p.has_ground_under_player:
             # Suppress the entire reading while the two floor measurements disagree.
             scene.hide_floor()
+            if self._template is not None:
+                self._template.invalidate_open_cliff()
             return LampHorizon()
 
         if dt > _GROUND_MAX_GAP_S:

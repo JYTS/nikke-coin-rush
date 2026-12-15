@@ -4,7 +4,7 @@ import pytest
 
 from coinrush.bot.cliff_forecast import CliffForecast, CliffForecaster
 from coinrush.bot.lamp_horizon import LampHorizon, LampHorizonTracker
-from coinrush.bot.lamp_layout import LampFeature, LampSample
+from coinrush.bot.lamp_layout import LampFeature, LampObserver, LampSample
 from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import (
@@ -384,3 +384,29 @@ def test_long_cliff_template_reaches_forecaster_only_after_open_terrain_corrobor
         assert result.support == 3 and result.evidence_source == "template"
         assert len(result.upcoming_px) == 1
         assert result.upcoming_px[0] + REF > RIGHT
+
+
+@pytest.mark.parametrize("interruption", ["gap_missing", "floor_conflict"])
+def test_open_cliff_recheck_cannot_skip_an_interrupted_observation(interruption):
+    first = 1085
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(385, 320, cells, pattern)
+    samples = tuple(LampSample(str(i), feature, "multi", 720, 725) for i in range(3))
+    library = (*samples, LampSample("single", feature, "single", None, None, 240))
+    horizon = LampHorizonTracker(VISION, library)
+    observer = LampObserver(VISION, library)
+    coins = tuple((first + col * 19.35, 515) for _, col, _ in pattern)
+    for i in range(23):
+        ts = frame(i / 30, travel=24 * i, edge=700, lamps=(first,), coins=coins, vx=720)
+        if i == 20:
+            if interruption == "gap_missing":
+                ts = replace(ts, perception=replace(ts.perception, cliffs=()))
+            else:
+                ts = replace(ts, perception=replace(ts.perception, has_ground_under_player=True))
+        result = horizon.update(ts)
+        observer.observe(ts, "", False)
+        expected = (725, 725) if i == 22 else None
+        direct = observer.cliff_spacing()
+        assert (direct[1] if direct else None) == expected
+        assert result.spacing_px == expected

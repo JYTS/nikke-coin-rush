@@ -639,10 +639,17 @@ def test_open_cliff_rechecks_conflict_after_cutoff_before_any_later_lamp():
     send(observer, frame(.54, 258, 1800, (493, 836)))
     assert observer.cliff_spacing() is None
 
-    for competition, other in ((replace(rival, bank_tail_px=None), False), (rival, True)):
-        observer = LampObserver(VisionConfig(), (*rows, competition))
-        climb(observer, 17, other=other)
-        assert observer.cliff_spacing() is None
+    observer = LampObserver(VisionConfig(), (*rows, replace(rival, bank_tail_px=None)))
+    climb(observer, 17)
+    assert observer.cliff_spacing() is None
+
+    observer = LampObserver(VisionConfig(), (*rows, rival))
+    climb(observer, 14, other=True)
+    assert observer.cliff_spacing() is None
+    for i in range(14, 17):
+        edge = 690 - 24 * i
+        send(observer, frame(i * .03, edge, 1800, (edge + 235,)))
+    assert observer.cliff_spacing() == (235, (720, 720), 3)
 
 
 def test_coin_grid_keeps_repeatable_coins_through_one_missing_lamp_contour():
@@ -668,7 +675,7 @@ def test_saved_open_span_is_required_and_late_prediction_keeps_its_actual_lead()
         "cutoff_ms": 100, "actual_next_ms": 700, "far_edge_px": 1800,
     }
     assert lamp_eval._reevaluate(row, (*singles, *multi))["prediction"] == "unknown"
-    row["open_cliff_checks"] = [[143, 270], [220, 320]]
+    row["open_cliff_checks"] = [[143, 270, 294], [220, 320, 344]]
     scored = lamp_eval._reevaluate(row, (*singles, *multi))
     assert scored["match_basis"] == "open_cliff_span"
     assert scored["prediction_ms"] == 220
@@ -682,7 +689,7 @@ def test_saved_open_span_is_required_and_late_prediction_keeps_its_actual_lead()
     for library in ((*singles, *wide), (*unresolved, *multi), (*repeated, *multi)):
         assert lamp_eval._reevaluate(row, library)["prediction"] == "unknown"
 
-    malformed = {**row, "open_cliff_checks": [[220, 320], [143, 270]]}
+    malformed = {**row, "open_cliff_checks": [[220, 320, 344], [143, 270, 294]]}
     assert lamp_eval._reevaluate(malformed, (*singles, *multi))["prediction"] == "unknown"
     assert lamp_eval._metrics([{**scored, "actual_next_ms": 100}])["confirmed_multi"] == 0
 
@@ -694,7 +701,7 @@ def test_blank_coin_signature_needs_coverage_and_consistent_lamp_spacing():
     multi = tuple(replace(sample(str(i), feature=empty), next_px=680 + 20 * i) for i in range(3))
     row = {
         "kind": "cliff", "outcome": "crossed", "observed": "multi", "feature": empty.record(),
-        "cutoff_ms": 100, "open_cliff_checks": [[200, 300]],
+        "cutoff_ms": 100, "open_cliff_checks": [[200, 300, 324]],
     }
 
     assert lamp_eval._reevaluate(row, (*multi, short_cliff))["match_basis"] == "coin_grid_open_cliff"
@@ -703,3 +710,99 @@ def test_blank_coin_signature_needs_coverage_and_consistent_lamp_spacing():
     wide = (*multi[:2], replace(multi[2], next_px=900))
     assert lamp_eval._reevaluate(row, (*wide, short_cliff))["prediction"] == "unknown"
     assert LampSample.from_record(short_cliff.record()) == short_cliff
+
+
+@pytest.mark.parametrize("later_frames", [(10,), (10, 11, 12), (7,), (2,)])
+def test_template_recovers_after_transient_later_contour_but_never_backfills_cutoff(later_frames):
+    feature = LampFeature(95, 310, frozenset(), frozenset())
+    rows = tuple(replace(sample(str(i), feature=feature), next_px=585) for i in range(3))
+    observer = LampObserver(VisionConfig(), rows)
+    spacing = []
+    for i in range(17):
+        edge = 760 - 20 * i
+        later_offset = 205 if later_frames == (2,) else 285
+        lamps = (edge + 95, edge + later_offset) if i in later_frames else (edge + 95,)
+        send(observer, frame(i * .025, edge, 2100, lamps))
+        spacing.append(observer.cliff_spacing())
+
+    [row] = observer.summary()["encounters"]
+    if later_frames in ((2,), (7,)):
+        assert row["refusal"] == "next_already_visible" and row["prediction_ms"] is None
+        assert all(value is None for value in spacing)
+        return
+    assert spacing[9] == (95, (585, 585), 3)
+    assert all(value is None for value in spacing[10:14])
+    assert row["prediction_ms"] == row["cutoff_ms"]
+    if later_frames == (10,):
+        assert spacing[14:] == [(95, (585, 585), 3)] * 3
+    else:
+        assert all(value is None for value in spacing[14:])
+
+
+@pytest.mark.parametrize("same_coin_pattern", [True, False])
+def test_second_lamp_now_in_view_cannot_be_predicted_from_previous_shorter_span(same_coin_pattern):
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    kind = "gold_coin" if same_coin_pattern else "silver_coin"
+    feature = LampFeature(235, 310, cells, frozenset((kind, x, 8) for x in (-4, -2, 0, 2, 4)))
+    multi = tuple(replace(sample(str(i), feature=feature), next_px=341) for i in range(3))
+    singles = tuple(replace(sample(f"s-{i}", "single", feature), bank_tail_px=275) for i in range(3))
+    observer = LampObserver(VisionConfig(), (*multi, *singles))
+    for i in range(16):
+        edge = 690 - 24 * i
+        x = edge + 235
+        coins = tuple(Collectible("gold_coin", BBox(round(x + col * 19.35) - 8, 507,
+                                                   round(x + col * 19.35) + 8, 523))
+                      for _, col, _ in feature.coins)
+        send(observer, frame(i * .03, edge, 1800, (x,), coins=coins))
+
+    [row] = observer.summary()["encounters"]
+    assert row["prediction"] == "unknown"
+    assert row["open_cliff_checks"][-1] == [450, 319, 343]
+    assert observer.cliff_spacing() is None
+    assert lamp_eval._reevaluate(row, (*multi, *singles))["prediction"] == "unknown"
+
+    for checks in ([[450, 319]], [[450, 319, 318]], [[450, 319, float("inf")]],
+                   [[450, 319, True]], [[450, 319, 341]]):
+        replay = {**row, "open_cliff_checks": checks}
+        assert lamp_eval._reevaluate(replay, (*multi, *singles))["prediction"] == "unknown"
+    replay = {**row, "open_cliff_checks": [[450, 319, 340]]}
+    reevaluated = lamp_eval._reevaluate(replay, (*multi, *singles))
+    assert reevaluated["prediction_ms"] == 450
+    assert reevaluated["match_basis"] == ("coin_grid_open_cliff" if same_coin_pattern else "open_cliff_span")
+
+
+@pytest.mark.parametrize(("spacing_px", "narrow_contour", "hidden", "predicted"),
+                         [(720, False, False, True), (540, False, False, False),
+                          (720, True, False, False), (720, False, True, True)])
+def test_left_clipped_first_lamp_bounds_the_visible_span(spacing_px, narrow_contour, hidden, predicted):
+    cells = frozenset((x, y) for x in range(-9, 9) for y in (0, 4, 5, 6, 7, 8, 9))
+    pattern = frozenset(("gold_coin", x, 8) for x in (-4, -2, 0, 2, 4))
+    feature = LampFeature(235, 310, cells, pattern)
+    multi = tuple(replace(sample(str(i), feature=feature), next_px=spacing_px) for i in range(3))
+    single = replace(sample("s", "single", feature), bank_tail_px=435 if hidden else 451)
+    observer = LampObserver(VisionConfig(), (*multi, single))
+    for i in range(24):
+        edge = 690 - 24 * i
+        x = edge + 235
+        coins = tuple(Collectible("gold_coin", BBox(round(x + col * 19.35) - 8, 507,
+                                                   round(x + col * 19.35) + 8, 523))
+                      for _, col, _ in pattern)
+        lamps = () if hidden and 17 <= i <= 19 else (x,)
+        ts = frame(i * .03, edge, 1800, lamps, coins=coins)
+        if narrow_contour and i == 23:
+            [lamp] = ts.valid_chandeliers
+            lamp = replace(lamp, bbox=replace(lamp.bbox, x2=lamp.bbox.x2 - 14))
+            ts = replace(ts, valid_chandeliers=(lamp,), perception=replace(ts.perception, chandeliers=(lamp,)))
+        send(observer, ts)
+        if i < (22 if hidden else 23):
+            assert observer.cliff_spacing() is None
+
+    [row] = observer.summary()["encounters"]
+    assert (row["prediction"] == "multi") is predicted
+    if narrow_contour:
+        assert row["open_cliff_checks"][-1][0] < 690
+    elif hidden:
+        assert row["open_cliff_checks"][-1] == [660, 475, 520.5]
+    else:
+        assert row["open_cliff_checks"][-1] == [690, 498, 544.5]
+    assert lamp_eval._reevaluate(row, (*multi, single))["prediction"] == row["prediction"]
