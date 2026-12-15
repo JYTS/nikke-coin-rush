@@ -228,6 +228,10 @@ def _valid_actions(actions: tuple[RouteAction, ...]) -> bool:
     )
 
 
+def _before_landing(action: RouteAction, landing: float) -> bool:
+    return action.at_s < landing or (action.at_s == landing and action.kind == "release")
+
+
 def _eligible_checkpoints(route: ObservedRoute) -> tuple[RouteCheckpoint, ...]:
     evidence = route.evidence
     landing = evidence.landed_at_s
@@ -242,10 +246,13 @@ def _eligible_checkpoints(route: ObservedRoute) -> tuple[RouteCheckpoint, ...]:
     for point in route.checkpoints:
         if point.at_s >= landing:
             continue
-        suffix = [a for a in route.actions if point.at_s <= a.at_s < landing]
-        if point.query.phase != "approach" and (
-            not suffix or suffix[0].kind != "hook" or suffix[0].at_s != point.at_s
-        ):
+        suffix = [a for a in route.actions if point.at_s <= a.at_s and _before_landing(a, landing)]
+        if not suffix:
+            continue
+        if point.query.phase == "approach":
+            if suffix[0].kind != "jump":
+                continue
+        elif suffix[0].kind != "hook" or suffix[0].at_s != point.at_s:
             continue
         if len(suffix) % 2 == 0 and all(
             _ACTION_PAIRS.get(press.kind) == release.kind
@@ -306,7 +313,7 @@ class SuccessRouteIndex:
             candidates.append(RouteCandidate(
                 route.run_id, route.route_id, round(distance, 3), tuple(
                     RouteAction(a.kind, round(a.at_s - point.at_s, 4), a.feet_y, a.vy_px_s, a.lamp_px)
-                    for a in route.actions if point.at_s <= a.at_s < landing
+                    for a in route.actions if point.at_s <= a.at_s and _before_landing(a, landing)
                 ), round(landing - point.at_s, 4),
                 point.query.phase == "relay" or sum(a.kind == "hook" and a.at_s < landing for a in route.actions) >= 2,
                 route.evidence.reconstructed,
@@ -367,17 +374,16 @@ class _Shore:
         self.bank_seen = False
         self.bank_crossed = False
         self.lost_bank = False
+        self.next_edge: tuple[float, float] | None = None
         self.on_gap = False
         self.landed: float | None = None
         self.contact_frames = 0
 
     def observe(
         self, t: float, p: FramePerception, y: float | None, floor: bool, grounded: bool, cfg: VisionConfig,
+        speed: float | None = None,
     ) -> None:
-        if self.lost_bank or (self.bank_crossed and not floor):
-            self.lost_bank = True
-            self.landed = None
-            self.contact_frames = 0
+        if self.lost_bank:
             return
         ref = cfg.ref_player_x
         crossing_gap = next((g for g in p.cliffs if g.x1 < ref - 12 and g.x2 - g.x1 >= 30), None)
@@ -397,15 +403,44 @@ class _Shore:
                     self.bank_crossed = True
         if not self.bank_crossed:
             return
+        if not self._shore_continues(t, p.cliffs, floor, ref, speed):
+            self.lost_bank = True
+            self.landed = None
+            self.contact_frames = 0
+            return
         contact = (floor and y is not None and grounded
                    and cfg.floor_surface_y - 24 <= y <= cfg.floor_surface_y + 12)
         if contact:
             self.contact_frames += 1
             if self.landed is None:
                 self.landed = t
-        if not floor or (y is not None and y < cfg.floor_surface_y - 65):
+        if y is not None and y < cfg.floor_surface_y - 65:
             self.landed = None
             self.contact_frames = 0
+
+    def _shore_continues(
+        self, t: float, gaps: tuple[CliffSegment, ...], floor: bool, ref: int, speed: float | None,
+    ) -> bool:
+        if not floor or any(gap.x1 <= ref + 3 and gap.x2 > ref + 5 for gap in gaps):
+            return False
+        ahead = min((gap.x1 - ref for gap in gaps if gap.x1 > ref + 3), default=None)
+        if self.next_edge is None:
+            if ahead is not None:
+                self.next_edge = t, ahead
+            return True
+        previous_t, previous_edge = self.next_edge
+        # A short gap can pass the player entirely between two floor-positive frames.
+        dt = t - previous_t
+        max_travel = 1550 * dt + 12
+        min_travel = max(-8.0, (speed or 0) * 0.55 * dt - 12)
+        if ahead is not None and min_travel <= previous_edge - ahead <= max_travel:
+            self.next_edge = t, ahead
+            return True
+        earliest_edge = previous_edge - max_travel
+        if earliest_edge <= 0:
+            return False
+        self.next_edge = t, earliest_edge
+        return True
 
     def confirmed(self, t: float) -> bool:
         return (self.landed is not None and self.contact_frames >= 2
@@ -445,6 +480,10 @@ class _Scene:
             self.lift_at_s.append(self.active_hook)
             self.active_hook = None
 
+    def observe_shore(self, frame: _Observation, cfg: VisionConfig) -> None:
+        self.shore.observe(frame.t, frame.p, frame.y, frame.floor, frame.row.get("grounded") == "1", cfg,
+                           _number(frame.row.get("vx")))
+
     def observe(
         self, frame: _Observation, prev: _Observation | None, gap: CliffSegment | None, cfg: VisionConfig,
     ) -> None:
@@ -454,7 +493,6 @@ class _Scene:
         hp = _number(frame.row.get("hp_ratio"))
         if hp is not None:
             self.min_hp = hp if self.min_hp is None else min(self.min_hp, hp)
-        self.shore.observe(frame.t, frame.p, frame.y, frame.floor, frame.row.get("grounded") == "1", cfg)
         self.observe_motion(frame)
         t = frame.t - self.start
         speed = _number(frame.row.get("vx"))
@@ -531,8 +569,17 @@ def _extract_timeline(
         if not frame.playing:
             prev = None
             continue
+        if scene is not None:
+            scene.observe_shore(frame, cfg)
+            if scene.shore.lost_bank:
+                assert prev is not None
+                results.append(scene.result(run_id, start_index + len(results), "incomplete",
+                                            "bank_contact_lost", prev.t))
+                scene = None
+                recent_fall.clear()
         if scene is None and gap is not None and gap.x1 <= cfg.ref_player_x + 300:
             scene = _Scene(frame.t)
+            scene.observe_shore(frame, cfg)
         if scene is not None:
             scene.observe(frame, prev if not missing else None, gap, cfg)
             if not frame.floor and any(g.x1 < cfg.ref_player_x < g.x2 for g in frame.p.cliffs):
@@ -541,9 +588,9 @@ def _extract_timeline(
             else:
                 recent_fall.clear()
             landed = scene.shore.confirmed(frame.t)
-            if landed or scene.shore.lost_bank or len(scene.actions) >= _MAX_ACTIONS:
+            if landed or len(scene.actions) >= _MAX_ACTIONS:
                 outcome = "landed" if landed else "incomplete"
-                end = "sustained_landing" if landed else "bank_contact_lost" if scene.shore.lost_bank else "action_limit"
+                end = "sustained_landing" if landed else "action_limit"
                 results.append(scene.result(run_id, start_index + len(results), outcome, end, frame.t))
                 scene = None
                 recent_fall.clear()

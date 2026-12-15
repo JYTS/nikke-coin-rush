@@ -228,7 +228,7 @@ def test_crossing_a_short_bank_in_the_air_starts_a_separate_encounter():
     assert first.evidence.bank_crossed and first.outcome == "incomplete"
     assert first.evidence.end == "bank_contact_lost"
     assert len(remaining) == 1 and remaining[0].outcome == "landed"
-    assert remaining[0].evidence.landed_at_s == pytest.approx(0.16)
+    assert remaining[0].evidence.landed_at_s == pytest.approx(0.20)
 
 
 def test_approach_candidate_rejects_jump_release_with_unknown_press():
@@ -282,3 +282,55 @@ def test_output_directory_excludes_explicit_external_run(tmp_path, monkeypatch, 
     assert exc.value.code == 2
     assert "input run directories" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_floor_positive_samples_cannot_bridge_an_unobserved_short_cliff():
+    frames = _crossing()[:21]
+    bank = frames[-1]
+    frames[-1] = replace(bank, p=replace(bank.p, cliffs=(*bank.p.cliffs, CliffSegment(457, 537))))
+    for i in range(6):
+        frame = _frame(23 + i, None, 558, ground=True, contact=True)
+        frames.append(replace(frame, t=bank.t + 0.11 + 0.04 * i))
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    assert route.evidence.bank_crossed
+    assert route.outcome == "incomplete" and route.evidence.end == "bank_contact_lost"
+
+
+def test_approach_requires_jump_even_if_both_jump_edges_were_missing():
+    frames = [frame for i, frame in enumerate(_crossing()) if i not in (0, 3)]
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    assert route.outcome == "landed"
+    assert [a.kind for a in route.actions] == ["hook", "release"]
+    approach, hook = route.checkpoints
+    index = SuccessRouteIndex((route,))
+    assert index.query(approach.query, before_group="20261215-221741").status == "fallback"
+    assert index.query(hook.query, before_group="20261215-221741").candidates
+
+
+def test_recorded_hook_release_at_landing_closes_the_old_hook():
+    frames = _crossing()
+    for i in range(14, 23):
+        frame = frames[i]
+        row = {**frame.row, "reason": "grapple_release" if i == 22 else "grapple_hold",
+               "space_down": "0" if i == 22 else "1"}
+        frames[i] = replace(frame, row=row)
+    (route,) = _extract_timeline(frames, _RUN, _CFG, "")
+    point = route.checkpoints[0]
+    (candidate,) = SuccessRouteIndex((route,)).query(point.query, before_group="20261215-221741").candidates
+    assert candidate.actions[-1].kind == "release"
+    assert candidate.actions[-1].at_s == candidate.landing_in_s
+
+
+def test_hook_on_the_first_frame_of_the_second_gap_goes_to_that_encounter():
+    frames = _crossing()[:22]
+    gap = CliffSegment(372, 908)
+    frames.extend([
+        _frame(22, gap, 398, reason="grapple_chandelier", down=True),
+        _frame(23, gap, 431, reason="grapple_hold", down=True),
+        _frame(24, gap, 461, reason="grapple_release"),
+    ])
+    first, second = _extract_timeline(frames, _RUN, _CFG, "")
+    assert first.evidence.end == "bank_contact_lost"
+    assert [a.kind for a in first.actions] == ["jump", "jump_release", "hook", "release"]
+    assert [a.kind for a in second.actions] == ["hook", "release"]
+    assert second.actions[0].at_s == second.checkpoints[0].at_s == 0.0
