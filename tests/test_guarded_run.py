@@ -12,7 +12,7 @@ from coinrush.config import AppConfig
 from tests.test_bot_runner import _win
 
 
-@pytest.mark.parametrize("change", ["source", "layout", "configuration"])
+@pytest.mark.parametrize("change", ["source", "layout", "success_routes", "configuration"])
 def test_guarded_version_and_configuration_pins(tmp_path, monkeypatch, change):
     source = tmp_path / "src" / "coinrush" / "bot" / "guarded_run.py"
     source.parent.mkdir(parents=True)
@@ -27,10 +27,15 @@ def test_guarded_version_and_configuration_pins(tmp_path, monkeypatch, change):
 
     if change == "source":
         source.write_text("changed_source", encoding="utf-8")
-    elif change == "layout":
-        library = tmp_path / "build" / "lamp-layouts.json"
+    elif change in ("layout", "success_routes"):
+        library = tmp_path / "build" / {"layout": "lamp-layouts.json", "success_routes": "success-routes.json"}[change]
         library.parent.mkdir()
         library.write_text("{}", encoding="utf-8")
+        if change == "success_routes":
+            with pytest.raises(ValueError, match="不同"):
+                guarded_run.verify_guarded_build(cfg, build_hash, config_hash)
+            build_hash = guarded_run.guarded_build_sha256()
+            library.write_text('{"routes":[]}', encoding="utf-8")
     else:
         cfg.bot = replace(cfg.bot, enable_human_jitter=not cfg.bot.enable_human_jitter)
     with pytest.raises(ValueError, match="不同"):

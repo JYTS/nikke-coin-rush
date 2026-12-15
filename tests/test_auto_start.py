@@ -16,6 +16,7 @@ from coinrush.bot import BotConfig, BotPolicy, PerceptionTracker
 from coinrush.bot import flight_log, runner as runner_module
 from coinrush.bot.auto_start import AutoStartBatch
 from coinrush.bot.guarded_run import GuardedRestartMouse, GuardedSingleRun
+from coinrush.bot.guarded_vision import GuardedSceneEvidence
 from coinrush.bot.runner import BotRunner
 from coinrush.config import AppConfig, HumanizerConfig
 from coinrush.hotkeys import HotkeyListener
@@ -84,12 +85,14 @@ class ScriptedGame:
         rush_b[264, 800] = (200, 200, 200)
         game_over = _blank_frame()
         _draw_hud(game_over, hp_frac=0.0)
+        hud_only = _blank_frame()
+        _draw_hud(hud_only, hp_frac=0.50)
         flash = _blank_frame()
         flash[:, 372:908] = 248
         rush_flash = fresh_play.copy()
         cv2.rectangle(rush_flash, (480, 280), (800, 610), (20, 140, 245), -1)
         self.frames = {
-            "game_over": game_over, "unknown": _blank_frame(), "flash": flash,
+            "game_over": game_over, "hud_only": hud_only, "unknown": _blank_frame(), "flash": flash,
             "countdown": countdown, "playing": _jump_frame(), "fresh": fresh_play,
             "rush_a": rush_a, "rush_b": rush_b, "rush_flash": rush_flash,
             "settle": _settle_frame(), "paused": _pause_frame(), "low_hp": low_hp,
@@ -536,6 +539,57 @@ def test_guarded_timeout_returns_without_waiting_for_stalled_call(run_batch, cap
     assert len(mouse.moves) == 1
     assert not saved
     assert reason in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("check", ["is_settlement_ready", "is_restart_button_at", "guarded_scene_evidence"])
+def test_guarded_visual_gate_is_bounded_before_dispatch(run_batch, monkeypatch, check):
+    unblock = Event()
+    blocked_at = []
+
+    def stalled(*_args):
+        blocked_at.append(monotonic())
+        unblock.wait(2.0)
+        return True
+
+    def after_run(game):
+        try:
+            assert monotonic() - blocked_at[0] < 0.8
+            assert not game.capture_closed.is_set()
+        finally:
+            unblock.set()
+            assert game.capture_closed.wait(0.5)
+
+    monkeypatch.setattr(runner_module, check, stalled)
+    game, mouse, _, saved = run_batch(
+        [*_guarded_opening(), Step("hud_only", advance=0.125), Step()],
+        guarded_seconds=15, expected_code=1, after_run=after_run,
+    )
+    if check == "guarded_scene_evidence":
+        assert mouse.events == [(2, False), (2, True)]
+        assert game.key_frames == [(4, False), (5, True)]
+    else:
+        assert not (mouse.moves or mouse.events or game.key_frames)
+    assert not saved
+
+
+@pytest.mark.parametrize("last_screen", ["settle", "unknown"])
+def test_guarded_fall_stops_all_input_and_keeps_readable_settlement(run_batch, monkeypatch, tmp_path, last_screen):
+    monkeypatch.setattr(
+        runner_module, "guarded_scene_evidence",
+        lambda _canvas, perc, *_args: GuardedSceneEvidence(full_hud=True, confirmed_fall=not perc.player.detected),
+    )
+    game, mouse, _, saved = run_batch(
+        [
+            *_guarded_opening(), Step("hud_only", advance=0.125),
+            Step("fresh", advance=0.125), Step(last_screen, advance=0.125),
+        ],
+        guarded_seconds=15, expected_code=3 if last_screen == "settle" else 1, real_save=True,
+    )
+    assert game.index == 7
+    assert game.key_frames == [(4, False), (5, True)]
+    assert len(mouse.moves) == 1
+    assert bool(saved) == (last_screen == "settle")
+    assert len(list(tmp_path.glob("runs/*/settlement.png"))) == (1 if last_screen == "settle" else 0)
 
 
 def test_guarded_fails_when_key_release_stays_blocked(run_batch, capsys):

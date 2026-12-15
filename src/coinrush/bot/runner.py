@@ -35,6 +35,7 @@ from coinrush.bot.flight_log import (
     save_settlement_image,
 )
 from coinrush.bot.guarded_run import GuardedSingleRun, GuardedWork, GuardedWorkStopped
+from coinrush.bot.guarded_vision import GuardedSceneEvidence, guarded_scene_evidence
 from coinrush.bot.pickup_stats import PickupStats
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.run_stats import (
@@ -165,24 +166,43 @@ class BotRunner:
             return self._capture.grab_playfield_canvas(*args)
         return work.call(partial(self._capture.grab_playfield_canvas, *args), "游戏画面采集")
 
-    def _analyze_frame(self, canvas: np.ndarray, work: GuardedWork | None) -> FramePerception:
-        if work is None:
-            return self._detector.analyze(canvas)
-        return work.call(partial(self._detector.analyze, canvas), "游戏画面识别")
+    def _analyze_guarded_frame(
+        self, canvas: np.ndarray, work: GuardedWork, guarded: GuardedSingleRun, t: float,
+        *, click: bool = False,
+    ) -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
+        previous = guarded.recent_visible_play(t)
+        playing, has_fallen = guarded.playing, guarded.has_fallen
+
+        def analyze() -> tuple[FramePerception, bool, GuardedSceneEvidence | None]:
+            perc = self._detector.analyze(canvas)
+            ready = (
+                perc.state == GameState.SETTLEMENT and not perc.is_transition
+                and is_settlement_ready(canvas, self._cfg.vision)
+            )
+            if ready and click:
+                ready = is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
+            evidence = None
+            if (
+                playing and perc.state == GameState.PLAYING and not perc.is_transition
+                and (not perc.player.detected or has_fallen)
+            ):
+                evidence = guarded_scene_evidence(canvas, perc, previous, self._cfg.vision)
+            return perc, ready, evidence
+
+        return work.call(analyze, "游戏画面识别")
 
     def _confirm_guarded_click(
         self, window: WindowInfo, guarded: GuardedSingleRun, work: GuardedWork | None,
     ) -> bool:
+        if work is None:
+            guarded.abort("缺少单局识别监护")
+            return False
         canvas = self._grab_frame(window.client_rect_screen, work)
         t = time.perf_counter()
         if canvas is None:
             guarded.abort("点击前无法重新捕获结算画面")
             return False
-        perc = self._analyze_frame(canvas, work)
-        ready = (
-            perc.state == GameState.SETTLEMENT and not perc.is_transition
-            and is_settlement_ready(canvas, self._cfg.vision) and is_restart_button_at(canvas, _RESTART_X, _RESTART_Y)
-        )
+        _, ready, _ = self._analyze_guarded_frame(canvas, work, guarded, t, click=True)
         return (
             guarded.window(time.perf_counter(), window.client_rect_screen) is not None
             and guarded.authorize_click(t, ready)
@@ -689,7 +709,11 @@ class BotRunner:
                         continue
 
                     now_t = time.perf_counter()
-                    perc = self._analyze_frame(canvas, work)
+                    if guarded is not None and work is not None:
+                        perc, guarded_ready, evidence = self._analyze_guarded_frame(canvas, work, guarded, now_t)
+                    else:
+                        perc = self._detector.analyze(canvas)
+                        guarded_ready, evidence = False, None
                     raw_player = perc.player
                     if self._hk.stop_event.is_set():
                         self._ctrl.release_all()
@@ -757,14 +781,24 @@ class BotRunner:
                             cached_win = None
                             self._active_hwnd_box[0] = 0
                             continue
-                        batch_ready = (
-                            perc.state == GameState.SETTLEMENT and not perc.is_transition
-                            and is_settlement_ready(canvas, vcfg)
-                        )
+                        if guarded is not None:
+                            batch_ready = guarded_ready
+                        else:
+                            batch_ready = (
+                                perc.state == GameState.SETTLEMENT and not perc.is_transition
+                                and is_settlement_ready(canvas, vcfg)
+                            )
                         was_playing = batch.playing
                         was_in_rush_transition = guarded is not None and guarded.in_rush_transition
-                        if not batch.observe(now_t, perc, batch_ready):
+                        if guarded is None:
+                            frame_allowed = batch.observe(now_t, perc, batch_ready)
+                        else:
+                            frame_allowed = guarded.observe(now_t, perc, batch_ready, evidence)
+                        if not frame_allowed:
                             frame_released = self._ctrl.release_all()
+                            if guarded is not None and guarded.has_fallen and not frame_released:
+                                guarded.abort("确认坠落后未能释放所有已按下的输入")
+                                break
                             if guarded is not None and guarded.in_rush_transition and not was_in_rush_transition:
                                 if not frame_released:
                                     guarded.abort("RUSH 转场时未能释放所有已按下的输入")
@@ -1042,7 +1076,7 @@ class BotRunner:
                     elif perc.state == GameState.GAME_OVER_PENDING and run.active:
                         settlement_ready_t = None
                         run.observe_game_over(canvas, ts, dec, grab_ms, actual_down, raw_player=raw_player)
-                    elif perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
+                    elif guarded is None and perc.state == GameState.SETTLEMENT and run.active and (batch is None or batch_ready):
                         if not pending_settlement:
                             pending_settlement = True
                             pending_settlement_t0 = now_t
@@ -1051,7 +1085,7 @@ class BotRunner:
                         if batch_ready or is_settlement_ready(canvas, vcfg):
                             _submit_pending_run()
                     elif (
-                        perc.state == GameState.SETTLEMENT and not perc.is_transition
+                        guarded is None and perc.state == GameState.SETTLEMENT and not perc.is_transition
                         and not run.active and lamps is not None and is_settlement_ready(canvas, vcfg)
                     ):
                         # A pause card can briefly look like the settlement screen.

@@ -14,6 +14,7 @@ import time
 from typing import TypeVar
 
 from coinrush.bot.auto_start import COUNTDOWN_MAX_GAP_S, update_countdown_evidence
+from coinrush.bot.guarded_vision import GuardedSceneEvidence
 from coinrush.config import AppConfig
 from coinrush.input import MouseBackend
 from coinrush.vision.types import FramePerception, GameState
@@ -29,13 +30,14 @@ def guarded_config_sha256(cfg: AppConfig) -> str:
 
 
 def guarded_build_sha256() -> str:
-    """Fingerprint the startup entry, package source, and optional local layout input."""
+    """Fingerprint the startup entry, package source and optional strategy inputs."""
     repo = Path(__file__).resolve().parents[3]
     package = repo / "src" / "coinrush"
     paths = [repo / "run.py", repo / "pyproject.toml", *package.rglob("*.py")]
-    library = repo / "build" / "lamp-layouts.json"
-    if library.is_file():
-        paths.append(library)
+    for name in ("lamp-layouts.json", "success-routes.json"):
+        library = repo / "build" / name
+        if library.is_file():
+            paths.append(library)
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(path.relative_to(repo).as_posix().encode("utf-8") + b"\0")
@@ -52,7 +54,7 @@ def verify_guarded_build(cfg: AppConfig, build_sha256: str, config_sha256: str) 
     except OSError as exc:
         raise ValueError("无法读取单局保护入口的本地版本文件") from exc
     if current != build_sha256.lower():
-        raise ValueError("当前源码、入口或布局库与已核验版本不同")
+        raise ValueError("当前源码、入口或策略数据与已核验版本不同")
 
 
 class GuardedSingleRun:
@@ -86,7 +88,10 @@ class GuardedSingleRun:
         self._finish_lock = Lock()
         self._rush_phase = False
         self._rush_transition_at: float | None = None
+        self._rush_recovery_phase: bool | None = None
         self._rush_recovery_frames = 0
+        self._last_visible_play: tuple[float, FramePerception] | None = None
+        self.has_fallen = False
         self.monitor_join_failed = False
         self.playing = False
         self.completed_runs = 0
@@ -102,6 +107,12 @@ class GuardedSingleRun:
     @property
     def in_rush_transition(self) -> bool:
         return self._rush_transition_at is not None
+
+    def recent_visible_play(self, t: float) -> FramePerception | None:
+        last = self._last_visible_play
+        if last is not None and t - last[0] <= self.MAX_FRAME_GAP_S:
+            return last[1]
+        return None
 
     def abort(self, reason: str) -> None:
         with self._finish_lock:
@@ -269,7 +280,9 @@ class GuardedSingleRun:
         if not sent:
             self.abort("重新开始点击失败")
 
-    def observe(self, t: float, perc: FramePerception, ready: bool) -> bool:
+    def observe(
+        self, t: float, perc: FramePerception, ready: bool, evidence: GuardedSceneEvidence | None = None,
+    ) -> bool:
         self._input_t = None
         if self.stop_reason(t) is not None:
             return False
@@ -281,6 +294,8 @@ class GuardedSingleRun:
 
         state = perc.state
         visible_play = state == GameState.PLAYING and perc.player.detected and not perc.is_transition
+        if visible_play and self._terminal_since is None:
+            self._last_visible_play = (t, perc)
         if not self.playing:
             if state == GameState.COUNTDOWN:
                 self._saw_countdown = True
@@ -308,19 +323,32 @@ class GuardedSingleRun:
                         self.completed_runs = 1
                         self._finished = "本局已结算"
             return True
+        if evidence is not None:
+            if (self.has_fallen or evidence.confirmed_fall) and state == GameState.PLAYING and evidence.full_hud:
+                if self._terminal_since is None:
+                    self._terminal_since = t
+                self.has_fallen = True
+                self._rush_transition_at = None
+                return False
+
+        rush_flash = perc.is_rush_transition or (evidence is not None and evidence.rush_flash)
+        rush_roll = evidence is not None and evidence.rush_roll
         if self._terminal_since is None and (
-            perc.is_rush_transition or self.in_rush_transition
+            rush_flash or rush_roll or self.in_rush_transition
             or (visible_play and perc.is_rush != self._rush_phase)
         ):
             if self._rush_transition_at is None:
                 self._rush_transition_at = t
-            if perc.is_rush_transition:
+                self._rush_recovery_phase = perc.is_rush if rush_roll else not self._rush_phase
+            if rush_flash or rush_roll:
+                if rush_flash:
+                    self._rush_recovery_phase = not self._rush_phase
                 self._rush_recovery_frames = 0
                 return False
             if not visible_play:
                 self.abort("RUSH 转场期间出现无法识别的画面")
                 return False
-            if perc.is_rush == self._rush_phase:
+            if perc.is_rush != self._rush_recovery_phase:
                 self._rush_recovery_frames = 0
                 return False
             self._rush_recovery_frames += 1
@@ -328,6 +356,7 @@ class GuardedSingleRun:
                 return False
             self._rush_phase = perc.is_rush
             self._rush_transition_at = None
+            self._rush_recovery_phase = None
             self._rush_recovery_frames = 0
         if not visible_play or self._terminal_since is not None:
             self.abort("检测到异常画面或本局已离开连续游戏状态")
