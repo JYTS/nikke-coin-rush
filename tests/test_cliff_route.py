@@ -503,16 +503,16 @@ def test_default_strategy_uses_real_forecaster_to_wait_then_jump():
     assert first_presses[1][0] > first_presses[0][0]
 
 
-def _terminal_frame(tick, *, bank=315.0, visible=True):
+def _terminal_frame(tick, *, bank=315.0, distance=46.0, speed=_SPEED, visible=True):
     back = (8 - tick) * _DT
-    distance = 32.0 + _SPEED * back
+    distance += speed * back
     y = 298.0 - 405.0 * back + 1700.0 * back**2
     vy = 405.0 - 3400.0 * back
     ts = _frame(tick, y, vy, -450.0, (_lamp(distance),) if visible else ())
     # The rolling box can report feet below the ordinary aiming gate while
     # the silhouette center still follows a continuous physical trajectory.
     return replace(ts, eff_feet_y=y - 23.0, perception=replace(
-        ts.perception, cliffs=(CliffSegment(_VISION.playfield_x1 + 4, round(_REF + bank + _SPEED * back)),),
+        ts.perception, cliffs=(CliffSegment(_VISION.playfield_x1 + 4, min(_RIGHT, round(_REF + bank + speed * back))),),
     ))
 
 
@@ -563,7 +563,7 @@ def test_terminal_short_hook_uses_current_lamp_and_standard_input_state(forecast
     assert active.step(paused) == ActionDecision(False, "IDLE", "not_playing")
 
 
-@pytest.mark.parametrize("guard", ["cooldown", "enough_margin", "prediction_only", "hidden_bank",
+@pytest.mark.parametrize("guard", ["cooldown", "enough_margin", "borderline_margin", "prediction_only", "hidden_bank",
                                     "untrusted_scroll", "lamp_contour", "observer_error"])
 def test_terminal_short_hook_preserves_baseline_when_evidence_is_inadequate(forecast, monkeypatch, guard):
     def prediction(ts):
@@ -581,12 +581,12 @@ def test_terminal_short_hook_preserves_baseline_when_evidence_is_inadequate(fore
     forecast(prediction)
     base, active = _released_terminal_policy(None), _released_terminal_policy(True)
     start = 6 if guard == "lamp_contour" else 3
+    bank = {"enough_margin": 246.0, "borderline_margin": 287.0}.get(guard, 315.0)
     for tick in range(start, 8):
-        ts = _terminal_frame(tick, bank=246.0 if guard == "enough_margin" else 315.0)
+        ts = _terminal_frame(tick, bank=bank)
         assert active.step(ts) == base.step(ts)
 
-    ts = _terminal_frame(8, bank=246.0 if guard == "enough_margin" else 315.0,
-                         visible=guard != "prediction_only")
+    ts = _terminal_frame(8, bank=bank, visible=guard != "prediction_only")
     if guard == "cooldown":
         active._grapple_release_t = base._grapple_release_t = ts.t - 0.035
     if guard == "lamp_contour":
@@ -603,6 +603,9 @@ def test_terminal_short_hook_preserves_baseline_when_evidence_is_inadequate(fore
     if guard == "enough_margin":
         assert plan.reason == "landing_margin_sufficient"
         assert plan.landing_margin_px > 0.0
+    elif guard == "borderline_margin":
+        assert plan.reason == "landing_margin_uncertain"
+        assert plan.landing_margin_px < 0.0
     elif guard == "prediction_only":
         assert plan.reason == "landing_await_visible_lamp"
         assert plan.target_px == 160.0
@@ -671,3 +674,29 @@ def test_terminal_independent_lamp_confirmation_checks_actual_scroll(forecast, m
     assert observed == ([(lamp,)] if moving else [()])
     if not moving:
         assert not decision.desired_space_down
+
+
+
+@pytest.mark.parametrize(("distance", "speed", "bank", "hooks"), [
+    pytest.param(18.0, _SPEED, 315.0, False, id="lamp-behind-forward-hand-at-extension"),
+    pytest.param(42.0, 1350.0, 445.0, False, id="fast-scroll-closes-same-lamp-window"),
+    pytest.param(42.0, _SPEED, 315.0, True, id="same-distance-with-room-to-extend"),
+])
+def test_terminal_hook_requires_room_for_a_forward_hand_after_input_lag(forecast, distance, speed, bank, hooks):
+    forecast(lambda ts: replace(_terminal_forecast(ts), speed_px_s=speed))
+    base, shadow, active = (_released_terminal_policy(mode) for mode in (None, False, True))
+    for tick in range(3, 8):
+        ts = _terminal_frame(tick, bank=bank, distance=distance, speed=speed)
+        assert active.step(ts) == shadow.step(ts) == base.step(ts)
+
+    ts = _terminal_frame(8, bank=bank, distance=distance, speed=speed)
+    ordinary = base.step(ts)
+    assert not ordinary.desired_space_down
+    assert shadow.step(ts) == ordinary
+    assert active.step(ts).desired_space_down is hooks
+    if hooks:
+        assert active.last_cliff_plan.reason == "landing_short_hook"
+        assert active.last_cliff_plan == replace(shadow.last_cliff_plan, applied=True)
+    else:
+        assert active.last_cliff_plan.reason == "landing_margin_short"
+        assert active.last_cliff_plan == shadow.last_cliff_plan

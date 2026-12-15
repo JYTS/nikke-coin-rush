@@ -37,6 +37,10 @@ _SHORT_HOOK_MIN_PX = 12.0
 _SHORT_HOOK_MAX_PX = 112.0
 _SHORT_HOOK_CONTACT_S = 0.074
 _SHORT_HOOK_LAG_PAD_S = 0.007
+_SHORT_HOOK_EXTENSION_RESERVE_S = 0.004
+_SHORT_HOOK_FORWARD_HAND_PX = 45.0
+_SHORT_HOOK_INSET_PX = 2.0
+_LANDING_HEIGHT_RESERVE_PX = 12.0
 _MIN_LAMP_BANK_PX = 118.0
 
 
@@ -650,13 +654,14 @@ class CliffRoutePlanner:
             return None, None
         margin = flight.landing_margin_px(bank, speed) if flight is not None else None
         measured = frame.measured_descent
+        bank_eta = bank / self._fast_speed(speed)
         if margin is None:
             # Only use the short descent fit when the visible bank is late
             # even at the fast end of the measured scroll speed.
             if measured is None:
                 return None, None
-            y_at_bank, _ = self._fall(*measured, bank / self._fast_speed(speed))
-            if y_at_bank < frame.ts.floor_y + 5.0:
+            y_at_bank, _ = self._fall(*measured, bank_eta)
+            if y_at_bank < frame.ts.floor_y + _LANDING_HEIGHT_RESERVE_PX:
                 return None, None
 
         def plan(
@@ -670,8 +675,11 @@ class CliffRoutePlanner:
                 flight_samples=flight.samples if margin is not None else 0,
             )
 
-        if margin is not None and margin >= 0.0:
-            return plan("baseline", "shore", "landing_margin_sufficient", bank), None
+        if margin is not None:
+            if margin >= 0.0:
+                return plan("baseline", "shore", "landing_margin_sufficient", bank), None
+            if flight.predict_y(bank_eta) < frame.ts.floor_y + _LANDING_HEIGHT_RESERVE_PX:
+                return plan("baseline", "shore", "landing_margin_uncertain", bank), None
 
         # Probe the second input frame as an advisory window, including when
         # the release cooldown prevents any shot on this frame.
@@ -711,19 +719,30 @@ class CliffRoutePlanner:
             replace(cfg, grapple_input_lag_s=max(0.0, cfg.grapple_input_lag_s - _SHORT_HOOK_LAG_PAD_S)),
             replace(cfg, grapple_input_lag_s=cfg.grapple_input_lag_s + _SHORT_HOOK_LAG_PAD_S),
         )
+        fast_speed = self._fast_speed(speed)
+        extension_s = _SHORT_HOOK_EXTENSION_RESERVE_S
+        first_reach_s = delay + lags[-1].grapple_input_lag_s + extension_s
+        # The more forward hand seen with a steep claw leaves less room on
+        # the right of the lamp. Reserve extension time after the late input,
+        # moving the lamp at the fast end of the measured scroll.
+        claw_x = (self._ref_x + max(cfg.grapple_hand_dx_px, _SHORT_HOOK_FORWARD_HAND_PX)
+                  + cfg.grapple_claw_vx_px_s * extension_s)
         for lamp in frame.lamps:
             distance = lamp.dist_px - speed * delay
-            if not lo <= distance <= hi:
+            width = max(_LAMP_WIDTH, lamp.bbox.w)
+            right = lamp.bbox.x2 - 0.12 * width - _SHORT_HOOK_INSET_PX
+            if not lo <= distance <= hi or right - fast_speed * first_reach_s < claw_x:
                 continue
             # These are short casts across the still-visible right half of a
             # lamp. A left crop cannot extend the hitbox towards the claw.
             if all(
                 (hit := _ray_chandelier_contact(
                     y + sign * (5.0 + 45.0 * delay), vy + sign * 75.0, scroll, self._ref_x,
-                    _move_lamp(lamp, scroll * delay), config, 420.0, catch_top_ratio=0.12, inset_px=2.0,
+                    _move_lamp(lamp, scroll * delay), config, 420.0,
+                    catch_top_ratio=0.12, inset_px=_SHORT_HOOK_INSET_PX,
                 )) is not None and hit <= _SHORT_HOOK_CONTACT_S
                 for config in lags
-                for scroll in (self._slow_speed(speed), self._fast_speed(speed))
+                for scroll in (self._slow_speed(speed), fast_speed)
                 for sign in (-1, 1)
             ):
                 return lamp
