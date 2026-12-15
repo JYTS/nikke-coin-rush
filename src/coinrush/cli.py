@@ -1036,6 +1036,21 @@ def cmd_lamp_eval(
     return 0
 
 
+def cmd_cliff_rebuild(
+    cfg: AppConfig, run_dirs: list[Path], recordings_dir: Path | None, through: str | None, json_output: bool,
+) -> int:
+    from coinrush.sim.cliff_rebuild import rebuild_cliffs, select_runs, summarize
+
+    try:
+        dirs = select_runs(recordings_dir or Path(cfg.recording.dir), run_dirs, through)
+        report = rebuild_cliffs(dirs, cfg.vision, cfg.bot)
+    except (OSError, ValueError) as exc:
+        print(f"[错误] 跨崖重建失败。{exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) if json_output else summarize(report))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coinrush",
@@ -1101,6 +1116,12 @@ def build_parser() -> argparse.ArgumentParser:
     lamp_p.add_argument("--json", action="store_true", help="输出含逐段观察和拒判原因的 JSON")
     lamp_p.add_argument("--export", type=Path, help="导出版本化吊灯库到新的 JSON 文件")
 
+    rebuild_p = sub.add_parser("cliff-rebuild", help="只读重建历史跨崖数值场景")
+    rebuild_p.add_argument("run_dirs", nargs="*", type=Path, help="可指定一个或多个跑局目录")
+    rebuild_p.add_argument("--recordings-dir", type=Path, help="录制根目录，默认使用配置")
+    rebuild_p.add_argument("--through", help="纳入截至指定本地时刻的跑局（YYYYMMDD-HHMMSS，含该时刻）")
+    rebuild_p.add_argument("--json", action="store_true", help="仅向标准输出写入 JSON")
+
     fe_p = sub.add_parser("fault-eval", help="离线回放历史实机黑匣子错题集，校验核心故障是否回归")
     fe_p.add_argument("run_dirs", nargs="*", help="可选：指定一个或多个跑局目录（默认扫描 recordings/runs）")
     fe_p.add_argument("--last", type=int, default=None, help="默认扫描全部，指定时仅评估最近 N 局")
@@ -1116,7 +1137,7 @@ def build_parser() -> argparse.ArgumentParser:
     se_p.add_argument("--no-jitter", action="store_true", help="关闭策略拟人抖动")
     se_p.add_argument("--scoring", action="store_true", help="加入道具和 Coin Rush，输出离线收益估算")
 
-    from coinrush.sim import lamp_hook_study, lamp_routes
+    from coinrush.sim import cliff_search, lamp_hook_study, lamp_routes
 
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument(
@@ -1136,6 +1157,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--lamp-library", type=Path, help="为 --planner-study 或 --hook-study 加载指定的历史样本库",
     )
     lr_p.add_argument("--json", action="store_true", help="输出各配对的参数和结果")
+
+    cs_p = sub.add_parser("cliff-search", help="离线搜索跨崖起跳、出钩和松手时机")
+    cs_p.add_argument("--cases-json", type=Path, help="加载 cliff-rebuild 输出的场景")
+    cs_p.add_argument("--case", action="append", help="按名称筛选场景，可重复指定")
+    cs_p.add_argument("--lamp-count", type=int, choices=range(2, 9), action="append", help="按灯数筛选，可重复指定")
+    cs_p.add_argument("--train-seed", type=int, action="append", help="训练种子，可重复指定")
+    cs_p.add_argument("--val-seed", type=int, action="append", help="留出验证种子，可重复指定")
+    cs_p.add_argument(
+        "--launch", type=int, choices=cliff_search.LAUNCH_SPEEDS, help="统一替换仿真假定的自动脱爪上抛速度（px/s）",
+    )
+    cs_p.add_argument("--lamp-library", type=Path, help="为动态策略对照加载指定的历史样本库")
+    cs_p.add_argument("--json", action="store_true", help="输出逐场配对、接灯和前缀核验结果")
 
     rr_p = sub.add_parser("rush-routes", help="在固定合成 RUSH 段配对比较三种策略模式")
     rr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
@@ -1161,6 +1194,17 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     )
     if dpi_status is not None:
         logging.getLogger(__name__).debug("DPI init status: %s", dpi_status)
+
+    if args.command == "cliff-search":
+        from coinrush.sim.cliff_search import show
+
+        try:
+            return show(
+                args.cases_json, args.case, args.lamp_count, args.train_seed, args.val_seed, args.lamp_library, args.json,
+                launch_px_s=args.launch,
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
 
     if args.command == "rush-routes":
         from coinrush.sim.rush_routes import RushPlannerUnavailableError, show_rush_routes
@@ -1239,6 +1283,8 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
         )
     if args.command == "lamp-eval":
         return cmd_lamp_eval(cfg, args.recordings_dir, args.through, args.last, args.json, args.export)
+    if args.command == "cliff-rebuild":
+        return cmd_cliff_rebuild(cfg, args.run_dirs, args.recordings_dir, args.through, args.json)
     if args.command == "fault-eval":
         return cmd_fault_eval(
             cfg, args.run_dirs, args.last, args.seed, args.no_jitter, args.through, verbose=args.verbose,
