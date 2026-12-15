@@ -632,7 +632,8 @@ class CliffRoutePlanner:
     ) -> bool:
         return len(recent) == 2 and all(
             _MIN_FRAME_S <= now - sample.t <= 2.0 * _MAX_FRAME_S
-            and any(abs(other.bbox.x2 - lamp.bbox.x2 - speed * (now - sample.t)) <= 7.0
+            and any(other.bbox.x2 > lamp.bbox.x2
+                    and abs(other.bbox.x2 - lamp.bbox.x2 - speed * (now - sample.t)) <= 7.0
                     and abs(other.bbox.y1 - lamp.bbox.y1) <= 6 and abs(other.bbox.y2 - lamp.bbox.y2) <= 6
                     and other.bbox.w >= 96 and _has_lamp_shape(other.bbox, full=False)
                     for other in sample.valid_chandeliers)

@@ -1060,8 +1060,8 @@ class BotPolicy:
                     has_target_ch = aimed_lamp is not None
                 else:
                     has_target_ch = False
-                route_wait = False
-                added_hook = False
+                route_wait_suggested = False
+                route_target = None
                 if route_frame is not None and height_ok:
                     try:
                         plan, target = self._cliff_route.air_plan(route_frame, aimed_lamp, hook_ready_s)
@@ -1070,16 +1070,21 @@ class BotPolicy:
                         route_frame = landing_plan = landing_target = None
                     else:
                         self._last_cliff_plan = plan
-                        if self._lamp_planning_active and plan is not None:
-                            route_wait = plan.action == "wait" and has_target_ch
-                            if target is not None and not has_target_ch:
-                                aimed_lamp, has_target_ch = target, True
-                                added_hook = True
-                if landing_plan is not None and not (added_hook or route_wait):
+                        route_wait_suggested = plan is not None and plan.action == "wait" and has_target_ch
+                        if not has_target_ch:
+                            route_target = target
+
+                # Select the same recommendation in both modes before
+                # deciding whether it may affect the key on this frame.
+                if landing_plan is not None and route_target is None and not route_wait_suggested:
                     self._last_cliff_plan = landing_plan
-                    if self._lamp_planning_active and landing_target is not None and not has_target_ch:
-                        aimed_lamp, has_target_ch = landing_target, True
-                        added_hook = True
+                    if not has_target_ch:
+                        route_target = landing_target
+
+                route_wait = self._lamp_planning_active and route_wait_suggested
+                added_hook = self._lamp_planning_active and route_target is not None
+                if added_hook:
+                    aimed_lamp, has_target_ch = route_target, True
                 added_laser_hook = False
                 if laser_handoff and laser_window is not None and not has_target_ch and self._last_cliff_plan is None:
                     self._last_cliff_plan, target = laser_window

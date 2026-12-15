@@ -608,3 +608,66 @@ def test_terminal_short_hook_preserves_baseline_when_evidence_is_inadequate(fore
         assert plan.target_px == 160.0
     elif guard == "observer_error":
         assert plan.reason == "planner_error"
+
+
+
+def test_terminal_diagnosis_keeps_the_same_actionable_route_plan_in_both_modes(forecast, monkeypatch):
+    forecast(lambda ts: _Forecast(
+        bank_px=390.0, open_cliff=False, visible=ts.valid_chandeliers,
+        observed_lamps=len(ts.valid_chandeliers),
+    ))
+    base, shadow, active = (_released_terminal_policy(mode) for mode in (None, False, True))
+    terminal_calls = []
+
+    def landing_diagnosis(frame, _ready_s):
+        terminal_calls.append(frame.ts.t)
+        return CliffPlan("baseline", "unknown", "landing_margin_short"), None
+
+    for policy in (shadow, active):
+        monkeypatch.setattr(policy._cliff_route, "landing_plan", landing_diagnosis)
+
+    def frame(tick):
+        ts = _air(tick)
+        return replace(ts, perception=replace(ts.perception, cliffs=(CliffSegment(_REF - 150, _REF + 390),)))
+
+    first = frame(0)
+    assert active.step(first) == shadow.step(first) == base.step(first)
+
+    ts = frame(1)
+    ordinary = base.step(ts)
+    assert not ordinary.desired_space_down and shadow.step(ts) == ordinary
+    assert active.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert shadow.last_cliff_plan.reason == "hook_window_open"
+    assert active.last_cliff_plan == replace(shadow.last_cliff_plan, applied=True)
+    assert terminal_calls == [ts.t, ts.t]
+
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_terminal_independent_lamp_confirmation_checks_actual_scroll(forecast, monkeypatch, moving):
+    speed = 200.0
+    policy = _released_terminal_policy(True)
+    observed = []
+    forecast(lambda ts: _Forecast(
+        speed_px_s=speed, bank_px=ts.perception.cliffs[0].x2 - _REF if ts.t >= 8 / 60 else None,
+        open_cliff=False,
+    ))
+    original = policy._cliff_route.landing_plan
+
+    def record(frame, ready_s):
+        observed.append(frame.lamps)
+        return original(frame, ready_s)
+
+    monkeypatch.setattr(policy._cliff_route, "landing_plan", record)
+    for tick in range(2, 9):
+        back = (8 - tick) / 60
+        lamp = _lamp(32.0 + (speed * back if moving else 0.0))
+        y, vy = 300.0 - 420.0 * back + 1700.0 * back**2, 420.0 - 3400.0 * back
+        ts = _frame(tick, y, vy, -300.0, (lamp,))
+        ts = replace(ts, t=tick / 60, eff_feet_y=y - 23.0, perception=replace(
+            ts.perception, cliffs=(CliffSegment(_VISION.playfield_x1 + 4, round(_REF + 280.0 + speed * back)),),
+        ))
+        decision = policy.step(ts)
+    assert observed == ([(lamp,)] if moving else [()])
+    if not moving:
+        assert not decision.desired_space_down
