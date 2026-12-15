@@ -45,6 +45,8 @@ def test_same_visible_pose_can_require_opposite_second_hook_timing(lag_ms, expec
     caught = now if now.outcome == "target_caught" else wait
     assert caught.hook.lamp_id == 2
     assert caught.hook.pressed.frame == caught.input_frame
+    if lag_ms == 44:
+        assert wait.hook.pressed.frame == 79
     assert world.tick() == original
     assert world._noise_rng.getstate() == original_rng
     assert world.grapples == len(world.hooks) == 1

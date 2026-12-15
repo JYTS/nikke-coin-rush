@@ -75,7 +75,7 @@ def _press(
                 return RelayAttempt(frame, "target_caught" if hook.lamp_id == target else "other_caught", hook)
             if hook.resolution == "whiff":
                 return RelayAttempt(frame, "whiff", hook)
-            if hook.resolution != "pending":
+            if hook.resolution != "pending" or branch.done:
                 return RelayAttempt(frame, "ended", hook)
         if branch.done:
             return RelayAttempt(frame, "ended")
