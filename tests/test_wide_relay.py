@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import pytest
 
-from coinrush.bot.cliff_route import CliffPlan
+from coinrush.bot.cliff_forecast import CliffForecast
+from coinrush.bot.cliff_route import CliffPlan, _RouteFrame
 from coinrush.bot.config import BotConfig
-from coinrush.bot.policy import BotPolicy
+from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import PerceptionTracker, TrackedState
 from coinrush.bot.wide_relay import WideRelay, _Fit
 from coinrush.sim.cliff_search import CliffCase, Hook, _NOISE, _VISION, _SearchWorld
@@ -138,9 +139,18 @@ def test_current_ordinary_catch_is_preserved_when_next_frame_misses():
     assert relay._support(fit, fit.frame_s) == (3, 3, 3)
     assert not relay._worth_waiting(fit)
 
-    world = _SearchWorld(CliffCase("ordinary-window", 300, (0, 800), 50, 760, 230, lag_ms=22), random.Random(0))
+    now, after_one = _ordinary_catch_outcomes(fit)
+    assert now.outcome == "target_caught"
+    assert after_one.outcome != "target_caught"
+
+
+def _ordinary_catch_outcomes(fit):
+    fps = round(1 / fit.frame_s)
+    lamp = fit.lamp
+    case = CliffCase("ordinary-window", 300, (0, 800), fps, round(fit.scroll), 230, lag_ms=22)
+    world = _SearchWorld(case, random.Random(0))
     world._chandeliers = tuple(
-        replace(item, y1=270, y2=345) if item.cid == 2 else item for item in world._chandeliers
+        replace(item, y1=lamp.bbox.y1, y2=lamp.bbox.y2) if item.cid == 2 else item for item in world._chandeliers
     )
     world.world_x = world.bank_x - 230.0 - lamp.dist_px
     world.player_y = fit.feet
@@ -149,10 +159,7 @@ def test_current_ordinary_catch_is_preserved_when_next_frame_misses():
     world.grapples = 1
     world.hooks.append(Hook(world.tick(), "caught", world.tick(), 1))
 
-    now, after_one = compare_relay_frames(world, 2, (fit.frame_s,) * 14)
-
-    assert now.outcome == "target_caught"
-    assert after_one.outcome != "target_caught"
+    return compare_relay_frames(world, 2, (fit.frame_s,) * 14)
 
 
 @pytest.mark.parametrize("ordinary_reason", ["keep_ordinary_hook", "ordinary_hook_available"])
@@ -162,3 +169,73 @@ def test_rolling_preserves_the_existing_route_veto(ordinary_reason):
 
     assert not waits
     assert guarded == baseline
+
+
+def test_rolling_preserves_a_verified_current_hook_window(monkeypatch):
+    ref = _VISION.ref_player_x
+    initial = _frame(1.0, 362, 910.0, 368)
+    lamp = Chandelier(BBox(ref + 295, 252, ref + 441, 325), ref + 368, 325, 368)
+    ts = replace(initial, perception=replace(initial.perception, chandeliers=(lamp,)), valid_chandeliers=(lamp,))
+    forecast = CliffForecast(speed_px_s=760.0, speed_trusted=True, open_cliff=True, visible=(lamp,), observed_lamps=1)
+    frame = _RouteFrame(ts, forecast, 0.025, 362.0, 910.0, (lamp,))
+
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION, strategy="rolling", active=True)
+    policy._state = "AIRBORNE"
+    policy._grapple_release_t = 0.70
+    monkeypatch.setattr(policy, "_observe_cliff_route", lambda *args: (frame, None))
+
+    def unexpected_second_guess(*args):
+        pytest.fail("rolling relay reconsidered a confirmed current hook")
+
+    monkeypatch.setattr(policy._wide_relay, "consider", unexpected_second_guess)
+    assert policy.step(ts) == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+    assert policy.last_cliff_plan.reason == "hook_window_open"
+
+    now, after_one = _ordinary_catch_outcomes(_Fit(lamp, 362.0, 910.0, 760.0, 0.025))
+    assert now.outcome == "target_caught"
+    assert after_one.outcome != "target_caught"
+
+
+@pytest.mark.parametrize("strategy", ["route", "rolling"])
+def test_221740_successful_second_hook_stays_on_frame_70(strategy):
+    # Synthetic motion and outline samples around the observed successful
+    # press. The later attachment falsifies a claw-tip-only miss test.
+    samples = (
+        (0.814, 259, -20.0, 682.6, (406, 234, 446, 259), (774, 251, 908, 332)),
+        (0.832, 279, 365.5, 682.6, (413, 231, 454, 279), (761, 251, 908, 326)),
+        (0.850, 288, 695.2, 682.6, (428, 251, 461, 288), (749, 251, 895, 324)),
+        (0.875, 317, 976.4, 717.1, (425, 274, 473, 317), (724, 251, 870, 324)),
+        (0.893, 330, 945.4, 717.1, (425, 295, 478, 330), (712, 251, 857, 324)),
+        (0.912, 348, 1149.8, 717.1, (433, 322, 474, 348), (699, 251, 845, 319)),
+    )
+
+    policy = BotPolicy(BotConfig(enable_human_jitter=False))
+    policy.enable_lamp_planning(_VISION, strategy=strategy, active=True)
+    policy._state = "AIRBORNE"
+    policy._grapple_release_t = 0.585
+    policy._last_jump_start_t = -0.253
+    policy._jump_release_t = -0.1625
+    if policy._wide_relay is not None:
+        shot = _frame(0.0, 390, -310.0, 241)
+        policy._wide_relay.record_hook(shot, shot.valid_chandeliers[0], shot.vy_px_s, following=False)
+        for index in range(1, 41):
+            policy._wide_relay.observe(_frame(0.02 * index, 310, -450.0), holding=index < 30)
+        assert policy._wide_relay._pulled_up
+
+    ref = _VISION.ref_player_x
+    for number, (t, feet, vy, scroll, body, outline) in enumerate(samples, start=66):
+        ts = _frame(t, feet, vy)
+        player = PlayerState(True, BBox(*body), feet, False, False)
+        box = BBox(*outline)
+        lamp = Chandelier(box, box.cx, box.y2, box.cx - ref)
+        ts = replace(ts, vx_px_s=scroll, perception=replace(ts.perception, player=player, chandeliers=(lamp,)),
+                     valid_chandeliers=(lamp,))
+        action = policy.step(ts)
+        if number < 70:
+            assert action == ActionDecision(False, "AIRBORNE", "hold_none")
+        elif number == 70:
+            assert action == ActionDecision(True, "GRAPPLING", "grapple_chandelier")
+            assert policy.last_cliff_plan.reason == "keep_ordinary_hook"
+        else:
+            assert action == ActionDecision(True, "GRAPPLING", "grapple_hold")

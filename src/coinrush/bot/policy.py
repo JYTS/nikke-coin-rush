@@ -1372,6 +1372,7 @@ class BotPolicy:
                         or self._last_cliff_plan.route != "shore"
                         and self._last_cliff_plan.reason not in (
                             "planner_error", "keep_ordinary_hook", "ordinary_hook_available",
+                            "hook_window_open",
                         )
                     )
                     and (self._last_cliff_action_plan is None or self._last_cliff_action_plan.actions[-1].kind != "land")
