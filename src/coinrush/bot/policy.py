@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from coinrush.bot.config import BotConfig
+from coinrush.bot.lamp_planner import LampPlan, LampPlanner, _ray_intercepts_chandelier
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.scoring import total_score
 from coinrush.vision.types import Chandelier, Collectible, FramePerception, GameState, Obstacle
+
+if TYPE_CHECKING:
+    from coinrush.bot.lamp_horizon import LampHorizonTracker
+    from coinrush.bot.lamp_layout import LampSample
+    from coinrush.vision.config import VisionConfig
 
 
 # Nominal ground impulse from the closed-loop model. Both interception and
@@ -28,49 +35,6 @@ def _clamp(val: float, lo: float, hi: float) -> float:
 
 def _overlaps_rel(x1: int, x2: int, ref_x: int, lo: float, hi: float) -> bool:
     return x2 >= (ref_x + lo) and x1 <= (ref_x + hi)
-
-
-def _ray_intercepts_chandelier(
-    y0: float,
-    vy0: float,
-    vx: float,
-    ref_x: float,
-    ch: Chandelier,
-    cfg: BotConfig,
-    max_catch_y: float,
-    *,
-    catch_top_ratio: float = 0.22,
-    claw_slope: float = 1.0,
-) -> bool:
-    """Project the claw against the moving chandelier and the safe catch height."""
-    x_hand = float(ref_x) + cfg.grapple_hand_dx_px
-    ch_w = max(40.0, float(ch.bbox.x2 - ch.bbox.x1))
-    ch_h = max(40.0, float(ch.bbox.y2 - ch.bbox.y1))
-    y_catch_lo = float(ch.bbox.y1) + catch_top_ratio * ch_h
-    y_catch_hi = float(ch.bbox.y1) + 0.64 * ch_h
-    x_pad_l = 0.10 * ch_w
-    x_pad_r = 0.12 * ch_w
-    step_s = 0.005
-    t = cfg.grapple_input_lag_s + step_s
-    while t <= 0.170001:
-        y_feet, _ = predict_ballistic_y(
-            y0,
-            vy0,
-            t,
-            cfg.gravity_px_s2,
-            cfg.max_fall_vy_px_s,
-        )
-        if y_feet > max_catch_y:
-            return False
-        x_claw = x_hand + cfg.grapple_claw_vx_px_s * (t - cfg.grapple_input_lag_s)
-        y_claw = (y_feet - cfg.grapple_hand_dy_px) - claw_slope * (x_claw - x_hand)
-        if y_catch_lo <= y_claw <= y_catch_hi:
-            cx1 = float(ch.bbox.x1) - vx * t
-            cx2 = float(ch.bbox.x2) - vx * t
-            if (cx1 + x_pad_l) <= x_claw <= (cx2 - x_pad_r):
-                return True
-        t += step_s
-    return False
 
 
 @dataclass(frozen=True)
@@ -96,9 +60,41 @@ class BotPolicy:
         self._ref_x = int(ref_player_x)
         self._rng = rng if rng is not None else random.Random()
         self._experimental_rush_routing = experimental_rush_routing
+        self._lamp_horizon: LampHorizonTracker | None = None
+        self._lamp_planner: LampPlanner | None = None
+        self._lamp_planning_active = False
+        self._last_lamp_plan: LampPlan | None = None
         self.reset()
 
+    def enable_lamp_planning(
+        self,
+        vision: VisionConfig,
+        library: tuple[LampSample, ...] | None = None,
+        *,
+        active: bool = False,
+    ) -> None:
+        """Observe lamp routes and optionally advance a verified grapple release."""
+        from coinrush.bot.lamp_horizon import LampHorizonTracker
+
+        self._lamp_horizon = LampHorizonTracker(vision, library)
+        self._lamp_planner = LampPlanner(self._cfg, self._ref_x)
+        self._lamp_planning_active = active
+        self._last_lamp_plan = None
+
+    @property
+    def last_lamp_plan(self) -> LampPlan | None:
+        return self._last_lamp_plan
+
     def reset(self) -> None:
+        if self._lamp_horizon is not None:
+            try:
+                self._lamp_horizon.reset()
+            except Exception:
+                # An optional observer must not interrupt safety resets.
+                pass
+        if self._lamp_planner is not None:
+            self._lamp_planner.reset()
+        self._last_lamp_plan = None
         self._state = "IDLE"
         self._last_jump_start_t = -math.inf
         self._last_jump_was_cliff = False
@@ -398,6 +394,15 @@ class BotPolicy:
         )
 
     def step(self, ts: TrackedState) -> ActionDecision:
+        self._last_lamp_plan = None
+        horizon = None
+        if self._lamp_horizon is not None:
+            try:
+                horizon = self._lamp_horizon.update(ts)
+            except Exception:
+                # Keep safety and key transitions on the normal policy path.
+                if self._lamp_planner is not None:
+                    self._lamp_planner.reset()
         cfg = self._cfg
         p = ts.perception
         prev_t = self._prev_ts_t
@@ -559,7 +564,7 @@ class BotPolicy:
                 and any(cfg.grapple_min_dist_px <= ch.dist_px <= handoff_hi for ch in ts.valid_chandeliers)
                 and not any(0.0 <= ch.dist_px < cfg.grapple_min_dist_px for ch in ts.valid_chandeliers)
             )
-            if (
+            baseline_release = (
                 hit_max
                 or hit_uncond_cap
                 or hit_target_safe
@@ -571,7 +576,21 @@ class BotPolicy:
                 or release_for_landing
                 or hit_chain_handoff
                 or self._close_cliff_handoff(ts, hold_elapsed, dt_step)
-            ):
+            )
+            if not baseline_release and horizon is not None and self._lamp_planner is not None:
+                try:
+                    plan = self._lamp_planner.suggest(
+                        ts, horizon, frame_s=dt_step, hold_s=hold_elapsed,
+                        baseline_wait_s=chain_min_hold_s - hold_elapsed,
+                        jump_ready_s=self._jump_release_t + cfg.grapple_after_jump_min_s - ts.t,
+                    )
+                except Exception:
+                    self._lamp_planner.reset()
+                    plan = LampPlan("baseline", "unknown", "planner_error")
+                if plan is not None and plan.action == "release" and self._lamp_planning_active:
+                    plan = replace(plan, applied=True)
+                self._last_lamp_plan = plan
+            if baseline_release or (self._last_lamp_plan is not None and self._last_lamp_plan.applied):
                 self._grapple_release_t = ts.t
                 self._swing_waits_for_contact |= release_for_landing
                 if release_for_landing and ts.measured_floor_approach:
@@ -872,6 +891,8 @@ class BotPolicy:
                             else None
                         )
                         self._latched_hold_jitter_s = self._sample_hold_jitter()
+                        if self._lamp_planner is not None:
+                            self._lamp_planner.start_hold(ts, aimed_lamp, eff_vy)
                         return ActionDecision(True, "GRAPPLING", "grapple_chandelier")
 
         # 5. Ground / edge jump check (never override AIRBORNE over a laser)
