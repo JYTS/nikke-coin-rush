@@ -230,6 +230,7 @@ class RushPhaseTracker:
         self._support = 0
         self._speed: float | None = None
         self._motion_speed: float | None = None
+        self._pending_step: tuple[float, float] | None = None
 
     def _is_repeated_phase(self, center: float) -> bool:
         if not self._samples:
@@ -276,12 +277,37 @@ class RushPhaseTracker:
             and prediction_error <= step + 6.0
         )
 
+    def _confirm_render_step(self, t: float, center: float) -> None:
+        pending = self._pending_step
+        self._pending_step = None
+        if pending is None:
+            return
+
+        pending_t, pending_x = pending
+        last_t, last_x = self._samples[-1]
+        speed = self._motion_speed or _SPEED_PRIOR
+        dt = t - pending_t
+        expected_x = pending_x - speed * dt
+        center += round((expected_x - center) / _PERIOD) * _PERIOD
+        displacement = pending_x - center
+        error = abs(center - expected_x)
+        original_error = abs(center - (last_x - speed * (t - last_t)))
+        # A one-column phase error can resemble a double step. Retain the
+        # skipped position only when the next observation favors that motion.
+        if (
+            _MIN_SPEED * dt - 6 <= displacement <= _MAX_SPEED * dt + 14
+            and error <= 18 + 220 * dt
+            and error + 6.0 < original_error
+        ):
+            self._accept_sample(pending_t, pending_x)
+
     def _observe(self, t: float, center: float) -> bool:
         if not self._samples:
             self._samples.append((t, center))
             self._support = 1
             return True
 
+        self._confirm_render_step(t, center)
         last_t, last_x = self._samples[-1]
         dt = t - last_t
         expected_x = last_x - (self._motion_speed or _SPEED_PRIOR) * dt
@@ -290,11 +316,13 @@ class RushPhaseTracker:
         prediction_error = abs(center - expected_x)
         physically_plausible = _MIN_SPEED * dt - 6 <= displacement <= _MAX_SPEED * dt + 14
         agrees_with_motion = self._motion_speed is None or prediction_error <= 18 + 220 * dt
-        if not (physically_plausible and agrees_with_motion) and not self._matches_render_step(
-            displacement, prediction_error,
-        ):
+        if not (physically_plausible and agrees_with_motion):
+            if self._matches_render_step(displacement, prediction_error):
+                self._pending_step = (t, center)
             return False
+        return self._accept_sample(t, center)
 
+    def _accept_sample(self, t: float, center: float) -> bool:
         while len(self._samples) > 1 and t - self._samples[0][0] > _SPEED_WINDOW_S:
             self._samples.popleft()
         self._samples.append((t, center))
@@ -330,7 +358,7 @@ class RushPhaseTracker:
         if not repeated:
             if match is not None and self._observe(t, match[0]):
                 source = match[1]
-            elif self._speed is None or self._support < _MIN_SUPPORT:
+            elif self._pending_step is None and (self._speed is None or self._support < _MIN_SUPPORT):
                 # Only a locked phase may bridge missing or inconsistent frames.
                 self._clear_motion()
                 if match is not None:

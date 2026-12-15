@@ -429,6 +429,7 @@ def test_identical_frames_do_not_extend_a_locked_phase() -> None:
 def test_fast_double_render_steps_are_kept_in_the_speed_fit(speed: int) -> None:
     tracker = RushPhaseTracker()
     output_after_lock = []
+    delayed = 0
     for frame in range(96):
         t = frame / 24
         shown_at = math.floor((t + 1e-9) * 30) / 30
@@ -436,9 +437,28 @@ def test_fast_double_render_steps_are_kept_in_the_speed_fit(speed: int) -> None:
         result = tracker.update(_tracked(t, _word(x, noise=frame + 1)))
         if t >= 1.0:
             assert result is not None
-            assert result.age_s == 0.0
-            expected = (x - 445) % _PERIOD
-            error = (result.target_px - expected + _PERIOD / 2) % _PERIOD - _PERIOD / 2
-            assert abs(error) < 3
+            if result.age_s:
+                delayed += 1
+                assert result.age_s == pytest.approx(1 / 24)
+                assert result.source == "coast"
+            else:
+                expected = (x - 445) % _PERIOD
+                error = (result.target_px - expected + _PERIOD / 2) % _PERIOD - _PERIOD / 2
+                assert abs(error) < 3
             output_after_lock.append(result.speed_px_s)
+    assert 0 < delayed <= 18
     assert max(abs(estimate - speed) for estimate in output_after_lock) < 35
+
+
+def test_single_column_phase_error_is_not_a_confirmed_render_step() -> None:
+    tracker = RushPhaseTracker()
+    for frame in range(7):
+        t = frame / 24
+        x = 811 - 980 * t
+        offset = _PITCH if frame == 4 else 0
+        result = tracker.update(_tracked(t, _word(x - offset)))
+        if frame >= 2:
+            assert result is not None
+            assert result.target_px == pytest.approx(x - 445, abs=4)
+            assert result.speed_px_s == pytest.approx(980, abs=12)
+            assert result.age_s == pytest.approx(1 / 24 if offset else 0.0)
