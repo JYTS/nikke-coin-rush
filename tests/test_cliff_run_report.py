@@ -86,6 +86,8 @@ def _run(monkeypatch, out_root, mode="active", *, fault=None, save=True):
         @property
         def last_cliff_plan(self):
             reads.append(index)
+            if fault == "release_only":
+                return None
             if index == 3 and fault == "read":
                 raise RuntimeError("synthetic telemetry read failure")
             action = {0: "wait", 1: "wait", 2: "jump", 6: "hook", 7: "hook"}.get(index)
@@ -210,11 +212,15 @@ def test_route_wait_cancelled_after_decision_still_releases(monkeypatch, tmp_pat
     assert _planning(tmp_path)["cliff"]["actions"]["wait"]["executed"] == 1
 
 
-def test_legacy_route_is_unknown_and_active_without_save_keeps_dispatch(monkeypatch, tmp_path, capsys):
-    _run(monkeypatch, tmp_path / "legacy", "shadow", fault="legacy")
-    assert "cliff" not in _planning(tmp_path / "legacy")
-    assert main(["run-report", "--lamps", "--recordings-dir", str(tmp_path / "legacy")]) == 0
+@pytest.mark.parametrize("fault", ["legacy", "release_only"])
+def test_route_is_unknown_when_the_policy_provides_no_route_evidence(monkeypatch, tmp_path, capsys, fault):
+    _run(monkeypatch, tmp_path, "shadow", fault=fault)
+    assert "cliff" not in _planning(tmp_path)
+    assert main(["run-report", "--lamps", "--recordings-dir", str(tmp_path)]) == 0
     assert "断崖路线记录未知" in capsys.readouterr().out
+
+
+def test_active_without_save_keeps_dispatch(monkeypatch, tmp_path):
     keys, _, _ = _run(monkeypatch, tmp_path / "unsaved", save=False)
     assert (2, False, True) in keys and (6, False, True) in keys
     assert not (tmp_path / "unsaved").exists()

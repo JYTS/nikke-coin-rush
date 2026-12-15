@@ -829,7 +829,7 @@ def cliff_planning_example_text(example: dict) -> str:
         )
     fields = [label, example["route"], example["reason"]]
     if (target := example["target_px"]) is not None:
-        fields.append(f"目标 {target:g} px")
+        fields.append(f"目标距离 {target:g} px")
     if (speed := example["speed_px_s"]) is not None:
         trust = {True: "（可信）", False: "（未确认）", None: ""}[example["speed_trusted"]]
         fields.append(f"滚速 {speed:g} px/s{trust}")

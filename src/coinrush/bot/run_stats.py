@@ -294,11 +294,11 @@ class CliffPlanningStats:
         self, t: float, plan: CliffPlanObservation | None, decision: ActionDecision, *,
         space_down: bool, space_pressed: bool, input_interrupted: bool,
     ) -> None:
-        self._observed = True
         if plan is None:
             self.interrupt()
             return
 
+        self._observed = True
         self._planner_error_frames += int(plan.reason == "planner_error")
         action = plan.action
         current = (action, plan.route)
@@ -402,24 +402,23 @@ class LampRunStats:
     def observe(
         self, tracked: TrackedState, decision: ActionDecision, space_pressed: bool, *,
         input_interrupted: bool, space_released: bool, space_down: bool, plan: LampPlanObservation | None,
-        cliff_plan: CliffPlanObservation | None, cliff_observed: bool, cliff_read_failed: bool,
+        cliff_plan: CliffPlanObservation | None, cliff_read_failed: bool,
     ) -> None:
         perc = tracked.perception
-        if perc.is_transition or perc.is_rush:
-            self.interrupt("transition" if perc.is_transition else "rush_entered")
-            return
-        if cliff_read_failed:
-            self._cliff.read_failed()
-        elif cliff_observed:
-            self._cliff.observe(
-                tracked.t, cliff_plan, decision, space_down=space_down,
-                space_pressed=space_pressed, input_interrupted=input_interrupted,
-            )
-        else:
-            self._cliff.interrupt()
+        if not (perc.is_transition or perc.is_rush):
+            if cliff_read_failed:
+                self._cliff.read_failed()
+            else:
+                self._cliff.observe(
+                    tracked.t, cliff_plan, decision, space_down=space_down,
+                    space_pressed=space_pressed, input_interrupted=input_interrupted,
+                )
         reason = decision.reason
         if input_interrupted:
             self.interrupt(reason)
+            return
+        if perc.is_transition or perc.is_rush:
+            self.interrupt("transition" if perc.is_transition else "rush_entered")
             return
         self.planning.observe(tracked.t, plan, reason, space_down=space_down, space_released=space_released)
         observer = self._observer
