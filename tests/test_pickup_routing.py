@@ -10,7 +10,7 @@ from coinrush.sim.physics import NoiseProfile, SimCliff, SimCollectible, WorldCo
 from coinrush.sim.scenarios import ScenarioTrack
 from coinrush.sim.scoring import ScoringWorld, simulate_scoring_episode
 from coinrush.vision.config import VisionConfig
-from coinrush.vision.types import BBox, Chandelier, Collectible
+from coinrush.vision.types import BBox, Chandelier, Collectible, Obstacle
 from tests.test_bot_policy import _perc, _ts
 from tests.test_pickup_stats import _frame
 
@@ -149,6 +149,7 @@ def _play_flat_scene(
     delay: bool,
     arch_bias: bool | None = None,
     observed_floor: bool = False,
+    policy_type: type[BotPolicy] = BotPolicy,
 ) -> ScoringWorld:
     cfg = BotConfig(default_vx_px_s=speed)
     vision = VisionConfig()
@@ -159,7 +160,7 @@ def _play_flat_scene(
         vision_cfg=vision,
     )
     tracker = PerceptionTracker(cfg, vision)
-    policy = BotPolicy(cfg, ref_player_x=vision.ref_player_x, rng=random.Random(4))
+    policy = policy_type(cfg, ref_player_x=vision.ref_player_x, rng=random.Random(4))
     previous_down = False
     frame = 0
     while not world.done:
@@ -206,17 +207,25 @@ def test_one_flat_jump_collects_item_and_gold_with_biased_feet(fps: int, delay: 
     assert calibrated.death_cause == "time_limit"
 
 
-def test_flat_arc_blueprint_pickup_with_scroll_speed_and_input_delay() -> None:
+def _flat_arc_items(kind: str = "blueprint", *, pickup_in_center: bool = False) -> tuple[SimCollectible, ...]:
+    center_x = 320 if pickup_in_center else 360
+    pickup_dx = 0 if pickup_in_center else 76
+    pickup_y = 475 if pickup_in_center else 476
+    ground_offsets = (-154, -115, 193, 232, 271) if pickup_in_center else (-154, -115, 115, 154, 193)
     positions = (
         ("gold_coin", -76, 515), ("gold_coin", -76, 476), ("gold_coin", -38, 438),
-        ("gold_coin", 0, 399), ("gold_coin", 38, 438), ("blueprint", 76, 476),
-        ("gold_coin", 76, 515),
-        *(("silver_coin", dx, 553) for dx in (-154, -115, 115, 154, 193)),
+        ("gold_coin", 0, 399), ("gold_coin", 38, 438), (kind, pickup_dx, pickup_y),
+        ("gold_coin", pickup_dx, 515),
+        *(("silver_coin", dx, 553) for dx in ground_offsets),
     )
-    items = tuple(
-        SimCollectible(i, kind, 360 + dx - 15, 360 + dx + 15, y - 15, y + 15)
+    return tuple(
+        SimCollectible(i, kind, center_x + dx - 15, center_x + dx + 15, y - 15, y + 15)
         for i, (kind, dx, y) in enumerate(positions)
     )
+
+
+def test_flat_arc_blueprint_pickup_with_scroll_speed_and_input_delay() -> None:
+    items = _flat_arc_items()
     gained = observed = 0
     for speed, fps, delay, bias in product((560, 740, 860), (30, 36, 40), (False, True), (False, True)):
         result = _play_flat_scene(items, fps=fps, speed=speed, delay=delay, arch_bias=bias)
@@ -226,3 +235,51 @@ def test_flat_arc_blueprint_pickup_with_scroll_speed_and_input_delay() -> None:
         gained += result.blueprint_count
         observed += reference.blueprint_count
     assert gained > observed
+
+
+@pytest.mark.parametrize("kind", ("blueprint", "chocolate"))
+@pytest.mark.parametrize("delay", (False, True))
+@pytest.mark.parametrize("arch_bias", (False, True))
+def test_coin_hop_can_wait_for_a_low_pickup_without_losing_ground_coins(
+    kind: str, delay: bool, arch_bias: bool,
+) -> None:
+    class ImmediateCoinHop(BotPolicy):
+        def _wait_for_flat_pickup(self, *args: object) -> bool:
+            return False
+
+    items = _flat_arc_items(kind, pickup_in_center=True)
+    settings = {"fps": 36, "speed": 520, "delay": delay, "arch_bias": arch_bias}
+    immediate = _play_flat_scene(items, policy_type=ImmediateCoinHop, **settings)
+    planned = _play_flat_scene(items, **settings)
+
+    assert immediate.blueprint_count == immediate.chocolate_count == 0
+    assert (planned.blueprint_count, planned.chocolate_count) == (int(kind == "blueprint"), int(kind == "chocolate"))
+    assert (planned.healed_hp > 0) == (kind == "chocolate")
+    assert immediate._collected_ids <= planned._collected_ids
+    assert planned.gold_coins == immediate.gold_coins + 1
+    assert planned.distance_m == immediate.distance_m
+    assert planned.jumps == immediate.jumps == 1
+    assert planned.damage_hits == planned.grapples == 0
+
+
+def test_coin_hop_does_not_wait_through_an_obstacle_detection_gap() -> None:
+    cfg = BotConfig(target_fps=36, default_vx_px_s=520, enable_human_jitter=False)
+    items = tuple(
+        Collectible(
+            item.kind,
+            BBox(
+                round(item.world_x1 + 445 - 159), round(item.y1),
+                round(item.world_x2 + 445 - 159), round(item.y2),
+            ),
+        )
+        for item in _flat_arc_items(pickup_in_center=True)
+        if item.world_x2 >= 140 and item.world_x1 < 610
+    )
+    flat = _perc(collectibles=items)
+    assert BotPolicy(cfg).step(_ts(1.0, flat, vx=520.0)).reason == "hold_none"
+
+    table = Obstacle("table", BBox(785, 515, 830, 562), 340.0)
+    policy = BotPolicy(cfg)
+    visible = replace(flat, obstacles=(table,))
+    assert policy.step(_ts(1.0 - 1 / 36, visible, vx=520.0)).reason == "hold_none"
+    assert policy.step(_ts(1.0, flat, vx=520.0)).reason == "jump_safe_coins"
