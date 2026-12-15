@@ -16,10 +16,10 @@ from coinrush.bot.tracker import TrackedState
 from coinrush.vision.config import VisionConfig
 from coinrush.vision.types import BBox, Chandelier, CliffSegment, GameState
 
-_LEFT = VisionConfig().playfield_x1 + 4
 _MIN_FRAME_S = 0.008
 _MIN_FIT_S = 0.024
-_MAX_FIT_S = 0.138
+_MAX_FIT_S = 0.215
+_MOTION_MEMORY_S = 0.25
 _MIN_SPEED, _MAX_SPEED = 160.0, 1550.0
 _POSITION_ERROR = 4.0
 _TRACK_ERROR = 23.0
@@ -75,6 +75,7 @@ class _Fit:
     speed: float
     samples: int
     spread: float
+    renew_prior: bool = True
 
 
 @dataclass(frozen=True)
@@ -90,19 +91,22 @@ def _same_height(a: BBox, b: BBox) -> bool:
     return abs(a.y1 - b.y1) <= 10 and abs(a.y2 - b.y2) <= 10
 
 
-def _landmark_shifts(before: _Frame, now: _Frame, low: float, high: float) -> list[float]:
-    shifts = [a - b for side, a in before.floors for other, b in now.floors if side == other]
+def _landmark_shifts(before: _Frame, now: _Frame, low: float, high: float) -> list[tuple[float, str]]:
+    shifts = [(a - b, "floor") for side, a in before.floors for other, b in now.floors if side == other]
     for earlier in before.lamps:
         a = earlier.item.bbox
         for later in now.lamps:
             b = later.item.bbox
             if not _same_height(a, b):
                 continue
+            sides = []
             if not (earlier.left_clipped or later.left_clipped):
-                shifts.append(a.x1 - b.x1)
+                sides.append(a.x1 - b.x1)
             if not (earlier.right_clipped or later.right_clipped):
-                shifts.append(a.x2 - b.x2)
-    return [shift for shift in shifts if low <= shift <= high]
+                sides.append(a.x2 - b.x2)
+            if sides and max(sides) - min(sides) <= 8:
+                shifts.append((median(sides), "lamp"))
+    return [(shift, source) for shift, source in shifts if low <= shift <= high]
 
 
 def _coin_shifts(before: _Frame, now: _Frame, low: float, high: float) -> dict[int, int]:
@@ -130,27 +134,29 @@ def _coin_shifts(before: _Frame, now: _Frame, low: float, high: float) -> dict[i
     return peaks
 
 
-def _pair_shifts(before: _Frame, now: _Frame) -> list[tuple[float, int]]:
+def _pair_shifts(before: _Frame, now: _Frame) -> list[tuple[float, frozenset[str]]]:
     dt = now.t - before.t
     low, high = max(3.0, _MIN_SPEED * dt - 2), _MAX_SPEED * dt + 2
-    landmarks = _landmark_shifts(before, now, low, high)
+    votes = _landmark_shifts(before, now, low, high)
     coins = _coin_shifts(before, now, low, high)
-    if not landmarks:
-        return [(shift, 1) for shift in coins]
-    unique = []
-    for shift in sorted(set(landmarks)):
-        nearby = [other for other in landmarks if abs(other - shift) <= _POSITION_ERROR]
-        center = median(nearby)
-        if any(abs(center - existing) <= _POSITION_ERROR for existing, _ in unique):
-            continue
-        coin_agreement = any(abs(center - coin_shift) <= _POSITION_ERROR for coin_shift in coins)
-        unique.append((center, min(3, len(nearby)) + 1 + int(coin_agreement)))
-    return unique
+    votes.extend((shift, "coin") for shift in coins)
+    grouped = []
+    for shift in sorted({shift for shift, _ in votes}):
+        nearby = [(other, source) for other, source in votes if abs(other - shift) <= _POSITION_ERROR]
+        sources = frozenset(source for _, source in nearby)
+        reference = "floor" if "floor" in sources else "lamp" if "lamp" in sources else "coin"
+        center = median(other for other, source in nearby if source == reference)
+        if len(coins) == 1 and "coin" in sources:
+            sources |= {"coin_unique"}
+        vote = (center, sources)
+        if vote not in grouped:
+            grouped.append(vote)
+    return grouped
 
 
-def _fit_motion(frames: deque[_Frame], now: _Frame) -> _Fit | None:
-    # Compare the same current frame with different time baselines. A shift by
-    # one ~38.6 px coin column gives a different false speed at each baseline.
+def _fit_motion(frames: deque[_Frame], now: _Frame, prior: float | None) -> tuple[_Fit | None, bool]:
+    # A shift by one ~38.6 px coin column gives a different false speed
+    # against each time baseline.
     baselines = []
     for before in reversed(frames):
         dt = now.t - before.t
@@ -159,33 +165,74 @@ def _fit_motion(frames: deque[_Frame], now: _Frame) -> _Fit | None:
             if shifts:
                 baselines.append((dt, shifts))
     if len(baselines) < 2 or baselines[0][0] > _GROUND_MAX_GAP_S:
-        return None
+        return None, False
+
+    def inliers_for(speed: float, error: float):
+        inliers = []
+        for age, matches in baselines:
+            match = min(matches, key=lambda item: (abs(item[0] - speed * age), -len(item[1])))
+            if abs(match[0] - speed * age) <= error:
+                inliers.append((age, match[0], match[1]))
+        return inliers
 
     fits = []
-    for dt, shifts in baselines:
-        for shift, _ in shifts:
-            speed = shift / dt
-            inliers = []
-            for age, matches in baselines:
-                match = min(matches, key=lambda item: (abs(item[0] - speed * age), -item[1]))
-                if abs(match[0] - speed * age) <= _POSITION_ERROR:
-                    inliers.append((age, match[0], match[1]))
-            if (len(inliers) < 2 or inliers[0][0] != baselines[0][0]
-                    or inliers[-1][0] - inliers[0][0] < 0.012):
-                continue
-            fit = median(shift / age for age, shift, _ in inliers)
-            spread = max(abs(shift / age - fit) for age, shift, _ in inliers)
-            rank = (len(inliers), sum(weight for _, _, weight in inliers))
-            residual = median(abs(shift - fit * age) for age, shift, _ in inliers)
-            fits.append((rank, residual, _Fit(fit, len(inliers), spread)))
+    seeds = dict.fromkeys(round(shift / dt) for dt, shifts in baselines for shift, _ in shifts)
+    for speed in seeds:
+        inliers = inliers_for(speed, _POSITION_ERROR)
+        if (len(inliers) < 2 or inliers[0][0] > _GROUND_MAX_GAP_S
+                or inliers[-1][0] - inliers[0][0] < 0.012):
+            continue
+        fit = median(shift / age for age, shift, _ in inliers)
+        spread = max(abs(shift / age - fit) for age, shift, _ in inliers)
+        sources = Counter(source for _, _, modes in inliers for source in modes)
+        shared = sum("floor" in modes and ("lamp" in modes or "coin" in modes)
+                     or "lamp" in modes and "coin_unique" in modes for _, _, modes in inliers)
+        landmark = max(sources["floor"], sources["lamp"])
+        rank = (landmark >= 2, len(inliers), shared, sources["floor"],
+                sources["lamp"] + sources["floor"] + sources["coin"])
+        residual = median(abs(shift - fit * age) for age, shift, _ in inliers)
+        fits.append((rank, residual, sources, _Fit(fit, len(inliers), spread)))
 
-    if not fits:
-        return None
-    rank, _, best = max(fits, key=lambda item: (item[0], -item[1]))
-    if any(other_rank >= rank and abs(other.speed - best.speed) > 100
-           for other_rank, _, other in fits):
-        return None
-    return best
+    raw = None
+    ambiguous = False
+    conflict = False
+    landmark_contradiction = False
+    if fits:
+        rank, _, sources, best = max(fits, key=lambda item: (item[0], -item[1]))
+        for other_rank, _, other_sources, other in fits:
+            if abs(other.speed - best.speed) <= 100:
+                continue
+            # Repeated false columns can agree with a lamp at harmonic
+            # intervals. Only distinct coin matches count as cross-evidence.
+            if max(rank[2], other_rank[2]) == 0 and not (sources["floor"] or other_sources["floor"]):
+                if ((sources["lamp"] >= 2 and other_sources["coin"] >= 2 and other_sources["coin_unique"])
+                        or (sources["coin"] >= 2 and sources["coin_unique"] and other_sources["lamp"] >= 2)):
+                    conflict = True
+            ambiguous |= other_rank == rank
+        if not (ambiguous or conflict) and (rank[0] or best.samples >= 3):
+            raw = _Fit(best.speed, best.samples, best.spread,
+                       renew_prior=rank[0] or bool(sources["coin_unique"]))
+            landmark_contradiction = (prior is not None and abs(raw.speed - prior) > 140
+                                      and (sources["floor"] >= 2 or rank[2] > 0))
+
+    if prior is not None:
+        # A render step can shift the newest sample for every time baseline.
+        # Hold a recent rate through that noise only while fresh long lags
+        # still support it. Ambiguous coin peaks cannot renew that memory.
+        aligned = [item for item in inliers_for(prior, 10.0)
+                   if item[0] >= 0.055 and (not conflict or item[2] & {"floor", "coin"})]
+        if (len(aligned) >= 2 and aligned[-1][0] >= 0.095
+                and aligned[-1][0] - aligned[0][0] >= 0.015
+                and not landmark_contradiction):
+            latest = median([prior, prior, *(shift / age for age, shift, _ in aligned[-2:])])
+            spread = max(abs(shift / age - latest) for age, shift, _ in aligned)
+            valid_sources = {"floor", "coin_unique"} if conflict else {"floor", "lamp", "coin_unique"}
+            distinct = sum(bool(modes & valid_sources) for _, _, modes in aligned)
+            renew = distinct >= 2 or (raw is not None and abs(raw.speed - prior) <= 140 and raw.renew_prior)
+            return _Fit(latest, len(aligned), spread, renew_prior=renew), conflict
+        if raw is not None and abs(raw.speed - prior) > 140:
+            return None, False
+    return raw, conflict or (ambiguous and any(sources["lamp"] for _, _, sources, _ in fits))
 
 
 @dataclass
@@ -193,21 +240,25 @@ class _LampTrack:
     position: float
     lamp: _Lamp
     t: float
-    epoch: int
     streak: int = 1
     full_hits: int = 0
     width_at_start: int = 0
     x_at_start: float = 0.0
-    confirmed: bool = False
+    confirmed_position: float | None = None
+    confirmed_epoch: int = 0
 
-    def observe(self, lamp: _Lamp, position: float, t: float, epoch: int, continuous: bool) -> None:
+    @property
+    def confirmed(self) -> bool:
+        return self.confirmed_position is not None
+
+    def observe(self, lamp: _Lamp, position: float, t: float, continuous: bool) -> None:
         b = lamp.item.bbox
         if not continuous:
             self.streak, self.full_hits = 0, 0
             self.width_at_start, self.x_at_start = b.w, lamp.x
         self.streak += 1
         self.full_hits += int(lamp.full)
-        self.position, self.lamp, self.t, self.epoch = position, lamp, t, epoch
+        self.position, self.lamp, self.t = position, lamp, t
 
     def enough_shape(self) -> bool:
         return (self.full_hits >= 2
@@ -229,19 +280,22 @@ class _Cliff:
     motion_t: float = 0.0
     edge_fresh: bool = True
     edge_hits: int = 0
+    qualified: bool = False
     lamps: list[_LampTrack] = field(default_factory=list)
 
 
 class CliffForecaster:
     """Observe the prefix of one run. Reset when its capture is interrupted."""
 
-    def __init__(self, ref_x: int = 445) -> None:
+    def __init__(self, ref_x: int = 445, *, playfield_x1: int = VisionConfig().playfield_x1) -> None:
         self._ref = ref_x
+        self._left = playfield_x1 + 4
         self.reset()
 
     def reset(self) -> None:
         self._scene: _Cliff | None = None
         self._frames: deque[_Frame] = deque(maxlen=12)
+        self._rates: deque[tuple[float, float]] = deque(maxlen=8)
         self._last_t: float | None = None
 
     def update(self, ts: TrackedState, horizon: LampHorizon) -> CliffForecast | None:
@@ -269,7 +323,17 @@ class CliffForecaster:
             return None
         while self._frames and ts.t - self._frames[0].t > _MAX_FIT_S:
             self._frames.popleft()
-        fit = _fit_motion(self._frames, now)
+        while self._rates and ts.t - self._rates[0][0] > _MOTION_MEMORY_S:
+            self._rates.popleft()
+        recent_rate = None
+        if len(self._rates) >= 2:
+            center = median(rate for _, rate in self._rates)
+            consistent = [(t, rate) for t, rate in self._rates if abs(rate - center) <= 90]
+            if len(consistent) >= 2 and consistent[-1][0] - consistent[0][0] >= 0.023:
+                recent_rate = median(rate for _, rate in consistent)
+        fit, motion_conflict = _fit_motion(self._frames, now, recent_rate)
+        if fit and fit.renew_prior:
+            self._rates.append((ts.t, fit.speed))
         self._frames.append(now)
 
         if gap is None:
@@ -285,9 +349,10 @@ class CliffForecaster:
             return None
         scene.right_hits = scene.right_hits + 1 if gap.x2 >= right - 3 else 0
         bank = self._observe_bank(scene, ts, horizon, right, continued)
-        visible = self._observe_lamps(scene, now, horizon, right, continued, fit)
+        visible = self._observe_lamps(scene, now, horizon, right, continued, fit, motion_conflict)
         provisional, provisional_support = self._provisional_first(scene, now, horizon)
-        if gap.x2 - gap.x1 < _MIN_LONG_GAP and scene.first is None and provisional is None:
+        scene.qualified |= gap.x2 - gap.x1 >= _MIN_LONG_GAP or bool(visible) or bank is not None
+        if not scene.qualified and provisional is None:
             return None
         spacing = self._lamp_spacing(scene, horizon)
         upcoming, windows = self._forecast_lamps(scene, spacing, now, right, fit)
@@ -327,7 +392,7 @@ class CliffForecaster:
         if underfoot != p.has_ground_under_player:
             for gap in p.cliffs:
                 if gap.x2 - gap.x1 >= 55:
-                    if gap.x1 > _LEFT + 3:
+                    if gap.x1 > self._left + 3:
                         floors.append((0, gap.x1))
                     if gap.x2 < right - 3:
                         floors.append((1, gap.x2))
@@ -338,7 +403,7 @@ class CliffForecaster:
         lamps = []
         for item in ts.valid_chandeliers:
             b = item.bbox
-            lclip, rclip = b.x1 <= _LEFT + 3, b.x2 >= right - 3
+            lclip, rclip = b.x1 <= self._left + 3, b.x2 >= right - 3
             full = not (lclip or rclip)
             overlaps = (player is not None and b.x1 < player.x2 + 8 and b.x2 > player.x1 - 8
                         and b.y1 < player.y2 + 8 and b.y2 > player.y1 - 8)
@@ -350,7 +415,7 @@ class CliffForecaster:
             (item.kind, item.bbox.cx, item.bbox.cy)
             for item in p.collectibles
             if item.kind in ("gold_coin", "silver_coin") and 22 <= item.bbox.w <= 48
-            and 22 <= item.bbox.h <= 48 and item.bbox.x1 > _LEFT + 3 and item.bbox.x2 < right - 3
+            and 22 <= item.bbox.h <= 48 and item.bbox.x1 > self._left + 3 and item.bbox.x2 < right - 3
             and (player is None or item.bbox.x2 < player.x1 - 8 or item.bbox.x1 > player.x2 + 8
                  or item.bbox.y2 < player.y1 - 8 or item.bbox.y1 > player.y2 + 8)
         })
@@ -360,7 +425,7 @@ class CliffForecaster:
         self, gap: CliffSegment, t: float, right: int, fit: _Fit | None, fallback: float,
     ) -> tuple[_Cliff | None, bool]:
         scene = self._scene
-        measured = gap.x1 > _LEFT + 3
+        measured = gap.x1 > self._left + 3
         if scene is not None:
             age = t - scene.t
             previous = scene.gap
@@ -368,7 +433,7 @@ class CliffForecaster:
             right_shift = previous.x2 - gap.x2
             max_shift = _MAX_SPEED * age + 8
             floor_returned = previous.x1 <= self._ref < previous.x2 and gap.x1 > self._ref
-            entry_matches = (-8 <= left_shift <= max_shift if previous.x1 > _LEFT + 3
+            entry_matches = (-8 <= left_shift <= max_shift if previous.x1 > self._left + 3
                              else not measured)
             end_matches = -8 <= right_shift <= max_shift and (
                 previous.x2 >= right - 3 or gap.x2 < right - 3
@@ -442,7 +507,7 @@ class CliffForecaster:
 
     def _observe_lamps(
         self, scene: _Cliff, now: _Frame, horizon: LampHorizon, right: int,
-        continued: bool, fit: _Fit | None,
+        continued: bool, fit: _Fit | None, motion_conflict: bool,
     ) -> tuple[Chandelier, ...]:
         tracks = scene.lamps
         tracks[:] = [track for track in tracks if track.confirmed or now.t - track.t <= _GROUND_MAX_GAP_S]
@@ -461,28 +526,33 @@ class CliffForecaster:
             if track is None:
                 if any(abs(position - item.position) < _MIN_LAMP_SPACING for item in tracks):
                     continue
-                track = _LampTrack(position, lamp, now.t, scene.epoch, streak=0)
+                track = _LampTrack(position, lamp, now.t, streak=0)
                 tracks.append(track)
             dt = now.t - track.t
             shift = track.lamp.x - lamp.x
-            moving = (_MIN_FRAME_S <= dt <= _GROUND_MAX_GAP_S
+            same_entrance = scene.edge_hits >= 2 and abs(position - track.position) <= 8
+            moving = (not motion_conflict and _MIN_FRAME_S <= dt <= _GROUND_MAX_GAP_S
                       and 0 < shift <= _MAX_SPEED * dt + _POSITION_ERROR
-                      and (fit is None or abs(shift - fit.speed * dt) <= 8))
-            track.observe(lamp, position, now.t, scene.epoch, moving)
+                      and (fit is None or same_entrance or abs(shift - fit.speed * dt) <= 8))
+            was_confirmed = track.confirmed
+            track.observe(lamp, position, now.t, moving)
             corroborated = track.streak >= 2 and id(lamp.item) in horizon_ids
             live_confirmed = (track.streak >= 3 and track.enough_shape()
                               and track.x_at_start - lamp.x >= 12)
-            in_gap = lamp.x < scene.gap.x2
-            was_confirmed = track.confirmed
-            track.confirmed = was_confirmed or (in_gap and (corroborated or live_confirmed))
-            if track.confirmed and scene.edge is not None and scene.edge_fresh and scene.first is None:
+            accepted = lamp.x < scene.gap.x2 and (
+                corroborated or live_confirmed or (was_confirmed and track.streak >= 2)
+            )
+            if not accepted:
+                continue
+            track.confirmed_position = position
+            track.confirmed_epoch = scene.epoch
+            if scene.edge is not None and scene.edge_fresh and scene.first is None:
                 offset = lamp.x - scene.edge
                 if 0 <= offset < _MIN_LAMP_SPACING or (
                     horizon.first_px is not None and abs(offset - horizon.first_px) <= 16
                 ):
                     scene.first = offset
-            if (track.confirmed and in_gap and lamp.item.dist_px > 0
-                    and (corroborated or live_confirmed or (was_confirmed and track.streak >= 2))):
+            if lamp.item.dist_px > 0:
                 visible.append(lamp.item)
         return tuple(sorted(visible, key=lambda lamp: lamp.dist_px))
 
@@ -502,8 +572,9 @@ class CliffForecaster:
         return None, 0
 
     def _lamp_spacing(self, scene: _Cliff, horizon: LampHorizon) -> _LampSpacing | None:
-        confirmed = sorted(track.position for track in scene.lamps if track.confirmed)
-        current = sorted(track.position for track in scene.lamps if track.confirmed and track.epoch == scene.epoch)
+        confirmed = sorted(track.confirmed_position for track in scene.lamps if track.confirmed_position is not None)
+        current = sorted(track.confirmed_position for track in scene.lamps
+                         if track.confirmed_position is not None and track.confirmed_epoch == scene.epoch)
         gaps = [b - a for a, b in zip(current, current[1:])]
         if (gaps and current[-1] == confirmed[-1] and 280 <= gaps[-1] <= 620
                 and (len(gaps) == 1 or abs(gaps[-1] - gaps[-2]) <= 65)):
