@@ -59,6 +59,7 @@ def _run_handoff(
     cliff: bool = False,
     planning: str | None = None,
     steep_claw: bool = False,
+    second_hook_earlier_s: float = 0.0,
     noise_seed: int | None = None,
     jitter_seed: int | None = None,
     edit_perception: Callable[[int, FramePerception], FramePerception | None] | None = None,
@@ -108,6 +109,7 @@ def _run_handoff(
             claw_slope=1.19 if steep_claw else 1.0,
             hand_dx_px=45.0 if steep_claw else 20.0,
             hand_dy_px=31.0 if steep_claw else 25.0,
+            second_grapple_lag_s=max(.004, lag_s - second_hook_earlier_s) if second_hook_earlier_s else None,
         ),
         noise_cfg=NoiseProfile(enabled=noise_seed is not None),
         noise_rng=Random(noise_seed),
@@ -280,7 +282,7 @@ def test_an_earlier_contact_window_depends_on_claw_pose_and_delay(
     assert steep == expected_steep
 
 
-_LATE_SECOND_HOOK = (754, 752, 30, .032, -95, -1000, -12)
+_LATE_SECOND_HOOK = (754, 752, 30, .042, -95, -1000, -12)
 
 
 def test_only_active_mode_can_send_the_earlier_hook() -> None:
@@ -391,11 +393,28 @@ def test_optional_relay_reset_failure_discards_the_observer(monkeypatch) -> None
     assert policy.last_cliff_plan is None
 
 
+@pytest.mark.parametrize(("scenario", "steep_claw", "earlier"), [
+    ((725, 796, 36, .039, -98, -895, 6), True, .004),
+    ((820, 850, 36, .039, -115, -895, 6), True, .004),
+    ((910, 796, 36, .039, -115, -975, 6), False, .012),
+], ids=["preserves-no-damage", "preserves-no-whiff", "covers-fitting-margin"])
+def test_relay_does_not_advance_a_hook_that_now_extends_faster(
+    scenario: tuple, steep_claw: bool, earlier: float,
+) -> None:
+    options = dict(steep_claw=steep_claw, noise_seed=91, second_hook_earlier_s=earlier)
+    baseline = _run_handoff(*scenario, **options)
+    active = _run_handoff(*scenario, planning="active", **options)
+    assert active == baseline
+    assert baseline.hits == baseline.whiffs == 0
+
+
 @pytest.mark.parametrize("steep_claw", [False, True], ids=["shallow", "steep"])
-def test_calibrated_relay_reduces_hits_on_the_standard_grid(steep_claw: bool) -> None:
+def test_calibrated_relay_preserves_safety_on_the_standard_grid(steep_claw: bool) -> None:
     totals = _relay_audit(holdout=False, steep_claw=steep_claw, noise_seed=None)
-    assert totals["runs"] == 576 and totals["active_hits"] < totals["baseline_hits"]
-    assert totals["rescued"] > 0 and totals["interventions"] >= totals["rescued"]
+    assert totals["runs"] == 576 and totals["active_hits"] <= totals["baseline_hits"]
+    assert totals["interventions"] >= totals["rescued"]
+    if not steep_claw:
+        assert totals["rescued"] > 0
     assert all(totals[key] == 0 for key in ("new_hits", "new_whiffs", "new_falls", "changed_first"))
 
 
@@ -411,11 +430,14 @@ def _handoff_cases(*, holdout: bool):
     )
 
 
-def _relay_audit(*, holdout: bool, steep_claw: bool, noise_seed: int | None) -> Counter:
+def _relay_audit(
+    *, holdout: bool, steep_claw: bool, noise_seed: int | None, second_hook_earlier_s: float = 0.0,
+) -> Counter:
     totals = Counter()
     for params in _handoff_cases(holdout=holdout):
-        baseline = _run_handoff(*params, steep_claw=steep_claw, noise_seed=noise_seed)
-        active = _run_handoff(*params, planning="active", steep_claw=steep_claw, noise_seed=noise_seed)
+        options = dict(steep_claw=steep_claw, noise_seed=noise_seed, second_hook_earlier_s=second_hook_earlier_s)
+        baseline = _run_handoff(*params, **options)
+        active = _run_handoff(*params, planning="active", **options)
         totals.update({
             "runs": 1,
             "baseline_hits": baseline.hits,
@@ -463,9 +485,13 @@ if __name__ == "__main__":
     parser.add_argument("--holdout", action="store_true", help="use alternate spacings, timings and speeds")
     parser.add_argument("--steep", action="store_true", help="simulate the steeper claw")
     parser.add_argument("--noise-seed", type=int, help="enable repeatable noisy observations")
+    parser.add_argument("--second-hook-earlier-ms", type=float, default=0.0, help="reduce delay only for the second hook")
     args = parser.parse_args()
     if args.relay:
-        result = _relay_audit(holdout=args.holdout, steep_claw=args.steep, noise_seed=args.noise_seed)
+        result = _relay_audit(
+            holdout=args.holdout, steep_claw=args.steep, noise_seed=args.noise_seed,
+            second_hook_earlier_s=args.second_hook_earlier_ms / 1000.0,
+        )
         print("\t".join(result))
         print("\t".join(str(value) for value in result.values()))
     else:

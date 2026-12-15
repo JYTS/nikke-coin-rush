@@ -12,6 +12,9 @@ from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 from coinrush.vision.types import BBox, Chandelier
 
 _DELAYS_S = (0.012, 0.022, 0.032, 0.042)
+_FOLLOWUP_LAG_REDUCTION_S = 0.012
+_LAG_FIT_RESERVE_S = 0.002
+_MIN_LAG_S = 0.004
 _STEEP_CLAW = (45.0, 31.0, 1.19)
 _CLAW_RANGE_PX = 320.0
 _BRAKE_RESERVE_PX = 12.0
@@ -296,7 +299,14 @@ class LaserHandoff:
             contact_y, _ = predict_ballistic_y(later_y, later_vy, contact, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
             return contact_y <= brake_y
 
-        if not all(can_brake(claw, 0.0) for claw in self._possible_claws):
+        # A faster second input can send the claw above the lamp before it reaches it.
+        # Check the shorter delay with a small reserve for the contact-time fit.
+        delay_reductions = (0.0, _FOLLOWUP_LAG_REDUCTION_S, _FOLLOWUP_LAG_REDUCTION_S + _LAG_FIT_RESERVE_S)
+        if not all(
+            can_brake(_Claw(claw.hand, max(_MIN_LAG_S, claw.delay - earlier)), 0.0)
+            for claw in self._possible_claws
+            for earlier in delay_reductions
+        ):
             return None
         if any(can_brake(claw, wait) for wait in (dt, 2.0 * dt) for claw in self._possible_claws):
             return None
