@@ -1113,7 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     lr_p = sub.add_parser("lamp-routes", help="在合成崖段上配对比较吊灯接力策略")
     lr_p.add_argument(
         "--case", choices=[case.name for case in lamp_hook_study.HOOK_CASES],
-        help="仅运行指定场景，fast-*、unknown-* 和 long-3 用于 --hook-study",
+        help="仅运行指定场景，fast-*、unknown-*、ground-laser-* 和 long-3 用于 --hook-study",
     )
     lr_p.add_argument("--seed", type=int, action="append", help="自选随机种子，可重复指定")
     lr_p.add_argument(
@@ -1166,7 +1166,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
     if args.command == "lamp-routes":
         from coinrush.sim.lamp_hook_study import show_hook_study
         from coinrush.sim.lamp_routes import (
-            CASES, HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, HookStudyUnavailableError, show_comparison, show_planner_study,
+            CASES, HEIGHT_STUDY_EXTRA_LAUNCH, LONG_CASE, show_comparison, show_planner_study,
         )
 
         legacy_cases = {case.name for case in (*CASES, LONG_CASE)}
@@ -1184,10 +1184,7 @@ def main(argv: Sequence[str] | None = None, dpi_status: str | None = None) -> in
                 if library is None:
                     parser.error(f"--lamp-library 指定的文件不存在（{args.lamp_library}）")
             if args.hook_study:
-                try:
-                    return show_hook_study(args.case, args.seed, args.launch, args.json, library=library)
-                except HookStudyUnavailableError as exc:
-                    parser.error(str(exc))
+                return show_hook_study(args.case, args.seed, args.launch, args.json, library=library)
             return show_planner_study(args.case, args.seed, args.launch, args.json, library=library)
         if args.lamp_library is not None:
             parser.error("lamp-routes 的 --lamp-library 仅用于 --planner-study 或 --hook-study")

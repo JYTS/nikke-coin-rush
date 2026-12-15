@@ -97,6 +97,7 @@ A／B 场景保留旧试验的灯位、146 px 灯宽和末灯中心至对岸的 
 .venv\Scripts\python run.py lamp-routes --hook-study
 .venv\Scripts\python run.py lamp-routes --hook-study --case fast-6-30 --launch 905 --seed 1200 --json
 .venv\Scripts\python run.py lamp-routes --hook-study --case unknown-4 --seed 1200 --json
+.venv\Scripts\python run.py lamp-routes --hook-study --case ground-laser-long --seed 1200 --json
 .venv\Scripts\python run.py lamp-routes --hook-study --case b-laser --launch 735 --seed 2401 --lamp-library path\to\library.json --json
 ```
 
@@ -104,11 +105,13 @@ A／B 场景保留旧试验的灯位、146 px 灯宽和末灯中心至对岸的 
 
 默认覆盖 7 个常见场景、原有长三灯与五灯、30 和 40 FPS 两组六灯，以及末端初始不可见的四灯组。六灯和四灯各有同前缀短三灯。高速组的首灯离崖边 80 px，灯间约 460 px，推进速度 970 px/s，取自高手画面提供的量级。高速两组均采用 32 ms 的钩爪延迟与 105 px 的自动脱离距离，这两项和不同抛速均为合成世界的物理假设。四灯组使用 36 FPS、785 px/s 和 28 ms 延迟，首灯离崖边 91 px，灯间分别为 430、440、450 px。每组三灯仅复用其长版的前三盏及设定，短版将对岸设在第三盏后 220 px。模拟世界持有真实灯位和对岸，策略只收到逐帧可见的跟踪结果。同一前缀的建议和动作在观测首次分化前应一致，未看到对岸时没有对岸输入。`--case long-5`、`--case fast-6-30`、`--case fast-6-40` 和 `--case unknown-4` 会自动带上相应短版。
 
+`b-laser` 保留在崖内 y=375..390 的半空激光压力布局，仍以越过对岸并接地结算。`ground-laser-single` 和 `ground-laser-long` 沿用 `b-35` 的三盏崖灯，在对岸后 125 px 加入 y=540..552 的地面激光。单段宽 420 px，首盏地面灯在起点后 210 px。连续段宽 1195 px，共用首盏，第二盏在起点后 985 px。选长段会同时运行单段，并检查可见观测分化前的建议和动作。两个场景均在越过激光尾端 16 px 且接地时才计为落地，并累计从开局至结算的受击。时间上限仍为 5 秒。[连续激光时序](LASER_HANDOFF_TIMING.md)
+
 `--hook-study` 使用运行时默认的 560 px/s 作为跟踪器与策略的初始速度配置。后续速度估计来自逐帧可见物体的位移。JSON 的 `tracker_initial_vx_px_s` 记录跟踪初值，场景的 `speed_px_s` 表示仅由模拟世界使用的真实推进速度。旧模式仍以场景速度初始化跟踪器及策略，同一场景和种子的出钩结果可能与新实验不同。
 
 默认种子为 1200、1201、2401。常见场景用 520／735／810 px/s 固定抛速，长短前缀组用 905 px/s，各场景均另跑两条高度曲线。`--launch` 指定其中一个固定抛速时仍保留两条高度曲线。可重复使用 `--seed` 指定种子，重复值合并。`--lamp-library` 仅在显式传入时加载样本。
 
 - `grapple_attempts` 是模拟世界从空中空闲状态真正发出的钩爪次数。接灯时按出爪归属计入 `grapple_hits`，同爪连续握持只计一中，两次独立接到同一灯分别计数。`grapple_whiffs` 由钩爪达到伸长上限产生。提前松手、落地、死亡和超时打断的未命中也保留在分母，归入 `other_uncaught_attempts`。零出钩的命中率为 `null`。
 - `first_jump` 和 `attempts` 保留世界动作发生的 0 起始帧号和从开局计的秒数。命中和空钩另有子步结算时间。`caught_lamps` 是按实际挂上顺序排列的灯编号。`cliff_plans` 和 `lamp_plans` 分别保留出钩路线建议和松手建议，包含策略的动作理由与干预标记。`cliff_plans` 的窗口秒数仍相对于所在帧。
-- 同时比较命中次数及分母、接灯次序、落地和无伤落地。救回、新增失败、新增受伤、无伤落地增减均按相同场景、物理假设和种子与基线配对。少出钩或提高命中比例的路线仍会报告落地退化。
+- 同时比较命中次数及分母、接灯次序、落地和无伤落地。救回、新增失败、新增受伤、无伤落地增减均按相同场景、物理假设和种子与基线配对。少出钩或提高命中比例的路线仍会报告落地退化。`both_landed` 统计基线与当前路线均落地的配对，`both_landed_more_damage_seeds` 和 `both_landed_less_damage_seeds` 按受击次数增减列出这些种子。经干预后救回但受伤的种子记录在 `rescued_injured_seeds`。
 - JSON 中的 `shadow_check` 和 `prefix_comparisons` 定位首次逐帧差异。若观察路线改变随机流或结果，或者动作及建议在共同观测前缀内分化，命令仍会输出报告并返回退出码 1。

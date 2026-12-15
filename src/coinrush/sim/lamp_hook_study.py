@@ -14,11 +14,21 @@ from coinrush.sim import lamp_routes as lab
 _FAST_30 = lab.RouteCase("fast-6-30", 80, (0, 457, 917, 1379, 1838, 2298), 30, 970, 32, 105)
 _FAST_40 = replace(_FAST_30, name="fast-6-40", fps=40)
 _UNKNOWN_4 = lab.RouteCase("unknown-4", 91, (0, 430, 870, 1320), 36, 785, 28, 110)
+_B35 = next(case for case in lab.CASES if case.name == "b-35")
+_GROUND_SINGLE = lab._GroundLaserCase(
+    **{**asdict(_B35), "name": "ground-laser-single"}, ground_laser=lab._GroundLaser(420, (210,)),
+)
+_GROUND_LONG = replace(
+    _GROUND_SINGLE, name="ground-laser-long", ground_laser=replace(
+        _GROUND_SINGLE.ground_laser, width_px=1195, lamp_offsets_px=(210, 985),
+    ),
+)
 _PREFIX_PAIRS = (
     (lab.LONG_CASE, lab.LONG_PREFIX_CASE),
     (_FAST_30, replace(_FAST_30, name="fast-3-30", offsets_px=_FAST_30.offsets_px[:3])),
     (_FAST_40, replace(_FAST_40, name="fast-3-40", offsets_px=_FAST_40.offsets_px[:3])),
     (_UNKNOWN_4, replace(_UNKNOWN_4, name="unknown-3", offsets_px=_UNKNOWN_4.offsets_px[:3])),
+    (_GROUND_LONG, _GROUND_SINGLE),
 )
 _PRESSURE_CASES = tuple(case for pair in _PREFIX_PAIRS for case in pair)
 HOOK_CASES = (*lab.CASES, *_PRESSURE_CASES)
@@ -92,7 +102,9 @@ def _result_row(result: lab.RouteResult, trace: lab._HookTrace) -> dict:
 
 
 def _route_counts(results: list[dict], route: str) -> dict:
-    rows = [pair["routes"][route] for pair in results]
+    pairs = [(pair["seed"], pair["routes"]["baseline"], pair["routes"][route]) for pair in results]
+    rows = [row for _, _, row in pairs]
+    both_landed = [(seed, base, row) for seed, base, row in pairs if base["outcome"] == row["outcome"] == "landed"]
     attempts = sum(row["grapple_attempts"] for row in rows)
     hits = sum(row["grapple_hits"] for row in rows)
     plans = [plan for row in rows for key in ("lamp_plans", "cliff_plans") for plan in row[key]]
@@ -104,12 +116,19 @@ def _route_counts(results: list[dict], route: str) -> dict:
         "suggestion_reasons": dict(Counter(plan["reason"] for plan in plans)),
         "intervention_reasons": dict(Counter(plan["reason"] for plan in plans if plan["applied"])),
         "uninjured_landing_gained_seeds": sorted(
-            pair["seed"] for pair, row in zip(results, rows)
-            if row["outcome"] == "landed" and row["damage_hits"] == 0
-            and (
-                pair["routes"]["baseline"]["outcome"] != "landed"
-                or pair["routes"]["baseline"]["damage_hits"] > 0
-            )
+            seed for seed, base, row in pairs if row["outcome"] == "landed" and row["damage_hits"] == 0
+            and (base["outcome"] != "landed" or base["damage_hits"] > 0)
+        ),
+        "both_landed": len(both_landed),
+        "both_landed_more_damage_seeds": sorted(
+            seed for seed, base, row in both_landed if row["damage_hits"] > base["damage_hits"]
+        ),
+        "both_landed_less_damage_seeds": sorted(
+            seed for seed, base, row in both_landed if row["damage_hits"] < base["damage_hits"]
+        ),
+        "rescued_injured_seeds": sorted(
+            seed for seed, base, row in pairs
+            if base["outcome"] != "landed" and row["outcome"] == "landed" and row["damage_hits"] > 0
         ),
     }
 
@@ -214,7 +233,10 @@ def _print_report(report: dict) -> None:
                 f'{row["grapple_whiffs"]}/{row["other_uncaught_attempts"]}  '
                 f'{row["landed"]}/{row["uninjured_landed"]}  '
                 f'救回 {row["rescued_seeds"]}  新增失败 {row["new_failure_seeds"]}  '
-                f'新增受伤 {row["new_injury_seeds"]}{interventions}'
+                f'新增受伤 {row["new_injury_seeds"]}  带伤救回 {row["rescued_injured_seeds"]}  '
+                f'双方落地 {row["both_landed"]}  受击增加／减少 '
+                f'{len(row["both_landed_more_damage_seeds"])}/{len(row["both_landed_less_damage_seeds"])}'
+                f'{interventions}'
             )
     shadow = [pair["shadow_check"]["same"] for group in report["groups"] for pair in group["results"]]
     prefix = [row["same_prefix_decisions"] for pair in report["prefix_comparisons"] for row in pair["routes"].values()]

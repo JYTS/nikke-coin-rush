@@ -226,6 +226,81 @@ def test_unknown_shore_cli_keeps_the_four_and_three_lamp_prefix(capsys):
     assert any("cliffs" in check["first_perception_differences"] for check in checks)
 
 
+@pytest.mark.parametrize(("width", "jump_times", "expected_outcome"), [
+    (420, (0.57, 1.76), "landed"),
+    (3800, (0.57,), "time_limit"),
+])
+def test_ground_laser_continues_after_shore_and_requires_ground_past_tail(
+    monkeypatch, width, jump_times, expected_outcome,
+):
+    case = lab._GroundLaserCase(
+        "walking-test", 10, (0,), 40, 800, 24, 95,
+        ground_laser=lab._GroundLaser(width, (210,)),
+    )
+    shore = 930
+    laser_start = 1055
+    clear_x = laser_start + width + 16
+    worlds = []
+
+    class JumpAndWalk(lab.BotPolicy):
+        def __init__(self, cfg, ref_player_x, rng):
+            self.pending = iter(jump_times)
+            self.next_jump = next(self.pending, None)
+
+        def step(self, ts):
+            jump = self.next_jump is not None and ts.t >= self.next_jump
+            if jump:
+                self.next_jump = next(self.pending, None)
+            return ActionDecision(jump, "JUMP_TAP" if jump else "IDLE", "jump_cliff" if jump else "hold_none")
+
+    class ObservedWorld(lab._HookStudyWorld):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.shore_ground_x = None
+            self.first_damage_x = None
+            self.airborne_past_tail = False
+            worlds.append(self)
+
+        def _step_sub(self, dt, held, rising):
+            super()._step_sub(dt, held, rising)
+            if self.shore_ground_x is None and self.world_x > shore and self.on_ground:
+                self.shore_ground_x = self.world_x
+            if self.first_damage_x is None and self.damage_hits:
+                self.first_damage_x = self.world_x
+            self.airborne_past_tail |= self.world_x > clear_x and not self.on_ground
+
+    monkeypatch.setattr(lab, "BotPolicy", JumpAndWalk)
+    monkeypatch.setattr(lab, "_HookStudyWorld", ObservedWorld)
+    result = lab._simulate(case, 905, 1200, "baseline", trace=lab._HookTrace())
+    world, = worlds
+    assert world.shore_ground_x < laser_start - 16 <= world.first_damage_x
+    assert result.damage_hits == world.damage_hits > 0
+    assert result.outcome == expected_outcome
+    if expected_outcome == "landed":
+        assert world.airborne_past_tail and world.on_ground and world.world_x > clear_x
+    else:
+        assert world.world_x < clear_x and world.death_cause == "time_limit"
+
+
+def test_ground_laser_cli_keeps_the_first_lamp_and_visible_prefix(capsys):
+    args = ["lamp-routes", "--hook-study", "--case", "ground-laser-long", "--seed", "1200", "--json"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    long, single = report["cases"]
+    assert long["ground_laser"] == {
+        "width_px": 1195, "lamp_offsets_px": [210, 985], "start_after_shore_px": 125,
+        "y1": 540, "y2": 552, "tail_clearance_px": 16,
+    }
+    assert single == {
+        **long, "name": "ground-laser-single",
+        "ground_laser": {**long["ground_laser"], "width_px": 420, "lamp_offsets_px": [210]},
+    }
+    assert report["invariants_passed"] and len(report["prefix_comparisons"]) == 3
+    checks = [row for pair in report["prefix_comparisons"] for row in pair["routes"].values()]
+    assert all(check["same_prefix_decisions"] and check["shared_observation_frames"] > 0 for check in checks)
+    assert any(check["first_perception_differences"] == ["obstacles"] for check in checks)
+
+
 def test_random_streams_start_from_the_same_frame_even_after_an_active_intervention(fake_policy):
     fake_policy.intervene = True
     case = next(case for case in study.HOOK_CASES if case.name == "fast-6-40")
@@ -282,16 +357,23 @@ def test_higher_hit_rate_keeps_its_landing_and_injury_regressions():
     results = [
         {"seed": 1200, "routes": {"baseline": row("landed", 0, 5, 4), "active": row("time_limit", 1, 2, 2)}},
         {"seed": 2401, "routes": {"baseline": row("time_limit", 0, 3, 2), "active": row("landed", 0, 3, 3)}},
+        {"seed": 2402, "routes": {"baseline": row("time_limit", 0, 1, 0), "active": row("landed", 1, 0, 0)}},
+        {"seed": 2403, "routes": {"baseline": row("landed", 0, 4, 3), "active": row("landed", 1, 1, 1)}},
+        {"seed": 2404, "routes": {"baseline": row("landed", 2, 6, 5), "active": row("landed", 1, 3, 3)}},
     ]
     baseline = study._route_counts(results, "baseline")
     active = study._route_counts(results, "active")
     assert active["grapple_hit_rate"] > baseline["grapple_hit_rate"]
     assert active["grapple_hits"] < baseline["grapple_hits"]
-    assert active["rescued_seeds"] == [2401]
+    assert active["rescued_seeds"] == [2401, 2402]
+    assert active["rescued_injured_seeds"] == [2402]
     assert active["uninjured_landing_gained_seeds"] == [2401]
     assert active["new_failure_seeds"] == [1200]
-    assert active["new_injury_seeds"] == [1200]
-    assert active["uninjured_landing_lost_seeds"] == [1200]
+    assert active["new_injury_seeds"] == [1200, 2402, 2403]
+    assert active["uninjured_landing_lost_seeds"] == [1200, 2403]
+    assert active["both_landed"] == 2
+    assert active["both_landed_more_damage_seeds"] == [2403]
+    assert active["both_landed_less_damage_seeds"] == [2404]
 
 
 @pytest.mark.parametrize("args", [
@@ -299,6 +381,7 @@ def test_higher_hit_rate_keeps_its_landing_and_injury_regressions():
     ["--hook-study", "--planner-study"],
     ["--planner-study", "--case", "fast-6-30"],
     ["--height-study", "--case", "long-3"],
+    ["--planner-study", "--case", "ground-laser-single"],
 ])
 def test_cli_rejects_conflicting_modes_and_mode_specific_cases(args):
     with pytest.raises(SystemExit) as error:

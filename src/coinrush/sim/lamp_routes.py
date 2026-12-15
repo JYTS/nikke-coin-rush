@@ -8,7 +8,6 @@ import random
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
-from inspect import signature
 from typing import Sequence
 
 from coinrush.bot.config import BotConfig
@@ -55,6 +54,21 @@ class RouteCase:
     lag_ms: int
     detach_dist_px: int
     laser: SimObstacle | None = None
+
+
+@dataclass(frozen=True)
+class _GroundLaser:
+    width_px: int
+    lamp_offsets_px: tuple[int, ...]
+    start_after_shore_px: int = 125
+    y1: int = 540
+    y2: int = 552
+    tail_clearance_px: int = 16
+
+
+@dataclass(frozen=True, kw_only=True)
+class _GroundLaserCase(RouteCase):
+    ground_laser: _GroundLaser
 
 
 CASES = (
@@ -119,10 +133,6 @@ class _HookTrace(_EpisodeTrace):
     cliff_plans: dict[int, dict] = field(default_factory=dict)
     initial_rng_state: int | None = None
     frame_randomness: list[tuple[int, int, float, int]] = field(default_factory=list)
-
-
-class HookStudyUnavailableError(RuntimeError):
-    """The installed policy does not expose the cliff route selector."""
 
 
 class _HookStudyWorld(SimWorld):
@@ -303,18 +313,8 @@ class _RoutePolicy:
         self._cfg = replace(cfg)
         self._policy = BotPolicy(self._cfg, ref_player_x=_VISION.ref_player_x, rng=rng)
         if route in ("dynamic", "release", "shadow", "active"):
-            enable = self._policy.enable_lamp_planning
             strategy = "release" if route in ("dynamic", "release") else "route"
-            active = route != "shadow"
-            if "strategy" in signature(enable).parameters:
-                enable(_VISION, library, active=active, strategy=strategy)
-            elif strategy == "release":
-                # The earlier release-only interface and its test doubles need no selector.
-                enable(_VISION, library, active=True)
-            else:
-                raise HookStudyUnavailableError(
-                    "出钩配对需要 BotPolicy.enable_lamp_planning(..., strategy='route')"
-                )
+            self._policy.enable_lamp_planning(_VISION, library, active=route != "shadow", strategy=strategy)
         self._attempts = 0
         self._release_t: float | None = None
         self._prev_t: float | None = None
@@ -392,6 +392,16 @@ def _simulate(
 ) -> RouteResult:
     centers = tuple(_CLIFF_START_X + case.first_lead_px + offset for offset in case.offsets_px)
     cliff_end = centers[-1] + _LANDING_GAP
+    landing_x = cliff_end
+    obstacles = () if case.laser is None else (case.laser,)
+    ground_laser = case.ground_laser if isinstance(case, _GroundLaserCase) else None
+    if ground_laser is not None:
+        start = cliff_end + ground_laser.start_after_shore_px
+        tail = start + ground_laser.width_px
+        obstacles += (SimObstacle("laser", start, tail, ground_laser.y1, ground_laser.y2),)
+        centers += tuple(start + offset for offset in ground_laser.lamp_offsets_px)
+        landing_x = tail + ground_laser.tail_clearance_px
+
     noise_seeds = random.Random(seed + 1_000_000)
     frame_rng = random.Random(0)
     timing_rng = random.Random(seed + 3_000_000)
@@ -399,7 +409,7 @@ def _simulate(
     make_world = SimWorld if hook_trace is None else partial(_HookStudyWorld, trace=hook_trace)
     world = make_world(
         cliffs=(SimCliff(_CLIFF_START_X, cliff_end),),
-        obstacles=() if case.laser is None else (case.laser,),
+        obstacles=obstacles,
         chandeliers=tuple(
             SimChandelier(index, center - _LAMP_HALF_WIDTH, center + _LAMP_HALF_WIDTH)
             for index, center in enumerate(centers, 1)
@@ -462,7 +472,7 @@ def _simulate(
             grapple_frames.append(frame)
         if world.attached_ch is not None:
             caught_lamps[world.grapples] = world.attached_ch.cid
-        landed = world.world_x > cliff_end and world.on_ground
+        landed = world.world_x > landing_x and world.on_ground and (ground_laser is None or not world.done)
         frame += 1
 
     if hook_trace is not None:
