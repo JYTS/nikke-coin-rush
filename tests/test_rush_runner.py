@@ -306,7 +306,12 @@ def test_real_policy_combines_coin_prediction_and_dynamic_lamp_release(monkeypat
 
 
 def test_real_policy_retains_the_other_mode_after_observer_failures(monkeypatch, tmp_path):
-    frames, _ = _lamp_then_rush()
+    frames, start_rush = _lamp_then_rush()
+    exit_t = frames.pop().t
+    followup_lamp_t = exit_t + 1 / 40
+    lamp_frames = [replace(track, t=followup_lamp_t + track.t) for track in frames[:start_rush]]
+    frames.extend([_rush_frame(exit_t, is_rush=False), *lamp_frames])
+    frames.append(_rush_frame(frames[-1].t + 1 / 40, is_rush=False, state=GameState.SETTLEMENT))
 
     def broken(*_args):
         raise RuntimeError("synthetic observer failure")
@@ -316,7 +321,12 @@ def test_real_policy_retains_the_other_mode_after_observer_failures(monkeypatch,
         result = _run(patch, tmp_path / "rush-failed", "active", lamp_mode="active", tracks=frames)
         assert result.planning["jump_inputs"] == 1
         assert result.planning["jump_interventions"] == 0
-        assert result.lamp_planning["sent_releases"] == 1
+        assert result.lamp_planning["sent_releases"] == 2
+        releases = [
+            example["sent_at_ms"] for example in result.lamp_planning["examples"]
+            if example["sent_at_ms"] is not None
+        ]
+        assert any(at_ms > followup_lamp_t * 1000 for at_ms in releases)
 
     with monkeypatch.context() as patch:
         patch.setattr(LampHorizonTracker, "update", broken)
