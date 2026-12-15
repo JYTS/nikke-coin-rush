@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from coinrush.bot.cliff_route import CliffPlan
 from coinrush.bot.config import BotConfig
@@ -21,6 +21,8 @@ _DROP_MEASUREMENT_TOLERANCE_PX = 2.0
 _RECHECK_MAX_FRAME_S = 1.0 / 30.0
 _RECHECK_ABOVE_PAD_PX = 20.0
 _RECHECK_BELOW_PAD_PX = 8.0
+_NEAR_TERMINAL_FRACTION = 0.85
+_SCROLL_RENDER_STEP_S = 1.0 / 60.0
 
 
 @dataclass(frozen=True)
@@ -38,17 +40,38 @@ class _Recheck:
     pre_jump_y: float
 
 
+@dataclass(frozen=True)
+class _DescentRecheck:
+    sample: _Sample
+    lamp: Chandelier
+    velocities: tuple[float, float]
+    track_start_t: float
+    track_start_x: int
+    frames_left: int
+
+
 def _matches_lamp(
-    lamp: Chandelier, previous: Chandelier, shift: float, *, right_limit: int | None = None,
+    lamp: Chandelier, previous: Chandelier, shift: float, *,
+    right_limit: int | None = None, tolerance: float = 8.0,
 ) -> bool:
     box, prior = lamp.bbox, previous.bbox
     return (
-        prior.x1 > box.x1 and abs(prior.x1 - box.x1 - shift) <= 8.0
+        prior.x1 > box.x1 and abs(prior.x1 - box.x1 - shift) <= tolerance
         and abs(prior.y1 - box.y1) <= 6 and abs(prior.y2 - box.y2) <= 6
         and (
             right_limit is None or max(prior.x2, box.x2) >= right_limit - 3
-            or (prior.x2 > box.x2 and abs(prior.x2 - box.x2 - shift) <= 8.0)
+            or (prior.x2 > box.x2 and abs(prior.x2 - box.x2 - shift) <= tolerance)
         )
+    )
+
+
+def _matches_descent_lamp(
+    lamp: Chandelier, prior: Chandelier, shift: float, right: int, tolerance: float,
+) -> bool:
+    box, previous = lamp.bbox, prior.bbox
+    return (
+        _matches_lamp(lamp, prior, shift, right_limit=right, tolerance=tolerance)
+        and (max(box.x2, previous.x2) >= right - 3 or abs(box.w - previous.w) <= 8)
     )
 
 
@@ -59,7 +82,7 @@ class FallingRelay:
         self._cfg = cfg
         self._ref_x = ref_x
         self._samples: deque[_Sample] = deque(maxlen=5)
-        self._recheck: _Recheck | None = None
+        self._recheck: _Recheck | _DescentRecheck | None = None
 
     def reset(self) -> None:
         self._samples.clear()
@@ -201,13 +224,183 @@ class FallingRelay:
         )
         return plan, _Recheck(current, lamp, velocities, previous.y)
 
-    def arm_recheck(self, recheck: _Recheck) -> None:
+    def recheck_descent(
+        self, ts: TrackedState, aimed_lamp: Chandelier | None, rescue_px: float, *, can_defer: bool,
+    ) -> tuple[CliffPlan, Chandelier | None, _DescentRecheck | None] | None:
+        pending = self._recheck
+        if isinstance(pending, _DescentRecheck):
+            self._recheck = None
+
+        scroll = ts.vx_px_s
+        if (
+            not self._samples or self._samples[-1].t != ts.t or not 635.0 <= scroll <= 1200.0
+            or (aimed_lamp is not None and aimed_lamp.dist_px <= rescue_px)
+        ):
+            return None
+        if isinstance(pending, _DescentRecheck):
+            return self._continue_descent(ts, pending, aimed_lamp, rescue_px)
+        if not can_defer or aimed_lamp is None or len(self._samples) < 5:
+            return None
+
+        samples = tuple(self._samples)
+        current = samples[-1]
+        terminal = self._cfg.max_fall_vy_px_s
+        if not 0.0 < terminal < math.inf:
+            return None
+        durations = tuple(b.t - a.t for a, b in zip(samples, samples[1:]))
+        drops = tuple(b.y - a.y for a, b in zip(samples, samples[1:]))
+        # Two near-terminal segments immediately following a slower approach
+        # can compress a rolling silhouette without tripping the raw outlier gate.
+        near_terminal = _NEAR_TERMINAL_FRACTION * terminal
+        if (
+            any(dt > _RECHECK_MAX_FRAME_S for dt in durations)
+            or any(drop > terminal * dt + _DROP_MEASUREMENT_TOLERANCE_PX for drop, dt in zip(drops, durations))
+            or any(drop >= near_terminal * dt for drop, dt in zip(drops[:2], durations[:2]))
+            or any(drop < near_terminal * dt for drop, dt in zip(drops[2:], durations[2:]))
+        ):
+            return None
+
+        right = ts.obstacle_right_limit_x
+        box = aimed_lamp.bbox
+        if (
+            not any(lamp is aimed_lamp for lamp in current.lamps)
+            or box.x2 >= right - 3 or not _has_lamp_shape(box, full=True)
+        ):
+            return None
+
+        # Capture can land on either side of one game render step. Validate
+        # the two edges when visible and bound cumulative drift against the
+        # tracker so several ambiguous shifts cannot add up unnoticed.
+        tolerance = scroll * _SCROLL_RENDER_STEP_S + _DROP_MEASUREMENT_TOLERANCE_PX
+        later, lamp = current, aimed_lamp
+        for sample in reversed(samples[:-1]):
+            matches = tuple(
+                prior for prior in sample.lamps
+                if _matches_descent_lamp(lamp, prior, scroll * (later.t - sample.t), right, tolerance)
+                and abs(prior.bbox.x1 - box.x1 - scroll * (current.t - sample.t)) <= tolerance
+            )
+            if len(matches) != 1:
+                return None
+            later, lamp = sample, matches[0]
+
+        oldest, older = samples[:2]
+        span, shorter_span = current.t - oldest.t, current.t - older.t
+        half_gravity = 0.5 * self._cfg.gravity_px_s2
+        velocities = (
+            (current.y - oldest.y) / span + half_gravity * span,
+            (current.y - older.y) / shorter_span + half_gravity * shorter_span,
+        )
+        if not all(600.0 <= vy <= terminal for vy in velocities):
+            return None
+        speeds = scroll, (lamp.bbox.x1 - box.x1) / span
+        delays = self._input_delays()
+        if len(delays) < 3 or not 635.0 <= speeds[1] <= 1200.0:
+            return None
+        brake_y = min(self._cfg.grapple_safe_catch_y, ts.floor_y - 13.0)
+        nominal = self._cfg.grapple_input_lag_s
+        now = tuple(
+            self._contact_support(ts, aimed_lamp, current.y, vy, 0.0, delays, brake_y, scroll=speed)
+            for vy in velocities for speed in speeds
+        )
+        if any(lag <= nominal for _, steep in now for lag in steep) or all(
+            nominal in ordinary and len(ordinary) >= 3 for ordinary, _ in now
+        ):
+            return None
+
+        dt = durations[-1]
+        windows = tuple(
+            wait for wait in (dt, 2.0 * dt)
+            if self._descent_contact(ts, aimed_lamp, current.y, velocities, speeds, wait)
+        )
+        if not windows:
+            return None
+        recheck = _DescentRecheck(current, aimed_lamp, velocities, oldest.t, lamp.bbox.x1, frames_left=2)
+        return self._descent_plan(ts, aimed_lamp, "wait", windows[0], windows[-1]), None, recheck
+
+    def _continue_descent(
+        self, ts: TrackedState, pending: _DescentRecheck, aimed_lamp: Chandelier | None, rescue_px: float,
+    ) -> tuple[CliffPlan, Chandelier | None, _DescentRecheck | None] | None:
+        current, scroll = self._samples[-1], ts.vx_px_s
+        cfg = self._cfg
+        dt = current.t - pending.sample.t
+        drop = current.y - pending.sample.y
+        tolerance = _DROP_MEASUREMENT_TOLERANCE_PX
+        if (
+            not 0.008 <= dt <= _RECHECK_MAX_FRAME_S
+            or not -tolerance <= drop <= cfg.max_fall_vy_px_s * dt + tolerance
+            or not 0.0 < ts.vy_px_s < math.inf
+        ):
+            return None
+        (lo_y, lo_vy), (hi_y, hi_vy) = sorted(
+            predict_ballistic_y(pending.sample.y, vy, dt, cfg.gravity_px_s2, cfg.max_fall_vy_px_s)
+            for vy in pending.velocities
+        )
+        if not lo_y - _RECHECK_ABOVE_PAD_PX <= current.y <= hi_y + _RECHECK_BELOW_PAD_PX:
+            return None
+
+        right = ts.obstacle_right_limit_x
+        span = current.t - pending.track_start_t
+        shift_tolerance = scroll * _SCROLL_RENDER_STEP_S + tolerance
+        matches = tuple(
+            lamp for lamp in current.lamps
+            if lamp.bbox.x2 < right - 3 and _has_lamp_shape(lamp.bbox, full=True)
+            and _matches_descent_lamp(lamp, pending.lamp, scroll * dt, right, shift_tolerance)
+            and abs(pending.track_start_x - lamp.bbox.x1 - scroll * span) <= shift_tolerance
+        )
+        if len(matches) != 1 or (aimed_lamp is not None and aimed_lamp is not matches[0]):
+            return None
+        lamp = matches[0]
+        speeds = scroll, (pending.track_start_x - lamp.bbox.x1) / span
+        if not 635.0 <= speeds[1] <= 1200.0:
+            return None
+        velocities = lo_vy, hi_vy
+        if self._descent_contact(ts, lamp, current.y, velocities, speeds, 0.0):
+            return self._descent_plan(ts, lamp, "hook", 0.0, 0.0), lamp, None
+        if (
+            pending.frames_left <= 1 or lamp.dist_px <= rescue_px
+            or not self._descent_contact(ts, lamp, current.y, velocities, speeds, dt)
+        ):
+            return None
+        recheck = replace(pending, sample=current, lamp=lamp, velocities=velocities, frames_left=1)
+        return self._descent_plan(ts, lamp, "wait", dt, dt), None, recheck
+
+    def _descent_contact(
+        self, ts: TrackedState, lamp: Chandelier, y: float, velocities: tuple[float, float],
+        speeds: tuple[float, float], wait: float,
+    ) -> bool:
+        delays = self._input_delays()
+        brake_y = min(self._cfg.grapple_safe_catch_y, ts.floor_y - 13.0)
+        nominal = self._cfg.grapple_input_lag_s
+        steep_at_nominal = False
+        for vy in velocities:
+            steep_at_both_speeds = True
+            for speed in speeds:
+                ordinary, steep = self._contact_support(ts, lamp, y, vy, wait, delays, brake_y, scroll=speed)
+                if not self._supports_recheck(ordinary, steep):
+                    return False
+                steep_at_both_speeds &= nominal in steep
+            steep_at_nominal |= steep_at_both_speeds
+        return steep_at_nominal
+
+    def _descent_plan(
+        self, ts: TrackedState, lamp: Chandelier, action: str, start: float, end: float,
+    ) -> CliffPlan:
+        return CliffPlan(
+            action, "falling_relay", f"falling_relay_descent_{action}",
+            target_px=lamp.dist_px, speed_px_s=ts.vx_px_s, speed_trusted=True,
+            window_start_s=start, window_end_s=end, observed_lamps=len(self._samples[-1].lamps),
+        )
+
+    def arm_recheck(self, recheck: _Recheck | _DescentRecheck) -> None:
         self._recheck = recheck
 
     def rechecked_hook(self, ts: TrackedState) -> tuple[CliffPlan, Chandelier] | None:
-        recheck, self._recheck = self._recheck, None
+        recheck = self._recheck
+        if not isinstance(recheck, _Recheck):
+            return None
+        self._recheck = None
         scroll = ts.vx_px_s
-        if recheck is None or not self._samples or not 635.0 <= scroll <= 1200.0:
+        if not self._samples or not 635.0 <= scroll <= 1200.0:
             return None
         current = self._samples[-1]
         cfg, previous = self._cfg, recheck.sample
@@ -274,9 +467,11 @@ class FallingRelay:
 
     def _contact_support(
         self, ts: TrackedState, lamp: Chandelier, y: float, vy: float, wait: float,
-        delays: tuple[float, ...], brake_y: float,
+        delays: tuple[float, ...], brake_y: float, *, scroll: float | None = None,
     ) -> tuple[tuple[float, ...], tuple[float, ...]]:
-        cfg, scroll = self._cfg, ts.vx_px_s
+        cfg = self._cfg
+        if scroll is None:
+            scroll = ts.vx_px_s
         gravity, terminal_vy = cfg.gravity_px_s2, cfg.max_fall_vy_px_s
         later_y, later_vy = predict_ballistic_y(y, vy, wait, gravity, terminal_vy)
         # Use the same visible pixels after scrolling; don't reconstruct
