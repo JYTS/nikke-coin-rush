@@ -94,6 +94,14 @@ def test_bank_evidence_needs_continuous_visible_motion():
     assert scene.bank_points == [1313, 1313, 1313]
 
 
+def test_bank_confirmation_accepts_capture_faster_than_rendering():
+    scene = _Scene(0.0, 800, True)
+    for tick in range(6):
+        x = 813 - (tick // 2) * 24
+        scene.observe_bank(tick / 60, x, tick * 12)
+    assert scene.bank_points == [813, 813, 813]
+
+
 def test_unknown_ending_extends_only_beyond_observed_prefix(tmp_path):
     run = tmp_path / "run-20261214-123456"
     _clip(run, range(32), bank=2200)

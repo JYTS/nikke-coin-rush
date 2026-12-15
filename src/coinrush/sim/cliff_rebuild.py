@@ -329,6 +329,10 @@ class _Scene:
         if candidate:
             previous_t, previous_x, previous_position = candidate[-1]
             dt = t - previous_t
+            if x == previous_x and 0 < dt <= 0.085:
+                # Capture can outpace rendering. A repeated position supplies
+                # no observation, but a short repeat does not break the track.
+                return
             if not (0 < dt <= 0.085 and 0 < previous_x - x <= 1550 * dt + 8
                     and abs(previous_position - position) <= _POSITION_TOLERANCE):
                 candidate.clear()
