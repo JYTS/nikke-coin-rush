@@ -109,6 +109,7 @@ def test_cli_subcommands_and_invalid_replay_speed() -> None:
         "run",
         "run-report",
         "fault-eval",
+        "cliff-rebuild",
         "sim-eval",
         "sim-tune",
         "lamp-routes",
