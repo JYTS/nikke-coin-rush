@@ -59,6 +59,7 @@ def _run_handoff(
     cliff: bool = False,
     planning: str | None = None,
     steep_claw: bool = False,
+    claw_vx_px_s: float = WorldConfig.claw_vx_px_s,
     second_hook_earlier_s: float = 0.0,
     noise_seed: int | None = None,
     jitter_seed: int | None = None,
@@ -105,6 +106,7 @@ def _run_handoff(
             grapple_lag_s=lag_s,
             swing_detach_rel_x=detach_x,
             swing_launch_vy_px_s=launch_vy,
+            claw_vx_px_s=claw_vx_px_s,
             max_episode_s=2.6,
             claw_slope=1.19 if steep_claw else 1.0,
             hand_dx_px=45.0 if steep_claw else 20.0,
@@ -406,6 +408,18 @@ def test_relay_does_not_advance_a_hook_that_now_extends_faster(
     active = _run_handoff(*scenario, planning="active", **options)
     assert active == baseline
     assert baseline.hits == baseline.whiffs == 0
+
+
+def test_existing_relay_can_save_fast_steep_claw_after_a_short_delay() -> None:
+    scenario = (754, 802, 48, .015, -115, -895, 6)
+    options = dict(steep_claw=True, claw_vx_px_s=2275.0, noise_seed=91)
+    off = _run_handoff(*scenario, **options)
+    active = _run_handoff(*scenario, planning="active", **options)
+
+    assert off.hits == 1 and off.whiffs == 0
+    assert active.hits == active.whiffs == 0
+    assert active.caught == {1, 2}
+    assert any(plan.applied for _, plan in active.relay_plans)
 
 
 @pytest.mark.parametrize("steep_claw", [False, True], ids=["shallow", "steep"])
