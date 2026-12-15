@@ -9,8 +9,9 @@ import pytest
 
 from coinrush.bot import falling_relay
 from coinrush.bot.cliff_actions import CliffActionHint, CliffActionPlanner
-from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _RouteFrame
+from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
 from coinrush.bot.config import BotConfig
+from coinrush.bot.flight_estimate import FlightEstimate
 from coinrush.bot.lamp_layout import LampFeature, LampSample
 from coinrush.bot.policy import ActionDecision, BotPolicy
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
@@ -1311,6 +1312,40 @@ def test_rolling_hook_forecast_never_fires_for_a_future_or_missing_lamp():
         frame = _frame(tick, 320.0, 460.0, -180, ())
         assert not policy.step(frame).desired_space_down
         assert policy.last_cliff_action_plan is None
+
+
+@pytest.mark.parametrize("guard", [None, "cooldown", "stale", "prediction", "later_lamp", "ordinary_window", "shore"])
+def test_rolling_terminal_relay_requires_visible_unreserved_window(guard):
+    speed, bank = 786.0, 253.0
+    lamp = _lamp(33.0)
+    ts = _frame(10, 288.0, 513.0, -180.0, (lamp,))
+    ts = replace(ts, vx_px_s=speed)
+    prediction = _Forecast(speed_px_s=speed, bank_px=bank, open_cliff=False, visible=(lamp,))
+    flight = FlightEstimate(288.0, 513.0, True, 6, "free_flight", 3447.0, 1350.0, ts.floor_y, 0.0, 0.1)
+    landing = CliffPlan("baseline", "unknown", "landing_margin_short")
+    ready_s = 0.0
+    if guard == "cooldown":
+        ready_s = 0.01
+    elif guard == "stale":
+        flight = replace(flight, observation_age_s=2 * _DT)
+    elif guard == "prediction":
+        ts = replace(ts, perception=replace(ts.perception, chandeliers=()))
+    elif guard == "later_lamp":
+        ts = replace(ts, valid_chandeliers=(lamp, _lamp(209.0)))
+    elif guard == "ordinary_window":
+        landing = replace(landing, action="wait", reason="landing_short_window_ahead", window_start_s=_DT)
+    elif guard == "shore":
+        prediction = replace(prediction, bank_px=170.0)
+    planner = CliffActionPlanner(CliffRoutePlanner(BotConfig(), _REF, -1080.0))
+    frame = _LandingFrame(ts, prediction, flight, None, (lamp,), _DT)
+    recommendation = planner.terminal_relay(frame, landing, ready_s)
+    if guard is not None:
+        assert recommendation is None
+    else:
+        plan, target = recommendation
+        assert target is lamp
+        hook, = plan.actions
+        assert hook.kind == "hook" and hook.earliest_s == hook.latest_s == 0.0
 
 
 @pytest.mark.parametrize("shore", ["clear", "unseen", "narrow", "laser", "occluded", "weak_rise"])

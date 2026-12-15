@@ -95,7 +95,8 @@ class BotPolicy:
         """Evaluate lamp routes with an optional rolling action forecast.
 
         The rolling strategy accepts a causal lookup to rank verified
-        windows and may release early to a confirmed shore in active mode.
+        windows. In active mode it can release early to a confirmed shore
+        or rescue a short landing with a close, visible relay.
         """
         from coinrush.bot.lamp_horizon import LampHorizonTracker
 
@@ -915,6 +916,15 @@ class BotPolicy:
         except Exception:
             self._reset_cliff_route(report_error=True)
             route_frame = landing_plan = landing_target = None
+        terminal_relay = None
+        if (
+            self._cliff_actions is not None and landing_frame is not None
+            and landing_plan is not None and landing_target is None
+        ):
+            try:
+                terminal_relay = self._cliff_actions.terminal_relay(landing_frame, landing_plan, hook_ready_s)
+            except Exception:
+                self._cliff_actions = None
         if (
             not swing_jump_ready
             and (self._state == "AIRBORNE" or not ts.grounded)
@@ -935,7 +945,7 @@ class BotPolicy:
             height_ok = ts.eff_feet_y is None or (
                 eff_min_player_y <= ts.eff_feet_y <= eff_max_player_y
             )
-            if height_ok or (self._lamp_planning_active and landing_target is not None):
+            if height_ok or (self._lamp_planning_active and (landing_target is not None or terminal_relay is not None)):
                 emergency_catch = eff_vy > 600.0 or not p.has_ground_under_player
                 eff_lo_jitter = min(0.0, dj) if emergency_catch else dj
                 eff_hi_jitter = max(0.0, dj) if emergency_catch else dj
@@ -1207,6 +1217,18 @@ class BotPolicy:
                     except Exception:
                         self._reset_cliff_route(report_error=True)
 
+                if (
+                    terminal_relay is not None and landing_plan is not None
+                    and route_target is None and not has_target_ch and not route_wait_suggested
+                ):
+                    action_plan, target = terminal_relay
+                    self._last_cliff_action_plan = action_plan
+                    self._last_cliff_plan = replace(
+                        landing_plan, action="hook", route="relay", reason="rolling_terminal_relay",
+                        target_px=target.dist_px, window_start_s=0.0, window_end_s=0.0,
+                    )
+                    route_target = target
+
                 route_wait = self._lamp_planning_active and route_wait_suggested
                 added_hook = self._lamp_planning_active and route_target is not None and not has_target_ch
                 if added_hook:
@@ -1236,6 +1258,8 @@ class BotPolicy:
                     if worth and has_target_ch and not route_wait:
                         if added_hook:
                             self._last_cliff_plan = replace(self._last_cliff_plan, applied=True)
+                            if terminal_relay is not None and self._last_cliff_plan.reason == "rolling_terminal_relay":
+                                self._last_cliff_action_plan = replace(terminal_relay[0], applied=True)
                         self._state = "GRAPPLING"
                         self._grapple_start_t = ts.t
                         self._swing_waits_for_contact = False

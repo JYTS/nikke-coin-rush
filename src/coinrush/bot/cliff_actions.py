@@ -8,10 +8,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from coinrush.bot.lamp_planner import _CENTER_TO_FEET_PX, _release_pose
+from coinrush.bot.laser_handoff import _STEEP_CLAW, _contact_time
 from coinrush.bot.tracker import TrackedState, predict_ballistic_y
 
 if TYPE_CHECKING:
-    from coinrush.bot.cliff_route import CliffRoutePlanner, _RouteFrame
+    from coinrush.bot.cliff_route import CliffPlan, CliffRoutePlanner, _LandingFrame, _RouteFrame
+    from coinrush.bot.flight_estimate import FlightEstimate
     from coinrush.vision.types import Chandelier
 
 
@@ -25,6 +27,8 @@ _RELEASE_VY_PAD_PX_S = 75.0
 # Manual release bounds from the fixed and height-based swing studies.
 _FIXED_BOOST_PX_S = (0.85 * 520.0, 0.85 * 810.0)
 _HEIGHT_BOOSTS = ((3500.0, 235.0), (4400.0, 225.0))
+_TERMINAL_LAG_OFFSETS_S = (-0.010, 0.0, 0.010, 0.020)
+_TERMINAL_CONTACT_LIMIT_S = 0.085
 _ACTION = Literal["jump", "hook", "release", "land"]
 CliffActionPhase = Literal["approach", "first_hook", "relay"]
 
@@ -153,6 +157,67 @@ class CliffActionPlanner:
         ]
         phase = "first_hook" if since_release_s is None else "relay"
         return self._select(frame, options, phase, since_release_s)
+
+    def terminal_relay(
+        self, frame: _LandingFrame, landing: CliffPlan, ready_s: float,
+    ) -> tuple[CliffActionPlan, Chandelier] | None:
+        """Check whether the last visible lamp can still rescue a short landing."""
+        ts, flight = frame.ts, frame.flight
+        bank, speed = frame.forecast.bank_px, frame.forecast.speed_px_s
+        if (
+            not ready_s <= 0.0 or landing.reason != "landing_margin_short"
+            or bank is None or not frame.lamps or flight is None or not flight.trusted or flight.samples < 5
+            or flight.phase != "free_flight" or flight.observation_age_s > frame.frame_s + 1e-9
+            or ts.eff_feet_y is None or abs(ts.eff_feet_y - flight.feet_y) > 22.0
+            or not (250.0 <= flight.feet_y <= 365.0 and 155.0 <= flight.vy_px_s <= 850.0)
+        ):
+            return None
+        fast_speed = self._route._fast_speed(speed)
+        # Favor the unassisted flight when even the fast scroll estimate
+        # could reach the bank within the body's vertical measurement error.
+        if flight.predict_y(bank / fast_speed) < ts.floor_y + _LANDING_CLEARANCE_PX:
+            return None
+        for lamp in frame.lamps:
+            if (
+                not 12.0 <= lamp.dist_px <= 112.0
+                or not any(raw is lamp for raw in ts.perception.chandeliers)
+                or any(lamp.dist_px + 40.0 < other.dist_px < bank for other in ts.valid_chandeliers)
+            ):
+                continue
+            if self._terminal_contact(frame, flight, lamp, fast_speed):
+                hook = CliffAction("hook", 0.0, 0.0, lamp.dist_px)
+                return CliffActionPlan((hook,)), lamp
+        return None
+
+    def _terminal_contact(
+        self, frame: _LandingFrame, flight: FlightEstimate, lamp: Chandelier, fast_speed: float,
+    ) -> bool:
+        route = self._route
+        cfg = replace(route._cfg, gravity_px_s2=flight.gravity_px_s2)
+        slow_speed = route._slow_speed(frame.forecast.speed_px_s)
+        ordinary = (cfg.grapple_hand_dx_px, cfg.grapple_hand_dy_px, 1.0)
+        # A one-frame bridge from the flight fit has a wider height band.
+        height_pad = 4.0 if flight.observation_age_s == 0.0 else 6.0
+        delays = tuple(max(0.0, cfg.grapple_input_lag_s + offset) for offset in _TERMINAL_LAG_OFFSETS_S)
+        support = tuple(
+            tuple(
+                sum(
+                    (contact := _contact_time(
+                        cfg, lamp.bbox, route._ref_x, flight.feet_y + sign * height_pad,
+                        flight.vy_px_s + sign * 60.0, scroll, hand, lag, 2.0,
+                    )) is not None and contact <= _TERMINAL_CONTACT_LIMIT_S
+                    for scroll in (slow_speed, fast_speed) for sign in (-1, 1)
+                )
+                for lag in delays
+            )
+            for hand in (ordinary, _STEEP_CLAW)
+        )
+        # Across the nominal and late inputs, one claw shape must support
+        # the entire band. Each shape must also be plausible on its own.
+        return (
+            all(max(counts) == 4 for counts in tuple(zip(*support))[1:])
+            and all(max(counts) >= 3 for counts in support)
+        )
 
     def hold_plan(
         self, frame: _RouteFrame, baseline_wait_s: float, jump_ready_s: float,
