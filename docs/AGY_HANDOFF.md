@@ -1,8 +1,6 @@
 # MADE IN RUSH 开发交接
 
-2026-12-14 · 从 Antigravity 迁入 Codex
-
-先读 [协作规范](../AGENTS.md)，再看[项目进度报告](PROJECT_PROGRESS.md)里的最新成绩、验证结果和计划。本文保留决策背景、失败案例和交接时的断点。以后每轮实测更新进度报告，只有关键假设被推翻或开发流程改变时才补充本文。
+> 本文是 2026-12-14 从 Antigravity 迁入 Codex 时的交接快照。项目已结项，文中计划不再执行。见[项目复盘](PROJECT_RETROSPECTIVE.md)。
 
 ## 接手后的第一件事
 
